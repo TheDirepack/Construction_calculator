@@ -610,3 +610,23 @@ def test_saved_pages_are_training_ready(tmp_path):
     session.save(0, revision=revision, instances=[pending], rejected=[], metadata={"page_complete": False})
     partial = document_labels.pages(labels, "job_a")[1]
     assert partial["exhaustive_families"] == [] and partial["annotation_scope"] == "positive_only"
+
+
+def test_triage_targets_shown_read_only_in_page_and_overview(tmp_path):
+    """document.json targets (page screener, DEVICES, text hits) reach the
+    labeler as hints on the page and in the overview, and never mark a page."""
+    pdf = _pdf(tmp_path / "flagged.pdf", pages=3)
+    out = tmp_path / "labels"
+    out.mkdir()
+    reason = ("openrouter_decisions:symbols=true;p=0.831;type=electrical_plan;"
+              "density=sparse;cats=lighting")
+    (out / "document.json").write_text(json.dumps({"targets": {"2": reason, "9": "out of range"}}))
+    session = LabelingSession(pdf=pdf, out_dir=out)
+    assert session.page_state(1)["triage"] == reason
+    assert session.page_state(0)["triage"] is None
+    assert session.page_overview()["triage"] == {1: reason}
+    assert session.page_state(1)["document"]["verified_no_symbols"] is False
+    assert not document_labels.pages(out, session.json_prefix)
+    (out / "document.json").write_text(json.dumps({"targets": {"3": "text:electrical"}}))
+    assert session.page_state(2)["triage"] == "text:electrical"
+    assert session.page_state(1)["triage"] is None

@@ -1218,6 +1218,7 @@ class LabelingSession:
         self._detector_weights = Path(detector_weights).expanduser().resolve() if detector_weights else None
         self._documents: dict[Path, LabelingSession] = {}
         self._overview_cache: dict[str, tuple[int, int, dict]] = {}   # page file -> size, mtime, counts
+        self._triage_cache: tuple[tuple[int, int], dict[int, str]] | None = None
         self._proposed_counts_cache: tuple | None = None
         self._saved_overview_cache: tuple | None = None
         self._render_cache: dict[int, tuple[Path, int, int, str]] = {}
@@ -2049,6 +2050,35 @@ class LabelingSession:
             self._proposed_counts_cache = (self.proposals_sha, self.proposals, dict(proposed))
         return proposed
 
+    def triage_targets(self) -> dict[int, str]:
+        """``document.json`` ``targets`` of the open PDF as {0-based page: reason}:
+        why a page is worth labeling (DEVICES boxes, text hits, the OpenRouter
+        page screener). Read-only hints; nothing here marks a page done."""
+        if not self.pdf:
+            return {}
+        path = self.out_dir / "document.json"
+        try:
+            stat = path.stat()
+        except OSError:
+            return {}
+        key = (stat.st_size, stat.st_mtime_ns)
+        if self._triage_cache is not None and self._triage_cache[0] == key:
+            return self._triage_cache[1]
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8")).get("targets") or {}
+        except (OSError, ValueError, AttributeError):
+            raw = {}
+        targets: dict[int, str] = {}
+        for page, reason in raw.items() if isinstance(raw, dict) else ():
+            try:
+                number = int(page)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= number <= self.page_count and isinstance(reason, str):
+                targets[number - 1] = reason
+        self._triage_cache = (key, targets)
+        return targets
+
     def page_overview(self) -> dict:
         """Which pages need review, without opening them: counts from every
         saved page (the document's labels file, parsed once per change), and
@@ -2068,7 +2098,8 @@ class LabelingSession:
                         and self._saved_overview_cache[0] is raw_doc
                         and self._saved_overview_cache[1] == self.proposals_sha
                         and self._saved_overview_cache[2] is self.proposals):
-                    return {"page_count": self.page_count, "pages": list(self._saved_overview_cache[3])}
+                    return {"page_count": self.page_count, "pages": list(self._saved_overview_cache[3]),
+                            "triage": self.triage_targets()}
                 proposed = self._proposed_page_counts()
                 record_sha = (raw_doc.get("proposals") or {}).get("sha256")
                 for key, data in raw_doc["pages"].items():
@@ -2092,8 +2123,10 @@ class LabelingSession:
                 pages_list = [rows[k] for k in sorted(rows)]
                 if self.proposals_sha is not None:
                     self._saved_overview_cache = (raw_doc, self.proposals_sha, self.proposals, pages_list)
-                return {"page_count": self.page_count, "pages": list(pages_list)}
-        return {"page_count": self.page_count, "pages": [rows[k] for k in sorted(rows)]}
+                return {"page_count": self.page_count, "pages": list(pages_list),
+                        "triage": self.triage_targets()}
+        return {"page_count": self.page_count, "pages": [rows[k] for k in sorted(rows)],
+                "triage": self.triage_targets()}
 
     @staticmethod
     def _overview_row(path: Path, index: int, rows: dict, cache: dict) -> None:
@@ -2240,6 +2273,7 @@ class LabelingSession:
                 "proposals_version": self.proposals_sha,
                 "training_ready": self.is_training_ready(),
                 "page_presence_suggestion": self.page_presence.get(index),
+                "triage": self.triage_targets().get(index),
                 "mode": "edit" if self.edit else "pdf",
                 "json_filename": json_path.name if self.edit else f"{json_path.name} (page {index + 1})",
                 "json_path": str(json_path),
@@ -2386,6 +2420,7 @@ class LabelingSession:
             # another drawing's geometry and page verdicts.
             self.walls = []
             self.page_presence = {}
+            self._triage_cache = None
             self.source_hash = cached_sha256(self.pdf)
             self.source_stat = self.pdf.stat()
             fitz = _import_fitz()

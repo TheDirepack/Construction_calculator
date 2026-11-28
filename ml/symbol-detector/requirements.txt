@@ -1,6 +1,7 @@
 numpy
 opencv-python-headless
 pytest
+requests
 
 # FloorPlanCAD path geometry decoding
 svgpathtools

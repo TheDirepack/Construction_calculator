@@ -138,6 +138,7 @@
     <input id="pageJump" type="number" min="1" inputmode="numeric" aria-label="Go to page number"
            title="Type a page number and press Enter (Home / End: first / last page)" style="width:118px;padding:5px 7px;font-size:12.5px;">
     <button id="nextReviewPage" class="ghost" title="Next page with pending boxes, including unopened pages with proposals (Shift+N)">Review ›</button>
+    <button id="nextFlaggedPage" class="ghost" title="Next page flagged as likely to have symbols (page screener / triage) that is not yet marked done (Shift+F)">Flagged ›</button>
     <select id="fileSwitcher" hidden aria-label="Switch existing JSON file" title="Switch existing annotation JSON"></select>
   </div>
   <span class="spacer"></span>
@@ -227,6 +228,7 @@
         <label class="checkbox" title="Training uses this page as verified background (no symbols anywhere)"><input id="verifiedNoSymbols" type="checkbox"> No target symbols on this page</label>
         <label class="checkbox" title="Every electrical symbol on the page has a verified box: the page can be used for validation/testing and as verified background"><input id="pageComplete" type="checkbox"> Every symbol on this page is labeled</label>
       </div>
+      <div id="triageHint" class="small" style="white-space:pre-line" hidden title="Why this page was flagged for labeling (document.json targets). A hint only: it never marks the page."></div>
       <div class="row tight" style="margin-top:6px;margin-bottom:0">
         <button type="button" id="evaluatePageBtn" class="primary" style="flex:1" title="Run the trained symbol detector deterministically on this page and add pending bounding boxes">Evaluate page</button>
         <select id="evalConfidence" aria-label="Model confidence threshold" title="Minimum detector confidence threshold" style="width:96px;flex:0 0 auto;padding:5px 6px">

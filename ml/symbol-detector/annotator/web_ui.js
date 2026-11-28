@@ -1632,6 +1632,12 @@ function refreshControls() {
     }
   }
   $("verifiedNoSymbols").checked = state.doc?.verified_no_symbols === true;
+  const triageHint = $("triageHint");
+  if (triageHint) {
+    const text = state.doc ? formatTriage(state.triage) : "";
+    triageHint.hidden = !text;
+    triageHint.textContent = text;
+  }
   const pending = (state.doc?.instances || []).filter(x => x.review_status !== "accepted").length;
   $("pageComplete").checked = state.doc?.page_complete === true;
   $("pageComplete").disabled = !state.doc || state.doc.verified_no_symbols === true ||
@@ -3592,6 +3598,67 @@ async function nextReviewPage() {
   }
 }
 
+// document.json "targets" reason -> one readable line. The page screener writes
+// "openrouter_decisions:symbols=true;p=0.831;type=electrical_plan;density=sparse;cats=lighting,fire_alarm";
+// other triage sources ("text:electrical", DEVICES boxes) are shown as written.
+function formatTriage(reason) {
+  if (!reason) return "";
+  return String(reason).split(" | ").map(part => {
+    const m = part.match(/^openrouter_decisions:(.*)$/);
+    if (!m) return "Triage: " + part;
+    const f = Object.fromEntries(m[1].split(";").map(kv => kv.split("=")));
+    const verdict = f.symbols === "true" ? "likely symbols" : "maybe symbols";
+    const words = s => String(s || "").replace(/_/g, " ");
+    const bits = [`Screener: ${verdict}` + (f.p ? ` (${Number(f.p).toFixed(2)})` : "")];
+    if (f.type && f.type !== "unknown") bits.push(words(f.type));
+    if (f.cats && f.cats !== "none") bits.push(f.cats.split(",").map(words).join(", "));
+    return bits.join(" · ");
+  }).join("\n");
+}
+
+// The next page with a triage target (page screener, DEVICES, text hits) that
+// is not marked complete or symbol-free, after the one shown (wrapping).
+async function nextFlaggedPage() {
+  if (state.reviewLoading) return;
+  const btn = $("nextFlaggedPage");
+  const docAtStart = state.currentDocPath;
+  state.reviewLoading = true;
+  if (btn) btn.disabled = true;
+  try {
+    let overview;
+    try {
+      const q = docQuery();
+      overview = await api("/api/overview" + (q ? "?" + q.slice(1) : ""));
+    } catch (error) {
+      if (state.currentDocPath === docAtStart) notify("Could not read the page overview: " + (error.message || error), "error");
+      return;
+    }
+    if (state.currentDocPath !== docAtStart) return;
+    const done = new Set((overview.pages || []).filter(r => r.complete || r.no_symbols).map(r => r.page));
+    if (state.doc && (state.doc.page_complete === true || state.doc.verified_no_symbols === true)) done.add(state.page);
+    const triage = overview.triage || {};
+    const strength = reason => {
+      const m = String(reason).match(/openrouter_decisions:symbols=(\w+);p=([\d.]+)/);
+      return m ? Number(m[2]) : 1;
+    };
+    const pages = Object.keys(triage).map(Number).filter(p => !done.has(p)).sort((a, b) => a - b);
+    const from = state.pendingPage ?? state.loadingPage ?? state.page;
+    const next = pages.find(p => p > from) ?? pages[0];
+    if (next === undefined) {
+      notify("No flagged page left in this document (all flagged pages are marked done).", "saved");
+    } else if (next === from) {
+      notify("Only this page is flagged and not yet done.", "warning");
+    } else {
+      notify(`Page ${next + 1}: flagged (${pages.length} flagged page${pages.length === 1 ? "" : "s"} not done` +
+        `, ${pages.filter(p => strength(triage[p]) >= 0.2).length} likely).`);
+      goToPage(next);
+    }
+  } finally {
+    state.reviewLoading = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 function stepPage(delta) {
   const base = state.pendingPage ?? state.loadingPage ?? state.page;
   goToPage(base + delta);
@@ -3832,6 +3899,7 @@ async function loadPage(page, force = false) {
     if ($("docSelect") && state.currentDocPath) $("docSelect").value = state.currentDocPath;
     state.siblingFiles = result.sibling_files || [];
     state.walls = Array.isArray(result.walls) ? result.walls : [];
+    state.triage = typeof result.triage === "string" ? result.triage : null;
     const trainingBox = $("trainingReady");
     if (trainingBox) {
       trainingBox.checked = Boolean(result.training_ready);
@@ -4638,6 +4706,7 @@ function wireEvents() {
 
   $("prevPage").addEventListener("click", () => stepPage(-1));
   $("nextReviewPage").addEventListener("click", nextReviewPage);
+  $("nextFlaggedPage").addEventListener("click", nextFlaggedPage);
   $("trainingReady").addEventListener("change", setTrainingReady);
   $("nextPage").addEventListener("click", () => stepPage(1));
   $("pageJump").addEventListener("keydown", (e) => {
@@ -4855,6 +4924,7 @@ function wireEvents() {
       if (key === "]") { stepPage(1); return; }
       if (key === "home") { event.preventDefault(); goToPage(0); return; }
       if (key === "n" && event.shiftKey) { nextReviewPage(); return; }
+      if (key === "f" && event.shiftKey) { nextFlaggedPage(); return; }
       if (key === "end") { event.preventDefault(); goToPage(state.pageCount - 1); return; }
     }
     if (state.busy) return;
