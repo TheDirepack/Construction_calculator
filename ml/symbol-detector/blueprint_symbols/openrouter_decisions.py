@@ -55,13 +55,17 @@ from annotator.web import (
     sha256_file,
 )
 from blueprint_symbols.blueprint_sets import blueprint_sets
+from blueprint_symbols.rendering import DEFAULT_PAGE_DPI, page_render_scale
 from blueprint_symbols.label_schema import completeness, group_fields, page_header
 
 
 DEFAULT_ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
 DEFAULT_MODEL = "google/gemini-decision-1"
 DEFAULT_API_KEY_ENV = "OPENROUTER_API_KEY"
-DEFAULT_MAX_SIDE = 1400
+DEFAULT_MAX_SIDE = 0
+"""Longest edge of the page image sent to the model; 0 = the annotator's native
+page raster (no downscale). A downscaled sheet is what makes symbols unreadable:
+a 1400 px wide image of a 34-inch sheet is only ~41 dpi."""
 DEFAULT_IMAGE_FORMAT = "jpeg"
 DEFAULT_JPEG_QUALITY = 88
 # has_relevant_symbols cutoff. Calibrated 2026-11-27 against 175 human-settled
@@ -273,6 +277,7 @@ class DecisionConfig:
     api_key_env: str = DEFAULT_API_KEY_ENV
     image_transport: str = DEFAULT_IMAGE_TRANSPORT
     max_side: int = DEFAULT_MAX_SIDE
+    """Longest edge of the page image sent to the model; 0 = native page raster."""
     image_format: str = DEFAULT_IMAGE_FORMAT
     jpeg_quality: int = DEFAULT_JPEG_QUALITY
     threshold: float = DEFAULT_THRESHOLD
@@ -309,6 +314,11 @@ class RenderedPage:
     width: int
     height: int
     sha256: str
+    render_dpi: float = 0.0
+    """DPI of the raster before any transport downscale."""
+    native_width: int = 0
+    native_height: int = 0
+    """Size of that native raster; ``width``/``height`` are what was sent."""
 
 
 class OpenRouterAPIError(RuntimeError):
@@ -1162,23 +1172,37 @@ def render_clean_pdf_page(
     page_index: int,
     *,
     max_side: int = DEFAULT_MAX_SIDE,
+    dpi: float = DEFAULT_PAGE_DPI,
     image_format: str = DEFAULT_IMAGE_FORMAT,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
     doc: Any = None,
 ) -> RenderedPage:
-    """Render one PDF page cleanly without annotations/boxes at bounded resolution."""
+    """Render one PDF page cleanly, without annotations or boxes.
+
+    The page is rasterized at the browser annotator's own scale
+    (``page_render_scale``: ``dpi`` clamped by the page pixel budget), so the
+    model sees the same drawing the human labeler sees. ``max_side`` then only
+    limits the copy sent over the wire; 0 keeps native resolution.
+    """
     own_doc = doc is None
     handle = pymupdf.open(pdf_path) if own_doc else doc
     try:
         page = handle[page_index]
         rect = page.rect * page.rotation_matrix
-        longest = max(float(rect.width), float(rect.height), 1.0)
-        scale = min(float(max_side) / longest, 2.5)
+        scale = page_render_scale(float(rect.width), float(rect.height), dpi)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
     finally:
         if own_doc:
             handle.close()
+
+    native_width, native_height = img.width, img.height
+    if max_side and max(native_width, native_height) > max_side:
+        ratio = float(max_side) / float(max(native_width, native_height))
+        img = img.resize(
+            (max(1, round(native_width * ratio)), max(1, round(native_height * ratio))),
+            Image.LANCZOS,
+        )
 
     raw, mime, b64 = encode_pil_image(img, image_format=image_format, jpeg_quality=jpeg_quality)
     return RenderedPage(
@@ -1188,6 +1212,9 @@ def render_clean_pdf_page(
         width=img.width,
         height=img.height,
         sha256=hashlib.sha256(raw).hexdigest(),
+        render_dpi=round(scale * 72.0, 3),
+        native_width=native_width,
+        native_height=native_height,
     )
 
 
@@ -1578,6 +1605,9 @@ def summarize_page_decision(
         "image_sha256": rendered.sha256,
         "image_width": rendered.width,
         "image_height": rendered.height,
+        "image_dpi": rendered.render_dpi,
+        "image_native_width": rendered.native_width,
+        "image_native_height": rendered.native_height,
         "requested_model": model,
         "model": response.get("model") or model,
         "provider": response.get("provider"),

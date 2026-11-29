@@ -138,13 +138,21 @@ def main():
         )
 
     img = cv2.imread(str(img_full_path)) if img_full_path.exists() else None
-    if img is not None and (img.shape[1], img.shape[0]) != (
-            sheet.image_width, sheet.image_height):
-        raise ValueError("Rendered image dimensions differ from annotation sheet")
-    if img is not None and sheet.image_sha256:
+    if img is not None:
+        width, height = img.shape[1], img.shape[0]
+        # Boxes are page-relative, so another render size is rescaled, not an error.
+        rescaled = (width, height) != (sheet.image_width, sheet.image_height)
+        if rescaled:
+            sheet = sheet.rescaled(width, height)
+            try:
+                sheet.image_path = str(img_full_path.relative_to(origin_dir))
+            except ValueError:
+                sheet.image_path = str(img_full_path)
         observed = hashlib.sha256(img_full_path.read_bytes()).hexdigest()
-        if observed != sheet.image_sha256:
+        if sheet.image_sha256 and not rescaled and observed != sheet.image_sha256:
             raise ValueError("Image checksum differs from the annotated raster")
+        if rescaled:
+            sheet.image_sha256 = observed
 
     # Load walls if provided
     walls = []

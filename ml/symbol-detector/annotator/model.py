@@ -217,7 +217,7 @@ class Instance:
             "instance_id", "symbol_family", "symbol_variant", "discipline",
             "device_type", "bbox_xyxy", "bbox_rotated", "attributes_from_text",
             "device_attributes", "rotation_degrees", "is_truncated", "is_occluded",
-            "uncertain", "anchors", "snap", "snap_vector",
+            "uncertain", "anchors", "snap", "snap_vector", "bbox_norm",
         }
         extra = {k: v for k, v in d.items() if k not in known}
         if "bbox_rotated" in d and d["bbox_rotated"] is not None:
@@ -268,7 +268,10 @@ class Sheet:
     @classmethod
     def load(cls, path) -> "Sheet":
         from pathlib import Path
-        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Sheet":
         known = {"format_version", "source_id", "source_license", "project_family_id",
                  "document_id", "page_index", "source_type", "image_path",
                  "image_sha256", "image_width", "image_height", "coordinate_system",
@@ -307,7 +310,14 @@ class Sheet:
             "instances": [i.to_dict() for i in self.instances],
         }
         d.update(self.extra)
-        return d
+        from annotator import coordinates
+        return coordinates.with_page_relative_document(d)
+
+    def rescaled(self, width: int, height: int) -> "Sheet":
+        """This sheet on a raster of another size: every box keeps its place
+        on the drawing because positions are stored page-relative."""
+        from annotator import coordinates
+        return Sheet.from_dict(coordinates.rescale_document(self.to_dict(), width, height))
 
     def save(self, path) -> None:
         from pathlib import Path

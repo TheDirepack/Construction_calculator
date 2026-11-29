@@ -34,6 +34,8 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
+from annotator import coordinates
+
 FORMAT_VERSION = 2
 KIND = "document_labels"
 SUFFIX = "_labels.json"
@@ -291,12 +293,15 @@ def write_page(folder: Path, prefix: str, page: int, entry: dict, *,
         current = data["pages"].get(str(page))
         if expected_revision is not ... and page_revision(current) != expected_revision:
             raise StaleRevision(f"page {page} changed since it was read")
-        data["pages"][str(page)] = copy.deepcopy(entry)
+        # Every writer stores the page-relative position of every box, so a
+        # page re-rendered at another size is rescaled instead of rejected.
+        stored = coordinates.with_page_relative_document(copy.deepcopy(entry))
+        data["pages"][str(page)] = stored
         data["format_version"] = FORMAT_VERSION
         if proposals is not None:
             data["proposals"] = copy.deepcopy(proposals)
         _write_file(path, data)
-    return page_revision(entry)
+    return page_revision(stored)
 
 
 def set_proposals_record(folder: Path, prefix: str, record: dict) -> None:

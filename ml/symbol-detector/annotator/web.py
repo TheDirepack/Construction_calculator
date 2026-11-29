@@ -38,7 +38,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-from annotator import agent_api
+from annotator import agent_api, coordinates
+from blueprint_symbols.rendering import (
+    DEFAULT_PAGE_DPI,
+    MAX_PAGE_PIXELS,
+    page_render_scale,
+)
 from blueprint_symbols.label_schema import (
     weatherproof_attribute,
     canonical_device,
@@ -125,7 +130,7 @@ except ImportError:
 
 
 MAX_BODY_BYTES = 4 * 1024 * 1024
-MAX_PDF_PIXELS = 30_000_000
+MAX_PDF_PIXELS = MAX_PAGE_PIXELS
 ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]{1,120}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 MODULE_DIR = Path(__file__).resolve().parent
@@ -504,12 +509,13 @@ PROPOSER_MAX_PIXELS = 20_000_000     # --max-pixels default of the SAM / Circuit
 
 
 def render_scale(page_width_pt: float, page_height_pt: float, dpi: float, max_pixels: int) -> float:
-    """Pixels per PDF point of a page rendered at ``dpi`` under a pixel-count cap
-    (the rule of ``render_pdf_page`` and of the PDF proposal scanners)."""
-    factor = dpi / 72.0
-    if page_width_pt * factor * page_height_pt * factor > max_pixels:
-        factor = math.sqrt(max_pixels / max(1.0, page_width_pt * page_height_pt))
-    return factor
+    """Pixels per PDF point of a page rendered at ``dpi`` under a pixel-count cap.
+
+    Kept as a local name for the annotator's callers; the rule itself lives in
+    ``blueprint_symbols.rendering`` so the browser, the pre-labeler and the VLM
+    screener rasterize a page identically.
+    """
+    return page_render_scale(page_width_pt, page_height_pt, dpi, max_pixels)
 
 
 def proposal_pixel_factor(page, dpi: float, render_dpi: float, max_pixels=None) -> float:
@@ -604,9 +610,7 @@ def _worker_open_pdf(fitz, source: Path):
 
 def _pixmap_for_page(fitz, doc, index: int, dpi: int):
     sheet = doc[index]
-    factor = dpi / 72.0
-    if sheet.rect.width * factor * sheet.rect.height * factor > MAX_PDF_PIXELS:
-        factor = math.sqrt(MAX_PDF_PIXELS / (sheet.rect.width * sheet.rect.height))
+    factor = page_render_scale(sheet.rect.width, sheet.rect.height, dpi, MAX_PDF_PIXELS)
     return sheet.get_pixmap(matrix=fitz.Matrix(factor, factor), alpha=False)
 
 
@@ -1824,14 +1828,19 @@ class LabelingSession:
                 raise RevisionConflict("source image reference changed during labeling; reopen the session")
             if self.pdf and data.get("source_pdf_sha256") != self.source_hash:
                 raise RevisionConflict("annotation belongs to another PDF revision")
-            if data.get("image_width") is not None and int(data["image_width"]) != width:
-                raise RevisionConflict("annotation dimensions differ from rendered image")
-            if data.get("image_height") is not None and int(data["image_height"]) != height:
-                raise RevisionConflict("annotation dimensions differ from rendered image")
+            # Labels are page-relative: a page saved against another render
+            # size (another DPI, pixel budget or machine) is rescaled onto
+            # this raster, never rejected.
+            size = coordinates.page_size(data)
+            rescaled = size is not None and size != (float(width), float(height))
+            if rescaled:
+                data = coordinates.rescale_document(data, width, height)
             data["image_width"] = width
             data["image_height"] = height
             stored_sha = data.get("image_sha256")
-            if stored_sha not in (None, "", image_hash):
+            if rescaled:
+                data["image_sha256"] = image_hash
+            elif stored_sha not in (None, "", image_hash):
                 if self.edit and not SHA256_PATTERN.fullmatch(str(stored_sha)):
                     data["image_sha256"] = image_hash
                 else:
@@ -1861,9 +1870,7 @@ class LabelingSession:
             return found[1], found[2]
         with self._with_fitz_doc() as (fitz, doc):
             sheet = doc[index]
-            factor = self.dpi / 72.0
-            if sheet.rect.width * factor * sheet.rect.height * factor > MAX_PDF_PIXELS:
-                factor = math.sqrt(MAX_PDF_PIXELS / (sheet.rect.width * sheet.rect.height))
+            factor = page_render_scale(sheet.rect.width, sheet.rect.height, self.dpi, MAX_PDF_PIXELS)
             rect = (sheet.rect * fitz.Matrix(factor, factor)).irect
             return rect.width, rect.height
 
@@ -2790,6 +2797,7 @@ class LabelingSession:
             baseline.update(completeness(
                 verified_no_symbols=baseline.get("verified_no_symbols", False) is True,
                 page_complete=baseline.get("page_complete") is True))
+            baseline = coordinates.with_page_relative_document(baseline)
             if self.edit:
                 encoded = (json.dumps(baseline, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
                 _atomic_bytes(self._json_path(index), encoded)
@@ -3196,7 +3204,7 @@ def main() -> None:
     parser.add_argument("--sheet-gate-confidence", type=float, default=0.90,
                         help="Cutoff used on non-electrical sheets with --sheet-gate raise (default 0.90)")
     parser.add_argument("--page", type=int, default=0, help="Initial 0-based page/file index")
-    parser.add_argument("--dpi", type=int, default=150)
+    parser.add_argument("--dpi", type=int, default=int(DEFAULT_PAGE_DPI))
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Listen host (default 0.0.0.0 for LAN access)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--open-browser", action="store_true")

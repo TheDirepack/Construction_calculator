@@ -1,6 +1,7 @@
 """Offline tests for the OpenRouter Decisions API multimodal page screener."""
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 from unittest import mock
@@ -13,8 +14,10 @@ import requests
 from annotator import agent_cli, document_labels, label_store
 from annotator.web import LabelingSession
 from blueprint_symbols.label_schema import completeness, pending_instance
+from blueprint_symbols.rendering import MAX_PAGE_PIXELS, page_render_scale
 from blueprint_symbols.openrouter_decisions import (
     CATEGORY_SPECS,
+    DEFAULT_MAX_SIDE,
     DEFAULT_MODEL,
     DEFAULT_RATE_LIMIT_WAIT_S,
     DecisionConfig,
@@ -35,8 +38,11 @@ from blueprint_symbols.openrouter_decisions import (
     normalize_usage,
     pdf_sha256_fast,
     read_openrouter_env_file,
+    render_clean_pdf_page,
     resolve_api_key,
     serialize_decisions_payload,
+    summarize_page_decision,
+    UntaggedPage,
 )
 from scripts_apply_openrouter_decisions import main as apply_cli_main
 from scripts_decide_symbol_pages import main as cli_main
@@ -1145,3 +1151,60 @@ def test_apply_defaults_never_mark_model_negatives_verified(tmp_path):
 
     with pytest.raises(ValueError, match="negative_threshold"):
         apply_decisions_to_label_store(records, store=bp, write_negatives=True)
+
+
+def test_screened_page_is_the_browser_annotator_raster(tmp_path):
+    """The model must see the same page raster the human labeler sees.
+
+    A 1400 px wide image of a 34-inch sheet is ~41 dpi: symbols are 2-3 px and
+    the screener cannot judge them. The renderer therefore rasterizes at the
+    annotator's own scale and only downscales the copy sent over the wire.
+    """
+    pdf = _make_pdf(tmp_path / "LETTER.pdf", ["electrical"])
+    rendered = render_clean_pdf_page(pdf, 0)
+
+    assert (rendered.width, rendered.height) == (1275, 1650)   # 612x792 pt at 150 dpi
+    assert (rendered.native_width, rendered.native_height) == (1275, 1650)
+    assert rendered.render_dpi == pytest.approx(150.0)
+    assert Image.open(io.BytesIO(rendered.raw_bytes)).size == (1275, 1650)
+
+    session = LabelingSession(pdf=pdf, out_dir=tmp_path / "labels")
+    assert session.page_pixel_size(0) == (rendered.native_width, rendered.native_height)
+
+
+def test_transport_downscale_keeps_the_source_raster_and_reports_it(tmp_path):
+    pdf = _make_pdf(tmp_path / "LETTER.pdf", ["electrical"])
+    rendered = render_clean_pdf_page(pdf, 0, max_side=200)
+
+    assert max(rendered.width, rendered.height) == 200
+    assert (rendered.native_width, rendered.native_height) == (1275, 1650)
+    assert rendered.render_dpi == pytest.approx(150.0)
+    assert Image.open(io.BytesIO(rendered.raw_bytes)).size == (rendered.width, rendered.height)
+
+
+def test_decision_record_states_the_dpi_that_was_actually_sent(tmp_path):
+    pdf = _make_pdf(tmp_path / "LETTER.pdf", ["electrical"])
+    rendered = render_clean_pdf_page(pdf, 0, max_side=400)
+    page = UntaggedPage(pdf_path=pdf.resolve(), pdf_sha256="0" * 64, page_index=0,
+                        pdf_page=1, page_count=1)
+    record = summarize_page_decision(page=page, rendered=rendered, response={},
+                                     model=DEFAULT_MODEL, prompt_prefix_fp="fp")
+    assert record["image_dpi"] == pytest.approx(150.0)
+    assert (record["image_native_width"], record["image_native_height"]) == (1275, 1650)
+    assert (record["image_width"], record["image_height"]) == (309, 400)
+
+
+def test_screening_defaults_to_native_resolution_and_rejects_negative_max_side():
+    assert DEFAULT_MAX_SIDE == 0
+    assert DecisionConfig().max_side == 0
+    with pytest.raises(SystemExit):
+        cli_main(["--max-side", "-1"])
+
+
+def test_page_render_scale_clamps_only_the_largest_sheets():
+    letter = page_render_scale(612, 792, 150)
+    assert letter == pytest.approx(150 / 72.0)
+    huge = page_render_scale(48 * 72, 36 * 72, 150, 20_000_000)
+    assert huge < 150 / 72.0
+    assert (48 * 72 * huge) * (36 * 72 * huge) == pytest.approx(20_000_000, rel=1e-9)
+    assert MAX_PAGE_PIXELS >= 20_000_000

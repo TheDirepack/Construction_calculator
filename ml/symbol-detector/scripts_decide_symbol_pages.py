@@ -80,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start-page", type=int, default=1, help="1-based page number to start at (default: 1)")
     parser.add_argument("--limit", type=int, help="Maximum total untagged pages to screen across all PDFs")
     parser.add_argument("--max-pages-per-pdf", type=int, help="Maximum untagged pages to screen per PDF")
-    parser.add_argument("--max-side", type=int, help=f"Max rendered page dimension in pixels (default: {DEFAULT_MAX_SIDE})")
+    parser.add_argument("--max-side", type=int, help=f"Max rendered page dimension in pixels; 0 keeps the annotator's native page raster (default: {DEFAULT_MAX_SIDE})")
     parser.add_argument("--image-format", choices=("jpeg", "png"), help=f"Page image format (default: {DEFAULT_IMAGE_FORMAT})")
     parser.add_argument("--jpeg-quality", type=int, help=f"JPEG quality 1-100 (default: {DEFAULT_JPEG_QUALITY})")
     parser.add_argument(
@@ -206,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
         provider=file_cfg.get("provider"),
         session_id=args.session_id or file_cfg.get("session_id"),
     )
+    if cfg.max_side < 0:
+        parser.error("--max-side must be 0 (native page resolution) or a positive pixel count")
 
     questions = load_questions_file(args.questions_file) if args.questions_file else None
 
