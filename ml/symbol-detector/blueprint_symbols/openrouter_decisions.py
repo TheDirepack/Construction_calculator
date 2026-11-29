@@ -1061,13 +1061,41 @@ def load_tagged_pages_for_pdf(
     return tagged
 
 
+def _pdfs_from_start(pdfs: list[Path], start_at: str | Path | None) -> list[Path]:
+    """The sorted walk from ``start_at`` onwards.
+
+    ``start_at`` is a PDF path (absolute or relative) or just a file name. A
+    run that stopped half-way is resumed by naming the document it reached
+    instead of rebuilding an explicit list of every remaining file.
+    """
+    if start_at is None:
+        return pdfs
+    wanted = Path(start_at).expanduser()
+    if wanted.is_file():
+        target = wanted.resolve()
+        for index, pdf in enumerate(pdfs):
+            if pdf == target:
+                return pdfs[index:]
+    name = wanted.name.casefold()
+    matches = [i for i, pdf in enumerate(pdfs) if pdf.name.casefold() == name]
+    if len(matches) == 1:
+        return pdfs[matches[0]:]
+    if not matches:
+        raise ValueError(f"--start-at {wanted} is not among the discovered PDFs")
+    raise ValueError(f"--start-at {wanted} matches {len(matches)} PDFs; give a full path")
+
+
 def discover_input_pdfs(
     inputs: list[Path] | None = None,
     *,
     blueprints_dir: Path | None = None,
     include_evaluation: bool = False,
+    start_at: str | Path | None = None,
 ) -> list[Path]:
-    """Discover PDFs from explicit inputs or a ``1_blueprints`` root."""
+    """Discover PDFs from explicit inputs or a ``1_blueprints`` root.
+
+    ``start_at`` trims the sorted walk to begin at that document.
+    """
     if not inputs:
         bp_root = Path(blueprints_dir) if blueprints_dir is not None else label_store.default_store()
         sets = blueprint_sets(bp_root)
@@ -1077,7 +1105,7 @@ def discover_input_pdfs(
         deduped = sorted(dict.fromkeys(p.resolve() for p in pdfs))
         if not deduped:
             raise ValueError(f"no PDFs found in {bp_root}")
-        return deduped
+        return _pdfs_from_start(deduped, start_at)
 
     found: set[Path] = set()
     for item in inputs:
@@ -1100,7 +1128,7 @@ def discover_input_pdfs(
             raise ValueError(f"not an existing PDF or directory: {item}")
     if not found:
         raise ValueError("no PDFs found")
-    return sorted(found)
+    return _pdfs_from_start(sorted(found), start_at)
 
 
 def iter_untagged_pages(
@@ -1783,6 +1811,7 @@ def run_screening(
     inputs: list[Path] | None = None,
     blueprints_dir: Path | None = None,
     include_evaluation: bool = False,
+    start_at: str | Path | None = None,
     store: Path | None = None,
     start_page: int = 1,
     limit: int | None = None,
@@ -1849,6 +1878,7 @@ def run_screening(
         inputs,
         blueprints_dir=blueprints_dir,
         include_evaluation=include_evaluation,
+        start_at=start_at,
     )
 
     completed_keys: set[tuple[str, int]] = set()

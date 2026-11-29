@@ -29,6 +29,7 @@ from blueprint_symbols.openrouter_decisions import (
     build_symbol_reference_sheet,
     default_openrouter_env_files,
     default_questions,
+    discover_input_pdfs,
     export_page_presence_queue,
     extract_choice_answer,
     extract_noul_probability,
@@ -202,6 +203,19 @@ def test_start_page_limit_and_multi_pdf_iteration(tmp_path):
         ("B.pdf", 1),
         ("B.pdf", 2),
     ]
+
+
+def test_start_at_begins_the_sorted_walk_at_a_document(tmp_path):
+    folder = tmp_path / "pdfs"
+    a = _make_pdf(folder / "A.pdf", ["notes"])
+    b = _make_pdf(folder / "B.pdf", ["electrical"])
+    c = _make_pdf(folder / "C.pdf", ["electrical"])
+
+    assert discover_input_pdfs([folder]) == [a, b, c]
+    assert discover_input_pdfs([folder], start_at=Path("B.pdf")) == [b, c]
+    assert discover_input_pdfs([folder], start_at=b) == [b, c]
+    with pytest.raises(ValueError, match="not among"):
+        discover_input_pdfs([folder], start_at=Path("Z.pdf"))
 
 
 def test_zero_context_leakage_and_strict_prefix_caching(tmp_path):

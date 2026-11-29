@@ -78,6 +78,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also screen evaluation PDFs when auto-discovering 1_blueprints",
     )
     parser.add_argument("--start-page", type=int, default=1, help="1-based page number to start at (default: 1)")
+    parser.add_argument(
+        "--start-at",
+        type=Path,
+        help="Begin the sorted PDF walk at this document (path or file name) and continue from there",
+    )
     parser.add_argument("--limit", type=int, help="Maximum total untagged pages to screen across all PDFs")
     parser.add_argument("--max-pages-per-pdf", type=int, help="Maximum untagged pages to screen per PDF")
     parser.add_argument("--max-side", type=int, help=f"Max rendered page dimension in pixels; 0 keeps the annotator's native page raster (default: {DEFAULT_MAX_SIDE})")
@@ -249,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
             inputs=args.inputs or None,
             blueprints_dir=args.blueprints_dir,
             include_evaluation=args.include_evaluation,
+            start_at=args.start_at,
             store=args.store,
             start_page=args.start_page,
             limit=args.limit,
