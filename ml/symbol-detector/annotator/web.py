@@ -2252,6 +2252,67 @@ class LabelingSession:
         validate_instances(instances, int(image.shape[1]), int(image.shape[0]))
         return {"instances": instances, **stats}
 
+    def sam3_find_similar(self, index: int, *, family: object, variant: object,
+                          positives: object, negatives: object, threshold: object = 0.5) -> dict:
+        """Local SAM 3 exemplar search: boxes of one class drawn on this page (positive)
+        plus rejected detections (negative) -> pending proposals of the same class."""
+        if not isinstance(family, str) or not family.strip() or not isinstance(variant, str) or not variant.strip():
+            raise LabelingError("choose the device class to search for")
+        if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                or not math.isfinite(threshold) or not 0.05 <= threshold <= 0.95):
+            raise LabelingError("threshold must be between 0.05 and 0.95")
+
+        def boxes_of(value: object, name: str, cap: int) -> list[list[float]]:
+            if not isinstance(value, list) or len(value) > cap:
+                raise LabelingError(f"{name} must be a short list of boxes")
+            out = []
+            for box in value:
+                if (not isinstance(box, list) or len(box) != 4 or
+                        any(type(v) not in (int, float) or not math.isfinite(v) for v in box)):
+                    raise LabelingError(f"{name} must hold [x0, y0, x1, y1] boxes")
+                out.append([float(v) for v in box])
+            return out
+
+        pos = boxes_of(positives, "positives", 200)
+        neg = boxes_of(negatives, "negatives", 200)
+        if not pos:
+            raise LabelingError("draw at least one box of this device class on the page first")
+        with self.lock:
+            _, _, img_path = self._load(index)
+        import cv2
+        import time
+        from blueprint_symbols import sam3_local
+        from blueprint_symbols.label_schema import pending_instance
+
+        image = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise LabelingError(f"could not read rendered page image: {img_path.name}")
+        h, w = image.shape[:2]
+        t0 = time.perf_counter()
+        try:
+            dets, stats = sam3_local.find_similar(image, pos, neg, threshold=float(threshold))
+        except sam3_local.Sam3Unavailable as exc:
+            raise LabelingError(str(exc)) from exc
+        except ValueError as exc:
+            raise LabelingError(str(exc)) from exc
+        instances = []
+        for score, x0, y0, x1, y1 in dets:
+            box = [round(max(0.0, min(float(w), v)), 3) for v in (x0, y0)] + \
+                  [round(max(0.0, min(float(w), x1)), 3), round(max(0.0, min(float(h), y1)), 3)]
+            if box[2] - box[0] < 2.0 or box[3] - box[1] < 2.0:
+                continue
+            instances.append(pending_instance(
+                f"m_sam3_{len(instances) + 1}", family, variant, box, review_source="model",
+                discipline=discipline_for(family), device_type=family, model_tag="sam3_local",
+                model_confidence=round(float(score), 4), model_review_required=True,
+                model_review_reasons=["sam3_exemplar_match"]))
+        validate_instances(instances, int(w), int(h))
+        return {"instances": instances, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1), **stats}
+
+    def sam3_info(self) -> dict:
+        from blueprint_symbols import sam3_local
+        return sam3_local.availability()
+
     def page_document(self, index: int) -> tuple[dict, str | None, Path]:
         """Public accessor for the page JSON, its revision and rendered image path."""
         with self.lock:
@@ -2985,6 +3046,7 @@ def make_handler(session: LabelingSession):
                         "current_doc_path": str(session.pdf.resolve()) if session.pdf else (str(session.edit.resolve()) if session.edit else ""),
                         "device_catalog": session.device_catalog,
                         "detector": session.detector_info(),
+                        "sam3": session.sam3_info(),
                     })
                 elif url.path == "/api/device_catalog":
                     self._json(200, session.device_catalog)
@@ -3062,7 +3124,7 @@ def make_handler(session: LabelingSession):
             valid_endpoints = (
                 "/api/save", "/api/validate", "/api/open", "/api/snap", "/api/evaluate_page",
                 "/api/document", "/api/server_export", "/api/server_import",
-                "/api/agent/act", "/api/prefetch", "/api/training_ready",
+                "/api/agent/act", "/api/prefetch", "/api/training_ready", "/api/sam3_similar",
             )
             if url.path not in valid_endpoints:
                 self._json(404, {"error": "unknown endpoint"})
@@ -3098,6 +3160,13 @@ def make_handler(session: LabelingSession):
                     return
                 if url.path == "/api/prefetch":
                     self._json(200, session.prefetch(data.get("path"), data.get("pages", [0])))
+                    return
+                if url.path == "/api/sam3_similar":
+                    target, page_idx = self._doc_page(url.query)
+                    self._json(200, target.sam3_find_similar(
+                        page_idx, family=data.get("symbol_family"), variant=data.get("symbol_variant"),
+                        positives=data.get("positives"), negatives=data.get("negatives", []),
+                        threshold=data.get("threshold", 0.5)))
                     return
                 if url.path == "/api/evaluate_page":
                     target, page_idx = self._doc_page(url.query)

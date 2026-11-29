@@ -1631,6 +1631,14 @@ function refreshControls() {
       evalBtn.title = `Evaluate current page deterministically with ${det.model_name || "detector"}${epochTxt}${fitTxt} and add pending bounding boxes`;
     }
   }
+  const samBtn = $("sam3SimilarBtn");
+  if (samBtn) {
+    const ok = Boolean(state.sam3Info?.available);
+    samBtn.disabled = !ok || !state.doc || state.busy;
+    const samSel = $("sam3Threshold");
+    if (samSel) samSel.disabled = samBtn.disabled;
+    if (!ok) samBtn.title = "Local SAM 3 is not set up (see sam3_local/README.md)";
+  }
   $("verifiedNoSymbols").checked = state.doc?.verified_no_symbols === true;
   const triageHint = $("triageHint");
   if (triageHint) {
@@ -3803,6 +3811,92 @@ async function evaluateCurrentPage() {
   }
 }
 
+// Local SAM 3 exemplar search. The selected box picks the device class; every
+// verified box of that class on this page is a positive example and every
+// rejected proposal of that class is a negative example.
+async function findSimilarSam3() {
+  flushPendingInputs();
+  if (state.busy || !state.doc) return;
+  const target = chosen();
+  if (!target) {
+    notify("Select one box of the device you want to find more of first.", "warning");
+    return;
+  }
+  const sameClass = (x) => x.symbol_family === target.symbol_family &&
+    (x.symbol_variant || "unspecified") === (target.symbol_variant || "unspecified");
+  let positives = (state.doc.instances || []).filter(x => sameClass(x) && x.review_status === "accepted");
+  if (!positives.length) positives = [target];
+  const negatives = (state.doc.rejected_proposals || []).filter(sameClass);
+  const threshold = Number($("sam3Threshold")?.value || 0.5);
+  const pageAtStart = state.page;
+  const docAtStart = state.currentDocPath;
+  const btn = $("sam3SimilarBtn");
+  state.busy = true;
+  if (btn) btn.textContent = "SAM 3 running...";
+  refreshControls();
+  notify(`SAM 3 searching page ${pageAtStart + 1} for ${target.symbol_variant || target.symbol_family} ` +
+    `(${positives.length} example${positives.length === 1 ? "" : "s"}, ${negatives.length} counter-example${negatives.length === 1 ? "" : "s"}). ` +
+    "This can take a few minutes...");
+  try {
+    const res = await api(`/api/sam3_similar?page=${pageAtStart}${docQuery()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+      body: JSON.stringify({
+        symbol_family: target.symbol_family,
+        symbol_variant: target.symbol_variant || "unspecified",
+        positives: positives.map(x => x.bbox_xyxy),
+        negatives: negatives.map(x => x.bbox_xyxy),
+        threshold,
+      }),
+    });
+    if (!state.doc || state.page !== pageAtStart || state.currentDocPath !== docAtStart) return;
+    const existing = state.doc.instances || [];
+    // A new SAM 3 run replaces earlier unreviewed SAM 3 proposals only.
+    const kept = existing.filter(x => !(x.model_tag === "sam3_local" && x.review_status !== "accepted"));
+    const rejected = state.doc.rejected_proposals || [];
+    const usedIds = new Set([...kept, ...rejected].map(x => String(x.instance_id)));
+    const toAdd = [];
+    let skipped = 0;
+    for (const raw of (res.instances || [])) {
+      const bb = raw?.bbox_xyxy;
+      if (!Array.isArray(bb) || bb.length !== 4) continue;
+      if (rejected.some(r => Array.isArray(r.bbox_xyxy) && boxIoU(bb, r.bbox_xyxy) >= 0.45) ||
+          kept.some(k => Array.isArray(k.bbox_xyxy) && boxIoU(bb, k.bbox_xyxy) >= 0.45) ||
+          toAdd.some(k => boxIoU(bb, k.bbox_xyxy) >= 0.45)) {
+        skipped++;
+        continue;
+      }
+      const item = JSON.parse(JSON.stringify(raw));
+      let id = String(item.instance_id);
+      let n = 1;
+      while (usedIds.has(id)) id = `${item.instance_id}_${n++}`;
+      usedIds.add(id);
+      item.instance_id = id;
+      toAdd.push(item);
+    }
+    if (toAdd.length || kept.length !== existing.length) {
+      remember();
+      state.doc.instances = [...kept, ...toAdd];
+      if (toAdd.length) {
+        state.doc.verified_no_symbols = false;
+        state.doc.page_complete = false;
+      }
+      editState();
+      refresh();
+    }
+    const secs = typeof res.elapsed_ms === "number" ? ` in ${(res.elapsed_ms / 1000).toFixed(0)}s` : "";
+    notify(`SAM 3 checked ${res.tiles} tiles${secs}: added ${toAdd.length} pending box${toAdd.length === 1 ? "" : "es"}` +
+      `${skipped ? ` (${skipped} overlapped existing or rejected)` : ""}. Review each one. Ctrl+Z to undo · Ctrl+S to save.`,
+      toAdd.length ? "saved" : "warning");
+  } catch (error) {
+    notify("SAM 3 search failed: " + (error.message || error), "error");
+  } finally {
+    if (btn) btn.textContent = "Find similar (SAM 3)";
+    state.busy = false;
+    refreshControls();
+  }
+}
+
 const SESSION_LOST = "local session authorization required";
 
 async function api(path, options = {}, retried = false) {
@@ -3853,9 +3947,40 @@ async function reattachSession() {
   state.token = fresh.token;
   if ("detector" in fresh) {
     state.detectorInfo = fresh.detector || null;
+    if ("sam3" in fresh) state.sam3Info = fresh.sam3 || null;
     applyRecommendedEvalConfidence(state.detectorInfo);
   }
   notify("Reconnected to the restarted labeling server.", "");
+}
+
+// Remember which PDF and page this browser had open, so a reload (or restarting
+// the server) returns to the same place. Per-browser convenience only: a missing
+// or unusable entry falls back to the server's start page.
+const NAV_KEY = "labeler.position.v1";
+function readNav() {
+  try {
+    const nav = JSON.parse(window.localStorage?.getItem(NAV_KEY) || "null");
+    if (nav && typeof nav === "object") {
+      return { last: typeof nav.last === "string" ? nav.last : "",
+               pages: nav.pages && typeof nav.pages === "object" ? nav.pages : {} };
+    }
+  } catch (_) {}
+  return { last: "", pages: {} };
+}
+function rememberPosition() {
+  if (state.modeKind !== "pdf" || !state.currentDocPath || !state.doc) return;
+  try {
+    const nav = readNav();
+    nav.last = state.currentDocPath;
+    nav.pages[state.currentDocPath] = state.page;
+    const keys = Object.keys(nav.pages);
+    if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete nav.pages[k];
+    window.localStorage?.setItem(NAV_KEY, JSON.stringify(nav));
+  } catch (_) {}
+}
+function rememberedPage(docPath) {
+  const page = readNav().pages[docPath];
+  return Number.isInteger(page) && page >= 0 ? page : 0;
 }
 
 async function loadPage(page, force = false) {
@@ -3957,6 +4082,7 @@ async function loadPage(page, force = false) {
     fit();
     refresh();
     notify(`Loaded ${state.jsonFilename || ("page " + (page + 1))}.`);
+    rememberPosition();
     prefetchAhead();
     scheduleImagePreload(page);
     return true;
@@ -4482,7 +4608,10 @@ async function switchDocument(path) {
     state.redo = [];
     state.selectedIds = new Set();
     state.selectedId = null;
-    if (!(await loadPage(0, true))) throw new Error(state.lastLoadError || "the PDF could not be opened");
+    const wanted = rememberedPage(path);
+    if (!(await loadPage(wanted, true)) && !(wanted !== 0 && await loadPage(0, true))) {
+      throw new Error(state.lastLoadError || "the PDF could not be opened");
+    }
     loadDocumentsList();          // badges refresh in the background
   } catch (err) {
     // Go back to the drawing this tab had open instead of an empty editor.
@@ -4740,6 +4869,7 @@ function wireEvents() {
   $("redo").addEventListener("click", redo);
   $("save").addEventListener("click", savePage);
   if ($("evaluatePageBtn")) $("evaluatePageBtn").addEventListener("click", evaluateCurrentPage);
+  if ($("sam3SimilarBtn")) $("sam3SimilarBtn").addEventListener("click", findSimilarSam3);
   if ($("evalConfidence")) $("evalConfidence").addEventListener("change", () => { state.evalConfidenceManual = true; });
   $("verifiedNoSymbols").addEventListener("change", async (event) => {
     if (!state.doc || state.busy) return;
@@ -4988,6 +5118,7 @@ async function init() {
     const response = await api("/api/session");
     state.token = response.token;
     state.detectorInfo = response.detector || null;
+    state.sam3Info = response.sam3 || null;
     applyRecommendedEvalConfidence(state.detectorInfo);
     state.modeKind = response.mode || state.modeKind;
     state.currentDocName = response.current_doc_name || "";
@@ -4996,8 +5127,22 @@ async function init() {
     populateDeviceCategorySelect();
     updateActiveDevicePill();
     renderInlineDeviceCatalog();
+    // Return to the PDF and page this browser had open. The server's start
+    // page is the fallback when nothing is remembered or it no longer opens.
+    const serverDoc = state.currentDocPath;
+    const nav = readNav();
+    let restored = false;
+    if (state.modeKind === "pdf" && nav.last && nav.last !== serverDoc) {
+      state.currentDocPath = nav.last;
+      const wanted = rememberedPage(nav.last);
+      restored = (await loadPage(wanted, true)) || (wanted !== 0 && await loadPage(0, true));
+      if (!restored) state.currentDocPath = serverDoc;
+    } else if (state.modeKind === "pdf" && nav.last === serverDoc && serverDoc) {
+      const wanted = rememberedPage(serverDoc);
+      restored = (await loadPage(wanted, true)) || (wanted !== 0 && await loadPage(0, true));
+    }
     const docsReady = loadDocumentsList();
-    await loadPage(response.initial_page, true);
+    if (!restored) await loadPage(response.initial_page, true);
     await docsReady;
   } catch (error) {
     notify("Could not start editor: " + (error.message || error), "error");

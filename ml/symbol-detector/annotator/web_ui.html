@@ -243,6 +243,15 @@
           <option value="0.95">Conf ≥ 0.95</option>
         </select>
       </div>
+      <div class="row tight" style="margin-top:6px;margin-bottom:0">
+        <button type="button" id="sam3SimilarBtn" style="flex:1" title="Local SAM 3: select one box of a device, then find more like it on this page. Verified boxes of the same class are positive examples; rejected boxes of that class are negative examples.">Find similar (SAM 3)</button>
+        <select id="sam3Threshold" aria-label="SAM 3 match cutoff" title="Minimum SAM 3 match score" style="width:96px;flex:0 0 auto;padding:5px 6px">
+          <option value="0.35">Match ≥ 0.35</option>
+          <option value="0.50" selected>Match ≥ 0.50</option>
+          <option value="0.65">Match ≥ 0.65</option>
+          <option value="0.80">Match ≥ 0.80</option>
+        </select>
+      </div>
     </section>
 
     <section id="listPanel" class="panel" aria-label="Labels on this page">
