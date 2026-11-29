@@ -7,8 +7,11 @@ Run from ml/symbol-detector:
     python -m annotator.web --pdf plans.pdf --proposals scan_SAM3.json
     python -m annotator.web --pdf plans.pdf --page-presence review_queue.json
 
-All coordinates are original rendered-page pixels, top-left origin. Pages
-remain positive-only and non-exhaustive by default. SAM proposals are
+Boxes are edited as pixels of the current page raster, top-left origin, and
+stored both that way and as fractions of the page (``bbox_norm``, see
+``annotator.coordinates``): a page rendered at another DPI is rescaled onto
+the new raster instead of rejected. Pages remain positive-only and
+non-exhaustive by default. SAM proposals are
 unverified until individually accepted; the UI never attests full coverage.
 No cloud requests or framework dependency. It listens on the LAN by default
 and opens only drawings in 1_blueprints/ and 1_blueprints/evaluation/; labels
@@ -3273,7 +3276,9 @@ def main() -> None:
     parser.add_argument("--sheet-gate-confidence", type=float, default=0.90,
                         help="Cutoff used on non-electrical sheets with --sheet-gate raise (default 0.90)")
     parser.add_argument("--page", type=int, default=0, help="Initial 0-based page/file index")
-    parser.add_argument("--dpi", type=int, default=int(DEFAULT_PAGE_DPI))
+    parser.add_argument("--dpi", type=int, default=int(DEFAULT_PAGE_DPI),
+                        help="Page raster DPI (default %(default)s); saved boxes are "
+                             "page-relative and rescale to whatever DPI is used")
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Listen host (default 0.0.0.0 for LAN access)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--open-browser", action="store_true")
