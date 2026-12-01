@@ -1,5 +1,6 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
+import androidx.compose.runtime.saveable.SaverScope
 import com.thedirepack.constructioncalc.core.math.Rational
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
@@ -236,5 +237,43 @@ class EditorActionsTest {
         val stagedRef = StagedCalibrationRef(id = "s1", zoneId = null, ref = PlanReference(p(0.0, 0.0), p(100.0, 0.0), inches(100)))
         val handle = EndpointHandle(EndpointTarget.StagedReference(stagedRef.id), 0, stagedRef.ref.first)
         assertNull(EditorActions.moveEndpoint(EditorSession(mode = DrawingMode.Reference), drawing, handle, p(5.0, 0.0)).change)
+    }
+
+    @Test fun sessionSaverAndCalibrationDraftSaverRoundTripWithinBundleLimits() {
+        val allowAll = SaverScope { true }
+        val rich = EditorSession(
+            page = 3,
+            mode = DrawingMode.Route,
+            op = EditOp.Tracing(listOf(p(1.0, 2.0), p(10.0, 20.0), p(30.0, 40.0))),
+            selectedZoneId = "zone-7",
+            focusedRouteId = "route-9",
+        )
+        val savedRich = with(SessionSaver) { allowAll.save(rich) }!!
+        val restoredRich = SessionSaver.restore(savedRich)!!
+        assertEquals(rich.page, restoredRich.page)
+        assertEquals(rich.mode, restoredRich.mode)
+        assertEquals(rich.selectedZoneId, restoredRich.selectedZoneId)
+        assertEquals(rich.focusedRouteId, restoredRich.focusedRouteId)
+        assertEquals(rich.op, restoredRich.op)
+
+        // Huge tracing op (>500 points) is dropped so Binder bundles don't overflow, keeping page/mode.
+        val oversized = rich.copy(op = EditOp.Tracing((0..600).map { p(it.toDouble(), it.toDouble()) }))
+        val restoredOversized = SessionSaver.restore(with(SessionSaver) { allowAll.save(oversized) }!!)!!
+        assertEquals(3, restoredOversized.page)
+        assertEquals(DrawingMode.Route, restoredOversized.mode)
+        assertEquals(EditOp.Idle, restoredOversized.op)
+
+        val draft = listOf(StagedCalibrationRef(id = "r1", zoneId = "z1", ref = PlanReference(p(0.0, 0.0), p(50.0, 0.0), inches(120))))
+        val savedDraft = with(CalibrationDraftSaver) { allowAll.save(draft) }!!
+        assertEquals(draft, CalibrationDraftSaver.restore(savedDraft))
+        assertNull(CalibrationDraftSaver.restore(with(CalibrationDraftSaver) { allowAll.save(null) }!!))
+
+        // Draft exceeding 64 KB cap is dropped safely instead of throwing TransactionTooLargeException.
+        val giantDraft = (1..400).map { i ->
+            StagedCalibrationRef(id = "ref-$i-${"x".repeat(80)}", zoneId = null, ref = PlanReference(p(0.0, 0.0), p(i.toDouble(), 0.0), inches(10)))
+        }
+        val boundedSave = with(CalibrationDraftSaver) { allowAll.save(giantDraft) }!!
+        assertEquals("", boundedSave)
+        assertNull(CalibrationDraftSaver.restore(boundedSave))
     }
 }

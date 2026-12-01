@@ -1,14 +1,15 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
 import android.content.Context
+import com.thedirepack.constructioncalc.core.data.AtomicFiles
+import com.thedirepack.constructioncalc.core.data.PlanExports
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import java.io.File
-import java.io.StringWriter
+import java.io.Writer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -155,17 +156,8 @@ private fun cacheFile(context: Context, sha256: String, suffix: String): File? {
 }
 
 private fun writeCacheAtomic(target: File, content: String) {
-    val dir = target.parentFile ?: return
-    if (!dir.exists()) dir.mkdirs()
-    val tmp = File(dir, "${target.name}.${System.nanoTime()}.tmp")
-    try {
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
-            tmp.delete()
-        }
-    } catch (_: Exception) {
-        tmp.delete()
+    runCatching {
+        AtomicFiles.write(target, content.encodeToByteArray(), "${target.name}.")
     }
 }
 
@@ -184,6 +176,8 @@ internal suspend fun indexSheets(context: Context, sha256: String, file: File, u
             }
             return@withContext
         }
+        if (cache != null && cache.isFile) cache.delete()
+        if (!file.isFile) return@withContext
 
         PDFBoxResourceLoader.init(context)
         val resolved = linkedMapOf<Int, SheetLabel>()
@@ -193,7 +187,7 @@ internal suspend fun indexSheets(context: Context, sha256: String, file: File, u
                 for ((index, label) in channel) update(index, label)
             }
             try {
-                PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly().setTempDir(context.cacheDir)).use { pdf ->
+                PDDocument.load(file, PlanExports.pdfBoxMemory(context.cacheDir, file.length())).use { pdf ->
                     val labels = pdf.documentCatalog.pageLabels?.labelsByPageIndices
                     val repeated = labels.orEmpty().asIterable().groupingBy { it }.eachCount()
                         .filterValues { it > 1 }.keys
@@ -215,13 +209,40 @@ internal suspend fun indexSheets(context: Context, sha256: String, file: File, u
                         }
                     }
                 }
+            } catch (_: OutOfMemoryError) {
+                // Keep whatever labels were found so far; don't cache an incomplete pass.
+                channel.close()
+                emitter.join()
+                return@coroutineScope
             } finally {
                 channel.close()
             }
             emitter.join()
+            cache?.let { writeCacheAtomic(it, encodeSheetLabelsCache(resolved)) }
         }
-        cache?.let { writeCacheAtomic(it, encodeSheetLabelsCache(resolved)) }
     }
+
+private class BoundedPageWriter(private val maxChars: Int) : Writer() {
+    private val buffer = StringBuilder()
+
+    override fun write(cbuf: CharArray, off: Int, len: Int) {
+        val remaining = maxChars - buffer.length
+        if (remaining > 0) {
+            buffer.append(cbuf, off, minOf(len, remaining))
+        }
+    }
+
+    override fun flush() = Unit
+
+    override fun close() = Unit
+
+    fun takeAndReset(): String {
+        val text = buffer.toString()
+        buffer.setLength(0)
+        if (buffer.capacity() > maxChars) buffer.trimToSize()
+        return text
+    }
+}
 
 private suspend fun extractPageText(
     pdf: PDDocument,
@@ -229,13 +250,12 @@ private suspend fun extractPageText(
     onText: (Int, String) -> Unit,
 ) {
     val jobContext = currentCoroutineContext()
-    val output = StringWriter()
+    val output = BoundedPageWriter(MAX_PAGE_TEXT_CHARS * 2)
     val stripper = object : PDFTextStripper() {
         override fun processPage(page: PDPage) {
             jobContext.ensureActive()
             super.processPage(page)
-            onText(currentPageNo - 1, output.toString())
-            output.buffer.setLength(0)
+            onText(currentPageNo - 1, output.takeAndReset())
         }
 
         override fun processTextPosition(text: TextPosition) {
@@ -255,17 +275,23 @@ internal suspend fun searchPdfText(context: Context, sha256: String, file: File,
     withContext(Dispatchers.IO) {
         val cache = cacheFile(context, sha256, "text.v1")
         val cached = readCacheText(cache)?.let(::decodePdfTextCache)
+        if (cached == null && cache != null && cache.isFile) cache.delete()
         val index = cached ?: run {
+            if (!file.isFile) return@withContext PdfTextMatches(status = "The original PDF is missing.")
             PDFBoxResourceLoader.init(context)
             val pagesMap = linkedMapOf<Int, String>()
             var hasText = false
-            PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly().setTempDir(context.cacheDir)).use { pdf ->
-                extractPageText(pdf) { page, text ->
-                    if (text.isNotBlank()) {
-                        hasText = true
-                        pagesMap[page] = normalizeSheetText(text).take(MAX_PAGE_TEXT_CHARS)
+            try {
+                PDDocument.load(file, PlanExports.pdfBoxMemory(context.cacheDir, file.length())).use { pdf ->
+                    extractPageText(pdf) { page, text ->
+                        if (text.isNotBlank()) {
+                            hasText = true
+                            pagesMap[page] = normalizeSheetText(text).take(MAX_PAGE_TEXT_CHARS)
+                        }
                     }
                 }
+            } catch (_: OutOfMemoryError) {
+                return@withContext PdfTextMatches(status = "Not enough memory to search text in this PDF.")
             }
             CachedPdfText(hasText, pagesMap).also { built ->
                 cache?.let { writeCacheAtomic(it, encodePdfTextCache(built)) }

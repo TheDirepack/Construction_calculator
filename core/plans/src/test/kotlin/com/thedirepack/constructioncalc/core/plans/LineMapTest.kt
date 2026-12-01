@@ -185,4 +185,39 @@ class LineMapTest {
             assertEquals("curved y at x=$x", curve(snap!!.x), snap.y, 0.75)
         }
     }
+
+    @Test
+    fun vectorCollectorAndGridIgnoreExtremeAndNonFiniteCoordinates() {
+        val collector = VectorPathCollector(doubleArrayOf(0.0, 0.0, 600.0, 400.0), rotate = 0)
+        // Normal valid line
+        collector.moveTo(10.0, 50.0)
+        collector.lineTo(200.0, 50.0)
+        collector.stroke(2.0)
+
+        // Malformed segments (NaN, Infinity, huge coords, huge stroke)
+        collector.moveTo(Double.NaN, 10.0)
+        collector.lineTo(100.0, 10.0)
+        collector.stroke(1.0)
+
+        collector.moveTo(0.0, 0.0)
+        collector.lineTo(1e12, 1e12)
+        collector.stroke(Double.POSITIVE_INFINITY)
+
+        val map = collector.lineMap(minimumLength = 8.0)
+        assertEquals(1, map.lines.size)
+        assertEquals(2.0, map.lines.single().width, 1e-6)
+
+        // Direct LineMap with extreme line does not hang or OOM when building grid & snapping.
+        val hostileMap = LineMap(
+            width = 600.0,
+            height = 400.0,
+            lines = listOf(
+                PlanLine(0.0, 0.0, 1e12, 1e12, 1.0),
+                PlanLine(10.0, 50.0, 200.0, 50.0, 1.0),
+            ),
+            source = LineSource.VECTOR,
+            minimumLength = LineMap.DEFAULT_MINIMUM_LENGTH,
+        )
+        assertNotNull(hostileMap.snap(100.0, 52.0, radius = 10.0, target = SnapTarget.CENTER))
+    }
 }

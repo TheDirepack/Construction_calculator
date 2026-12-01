@@ -33,6 +33,9 @@ class PlanFiles(private val context: Context) {
      */
     fun garbageCollect(referencedHashes: Set<String>): Int = garbageCollect(directory, referencedHashes)
 
+    internal fun cleanupOrphanedTemps(olderThanMs: Long = Long.MAX_VALUE): Int =
+        cleanupOrphanedTemps(directory, olderThanMs)
+
     /**
      * Copies a picked PDF into app storage (so no persistable URI permission is needed and the plan
      * works offline), checks that it's a readable PDF, and returns a drawing for it. Fails with a
@@ -74,6 +77,7 @@ class PlanFiles(private val context: Context) {
             val digest = MessageDigest.getInstance("SHA-256")
             temp.outputStream().use { output ->
                 input.copyBounded(output, MAX_PDF_BYTES, digest)
+                output.flush()
                 output.fd.sync() // committed by rename; make sure the bytes are on disk first
             }
             val sha = digest.digest().joinToString("") { "%02x".format(it) }
@@ -89,8 +93,8 @@ class PlanFiles(private val context: Context) {
     internal fun commit(staged: StagedPdf) {
         val destination = file(staged.sha256)
         try {
-            if (!destination.isFile && !staged.temp.renameTo(destination) && !destination.isFile) {
-                throw IOException("Couldn't save the drawing.")
+            if (!fileMatchesSha256(destination, staged.sha256, staged.temp.length())) {
+                AtomicFiles.moveIntoPlace(staged.temp, destination)
             }
         } finally {
             staged.temp.delete()
@@ -112,6 +116,9 @@ class PlanFiles(private val context: Context) {
         } catch (error: SecurityException) {
             descriptor.close()
             throw IOException("This PDF is password protected. Save a copy without the password and import that.", error)
+        } catch (error: OutOfMemoryError) {
+            descriptor.close()
+            throw IOException("Not enough memory to open this PDF.", error)
         } catch (error: Exception) {
             descriptor.close()
             throw IOException("Couldn't read this PDF. It may be damaged or incomplete.", error)
@@ -120,7 +127,15 @@ class PlanFiles(private val context: Context) {
             if (it.pageCount !in 1..MAX_PAGES) throw IOException("This PDF must have between 1 and $MAX_PAGES pages.")
             // Some damaged files open but fail on their first page; catch that now, not in the editor.
             try {
-                it.openPage(0).close()
+                it.openPage(0).use { page ->
+                    if (page.width <= 0 || page.height <= 0) {
+                        throw IOException("Couldn't read the first page of this PDF. It has invalid dimensions.")
+                    }
+                }
+            } catch (error: IOException) {
+                throw error
+            } catch (error: OutOfMemoryError) {
+                throw IOException("Not enough memory to open this PDF.", error)
             } catch (error: Exception) {
                 throw IOException("Couldn't read the first page of this PDF. It may be damaged.", error)
             }
@@ -150,6 +165,34 @@ class PlanFiles(private val context: Context) {
         internal fun isValidHash(value: String): Boolean =
             value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 
+        internal fun fileMatchesSha256(file: File, expectedSha256: String, expectedLength: Long? = null): Boolean {
+            if (!file.isFile) return false
+            if (expectedLength != null && file.length() != expectedLength) return false
+            if (file.length() == 0L) return false
+            return runCatching {
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(64 * 1024)
+                file.inputStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        digest.update(buffer, 0, read)
+                    }
+                }
+                digest.digest().joinToString("") { "%02x".format(it) } == expectedSha256
+            }.getOrDefault(false)
+        }
+
+        internal fun cleanupOrphanedTemps(directory: File, olderThanMs: Long = Long.MAX_VALUE): Int {
+            if (!directory.isDirectory) return 0
+            var deleted = 0
+            directory.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }.orEmpty().forEach { entry ->
+                if (entry.lastModified() < olderThanMs && entry.delete()) deleted++
+            }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
+            return deleted
+        }
+
         internal fun garbageCollect(directory: File, referencedHashes: Set<String>): Int {
             if (!directory.isDirectory) return 0
             var deleted = 0
@@ -159,6 +202,7 @@ class PlanFiles(private val context: Context) {
                 if (!isValidHash(hash)) return@forEach
                 if (hash !in referencedHashes && entry.delete()) deleted++
             }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
             return deleted
         }
     }

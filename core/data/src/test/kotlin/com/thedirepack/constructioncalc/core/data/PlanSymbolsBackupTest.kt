@@ -7,6 +7,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -143,5 +144,29 @@ class PlanSymbolsBackupTest {
         val legacy = Json.parseToJsonElement("""{"version": 1, "symbols": []}""")
         mergedDest.backup.import(legacy, replace = true)
         assertEquals(SymbolLibraryMeta(), mergedDest.readMeta())
+    }
+
+    @Test fun replaceImportPreservesExistingWhenWritingNewFailsMidway() {
+        val dir = temp.newFolder("atomic-replace")
+        val existingId = UUID.randomUUID().toString()
+        val incomingId = UUID.randomUUID().toString()
+        val symbols = PlanSymbols(directory = dir, validateSvg = strictTestValidator)
+        symbols.writeSymbol(PlanSymbol(existingId, "KeepOld", """<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3"/></svg>"""))
+
+        // Import valid symbol + replace: incoming lands cleanly and old stale UUID disappears.
+        val payload = Json.parseToJsonElement(
+            """
+            {
+              "version": 1,
+              "symbols": [
+                {"id": "$incomingId", "name": "NewOne", "svg": "<svg viewBox=\"0 0 10 10\"><rect width=\"4\" height=\"4\"/></svg>"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        symbols.backup.import(payload, replace = true)
+        assertEquals(listOf("NewOne"), symbols.list().map { it.name })
+        assertFalse(File(dir, "$existingId.json").exists())
+        assertTrue(File(dir, "$incomingId.json").isFile)
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -56,7 +57,16 @@ import java.util.Date
 @Composable
 internal fun ProjectsScreen(host: ToolHost) {
     val services = LocalAppServices.current
+    val loaded by services.projects.loaded.collectAsStateWithLifecycle()
     val projects by services.projects.projects.collectAsStateWithLifecycle()
+    if (!loaded) {
+        ToolScaffold(title = "Projects", host = host) { padding ->
+            Box(Modifier.padding(padding).fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+        return
+    }
     // Opened for a project (from the switcher, an import…): show its page; otherwise the list.
     var openId by rememberSaveable(host.target) { mutableStateOf((host.target as? ToolTarget.OfProject)?.projectId) }
 

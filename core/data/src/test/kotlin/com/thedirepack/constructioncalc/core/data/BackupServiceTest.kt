@@ -212,4 +212,45 @@ class BackupServiceTest {
             io.shutdown()
         }
     }
+
+    @Test fun toolBackupIoExceptionIsRethrownWhileMalformedToolDataIsSkipped() {
+        val projects = ProjectRepository(MemoryProjectStore(), CoroutineScope(Dispatchers.Unconfined), clock = { 1L })
+        val badFormatTool = object : ToolBackup {
+            override fun export(): JsonElement? = null
+            override fun import(data: JsonElement, replace: Boolean) {
+                throw IllegalArgumentException("Unsupported version")
+            }
+        }
+        val ioFailingTool = object : ToolBackup {
+            override fun export(): JsonElement? = null
+            override fun import(data: JsonElement, replace: Boolean) {
+                throw IOException("Storage full")
+            }
+        }
+        val service = BackupService(
+            FakeSettingsPort(),
+            projects,
+            FakeRecentsPort(),
+            mapOf("bad" to badFormatTool, "io" to ioFailingTool),
+            clock = { 1L },
+        )
+        runBlocking {
+            val report = service.restore(
+                BackupDocument(toolData = mapOf("bad" to JsonPrimitive(1))),
+                BackupSections.ALL,
+                ProjectMergeMode.MERGE,
+            )
+            assertTrue(report.lines.none { "Tool data" in it })
+        }
+        val error = assertThrows(IOException::class.java) {
+            runBlocking {
+                service.restore(
+                    BackupDocument(toolData = mapOf("io" to JsonPrimitive(1))),
+                    BackupSections.ALL,
+                    ProjectMergeMode.MERGE,
+                )
+            }
+        }
+        assertEquals("Storage full", error.message)
+    }
 }

@@ -49,6 +49,9 @@ class PlanSymbols internal constructor(
 ) {
     constructor(context: Context) : this(File(context.filesDir, "plan-symbols"), context.applicationContext)
 
+    internal fun cleanupOrphanedTemps(olderThanMs: Long = Long.MAX_VALUE): Int =
+        cleanupOrphanedTemps(directory, olderThanMs)
+
     fun list(): List<PlanSymbol> = directory.listFiles().orEmpty().mapNotNull { file ->
         if (!file.isFile || file.extension != "json") return@mapNotNull null
         val id = file.nameWithoutExtension
@@ -94,7 +97,7 @@ class PlanSymbols internal constructor(
 
     fun remove(id: String) {
         if (isValidUuid(id)) {
-            File(directory, "$id.json").delete()
+            AtomicFiles.delete(File(directory, "$id.json"))
             if (File(directory, META_FILE_NAME).isFile) {
                 val meta = readMeta()
                 val updatedSets = meta.sets.mapValues { (_, ids) -> ids.filterNot { it == id } }
@@ -150,12 +153,19 @@ class PlanSymbols internal constructor(
                 if (runCatching { validateSvg(svg) }.isFailure) continue
                 validated += PlanSymbol(id, name, svg)
             }
+            // Write incoming symbols before removing stale ones so an aborted restore never leaves an empty library.
+            for (symbol in validated) {
+                writeSymbol(symbol)
+            }
             if (replace) {
+                val keepIds = validated.mapTo(mutableSetOf()) { it.id }
+                var deletedAny = false
                 directory.listFiles().orEmpty()
-                    .filter { it.isFile && it.extension == "json" && isValidUuid(it.nameWithoutExtension) }
-                    .forEach { it.delete() }
+                    .filter { it.isFile && it.extension == "json" && isValidUuid(it.nameWithoutExtension) && it.nameWithoutExtension !in keepIds }
+                    .forEach { if (it.delete()) deletedAny = true }
+                if (deletedAny) AtomicFiles.syncDirectory(directory)
                 if (importedMeta != null) writeMeta(importedMeta)
-                else File(directory, META_FILE_NAME).delete()
+                else AtomicFiles.delete(File(directory, META_FILE_NAME))
             } else if (importedMeta != null && !importedMeta.isEmpty) {
                 val existing = readMeta()
                 val mergedSets = LinkedHashMap<String, List<String>>().apply {
@@ -171,9 +181,6 @@ class PlanSymbols internal constructor(
                         recents = (importedMeta.recents + existing.recents).distinct(),
                     ),
                 )
-            }
-            for (symbol in validated) {
-                writeSymbol(symbol)
             }
         }
     }
@@ -241,6 +248,20 @@ class PlanSymbols internal constructor(
         private const val MAX_SETS = 50
         private const val MAX_IDS_PER_SET = 200
         private const val MAX_RECENTS = 24
+
+        fun clearSvgCache() {
+            svgCache.evictAll()
+        }
+
+        internal fun cleanupOrphanedTemps(directory: File, olderThanMs: Long = Long.MAX_VALUE): Int {
+            if (!directory.isDirectory) return 0
+            var deleted = 0
+            directory.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }.orEmpty().forEach { entry ->
+                if (entry.lastModified() < olderThanMs && entry.delete()) deleted++
+            }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
+            return deleted
+        }
     }
 }
 

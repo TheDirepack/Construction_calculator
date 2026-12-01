@@ -66,15 +66,20 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.thedirepack.constructioncalc.core.data.PlanFiles
 import com.thedirepack.constructioncalc.core.data.PlanPhotos
+import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
 import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.Project
+import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 private fun dashLabel(style: PlanDashStyle): String = when (style) {
@@ -402,12 +407,40 @@ internal fun PhotoPinDialog(
     onSave: (photoSha256: String, caption: String) -> Unit,
 ) {
     val context = LocalContext.current
+    val services = LocalAppServices.current
     val photos = remember(context) { PlanPhotos(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var sha256 by rememberSaveable { mutableStateOf<String?>(null) }
     var caption by rememberSaveable { mutableStateOf("") }
     var importing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val photoReleased = remember(sha256) { AtomicBoolean(false) }
+
+    DisposableEffect(sha256, photoReleased) {
+        val staged = sha256
+        val releaseGuard = photoReleased
+        if (staged != null) StorageMaintenance.protectPhoto(staged)
+        onDispose {
+            if (staged != null && releaseGuard.compareAndSet(false, true)) {
+                StorageMaintenance.unprotectPhoto(staged)
+            }
+        }
+    }
+
+    val dismissWithGc = {
+        val app = context.applicationContext
+        val hadStaged = sha256
+        val releaseGuard = photoReleased
+        if (hadStaged != null) {
+            if (releaseGuard.compareAndSet(false, true)) {
+                StorageMaintenance.unprotectPhoto(hadStaged)
+            }
+            services.backgroundScope.launch {
+                StorageMaintenance.garbageCollectMedia(app, services.projects)
+            }
+        }
+        onDismiss()
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -418,6 +451,8 @@ internal fun PhotoPinDialog(
                     sha256 = photos.import(uri)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    error = "Not enough memory to import this photo."
                 } catch (e: Exception) {
                     error = e.message ?: "Could not import this photo."
                 } finally {
@@ -428,7 +463,7 @@ internal fun PhotoPinDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = dismissWithGc,
         title = { Text("Pin field photo") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -460,7 +495,7 @@ internal fun PhotoPinDialog(
                 onClick = { sha256?.let { onSave(it, caption.trim()) } },
             ) { Text("Pin photo") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = dismissWithGc) { Text("Cancel") } },
     )
 }
 
@@ -533,18 +568,14 @@ internal fun PhotoViewerDialog(
         value = if (photoSha256 == null) null else try {
             withContext(Dispatchers.IO) {
                 val file = photos.file(photoSha256)
-                if (!file.isFile) null else BitmapFactory.decodeFile(file.absolutePath)
+                if (!file.isFile) null else decodeSampledPhotoWithOomRetry(file)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: OutOfMemoryError) {
+            null
         } catch (_: Exception) {
             null
-        }
-    }
-    DisposableEffect(bitmap) {
-        val current = bitmap
-        onDispose {
-            if (current != null && !current.isRecycled) current.recycle()
         }
     }
 
@@ -555,9 +586,16 @@ internal fun PhotoViewerDialog(
             scope.launch {
                 try {
                     val newSha = photos.import(uri)
-                    onReplacePhoto(newSha)
+                    StorageMaintenance.protectPhoto(newSha)
+                    try {
+                        onReplacePhoto(newSha)
+                    } finally {
+                        StorageMaintenance.unprotectPhoto(newSha)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    error = "Not enough memory to import this photo."
                 } catch (e: Exception) {
                     error = e.message ?: "Could not import this photo."
                 } finally {
@@ -710,4 +748,25 @@ internal fun PhotoViewerDialog(
             }
         }
     }
+}
+
+private fun decodeSampledPhotoWithOomRetry(file: File, maxEdge: Int = 2048): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val maxSide = max(bounds.outWidth, bounds.outHeight)
+    var sampleSize = 1
+    if (maxSide > 0) {
+        while (maxSide / (sampleSize * 2) >= maxEdge) {
+            sampleSize *= 2
+        }
+    }
+    repeat(4) {
+        try {
+            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            return BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (_: OutOfMemoryError) {
+            sampleSize *= 2
+        }
+    }
+    return null
 }

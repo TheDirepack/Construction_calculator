@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -53,7 +54,16 @@ private val TABS = listOf("Panels", "Runs", "Groups", "Design")
 fun PanelsScreen(host: ToolHost) {
     val services = LocalAppServices.current
     val settings = rememberAppSettings()
+    val loaded by services.projects.loaded.collectAsStateWithLifecycle()
     val projects by services.projects.projects.collectAsStateWithLifecycle()
+    if (!loaded) {
+        ToolScaffold(title = PanelsTool.title, host = host) { padding ->
+            Box(Modifier.padding(padding).fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+        return
+    }
     // Opened for a circuit or run of a project (from Projects or another tool): that project; else the active one.
     val project = projects.firstOrNull { it.id == (host.target?.projectId ?: settings.activeProjectId) }
     var viewArchived by rememberSaveable(project?.id) { mutableStateOf(false) }

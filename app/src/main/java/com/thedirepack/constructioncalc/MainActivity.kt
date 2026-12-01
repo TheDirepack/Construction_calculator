@@ -34,7 +34,9 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
 
@@ -88,6 +90,26 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (savedInstanceState == null) handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val projects = (application as ConstructionCalcApp).services.projects
+        if (projects.saveError.value != null) {
+            projects.retryPendingWrites()
+        }
+    }
+
+    override fun onStop() {
+        val projects = (application as ConstructionCalcApp).services.projects
+        if (projects.hasPendingWrites) {
+            runBlocking {
+                withTimeoutOrNull(750L) {
+                    projects.flush()
+                }
+            }
+        }
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -19,8 +19,10 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
@@ -180,6 +182,19 @@ fun AppShell(imports: Flow<Result<AppFile>>) {
         val damaged = services.projects.damaged.value
         if (damaged.isNotEmpty()) {
             message("${damaged.size} project file${if (damaged.size == 1) "" else "s"} couldn't be read and ${if (damaged.size == 1) "was" else "were"} set aside, not deleted.")
+        }
+    }
+
+    val saveError by services.projects.saveError.collectAsStateWithLifecycle()
+    LaunchedEffect(saveError) {
+        val errorText = saveError ?: return@LaunchedEffect
+        val result = snackbar.showSnackbar(
+            message = "Changes couldn't be saved: $errorText",
+            actionLabel = "Retry",
+            duration = SnackbarDuration.Indefinite,
+        )
+        if (result == SnackbarResult.ActionPerformed) {
+            services.projects.retryPendingWrites()
         }
     }
 

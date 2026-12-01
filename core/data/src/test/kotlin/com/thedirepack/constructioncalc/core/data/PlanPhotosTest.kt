@@ -126,4 +126,18 @@ class PlanPhotosTest {
             ProjectArchive.read(rogueZip.toByteArray().inputStream(), { s, _ -> s.readBytes() }, { s, _ -> s.readBytes() })
         }
     }
+
+    @Test fun selfHealingCommitReplacesCorruptOrZeroByteDestination() {
+        val dir = temp.newFolder("photos_heal")
+        val photos = PlanPhotos(dir, validateHeader = { null })
+        val payload = jpegSample + byteArrayOf(10, 20, 30, 40)
+        val hash = sha256(payload)
+        val dest = photos.file(hash).apply { parentFile!!.mkdirs(); writeBytes(ByteArray(0)) }
+
+        val staged = photos.stage(payload.inputStream(), expectedHash = hash, checkHeader = false)
+        photos.commit(staged)
+
+        assertArrayEquals(payload, dest.readBytes())
+        assertFalse(staged.temp.exists())
+    }
 }

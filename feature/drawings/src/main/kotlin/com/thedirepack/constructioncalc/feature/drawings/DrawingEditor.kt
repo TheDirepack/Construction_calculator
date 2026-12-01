@@ -64,7 +64,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -106,27 +105,18 @@ import com.thedirepack.constructioncalc.feature.drawings.domain.PlanRoute
 import com.thedirepack.constructioncalc.feature.drawings.domain.RouteSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import kotlin.math.roundToInt
 
 /** A route ready for a run: where it was traced and its plan length, for the run's link back. */
 internal data class TracedRoute(val page: Int, val points: List<PlanPoint>, val horizontalInches: Double, val circuitTag: String)
-
-/** Saves the page and tool across configuration changes; a half-done operation is dropped. */
-private val SessionSaver = Saver<EditorSession, List<Any>>(
-    save = { listOf(it.page, it.mode.name) },
-    restore = { saved ->
-        EditorSession(
-            page = (saved[0] as Int).coerceAtLeast(0),
-            mode = DrawingMode.entries.firstOrNull { it.name == saved[1] } ?: DrawingMode.Adjust,
-        )
-    },
-)
 
 @Composable
 internal fun DrawingEditor(
@@ -210,7 +200,9 @@ internal fun DrawingEditor(
     var routeFinished by remember(drawing.id) { mutableStateOf(false) }
     var highlightsVisible by rememberSaveable(drawing.id) { mutableStateOf(true) }
     var editText by remember(drawing.id) { mutableStateOf(false) }
-    var calibrationDraft by remember(drawing.id) { mutableStateOf<List<StagedCalibrationRef>?>(null) }
+    var calibrationDraft by rememberSaveable(drawing.id, stateSaver = CalibrationDraftSaver) {
+        mutableStateOf<List<StagedCalibrationRef>?>(null)
+    }
     val sheetStore = remember(views, drawing.id, drawing.sha256) {
         SheetNavigationStore(views, "${drawing.id}/${drawing.sha256}")
     }
@@ -557,6 +549,10 @@ internal fun DrawingEditor(
                 )
             } catch (stopped: CancellationException) {
                 cancelled = true
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory for symbol recognition.")
+                return@launch
             } catch (error: Exception) {
                 host.showMessage(error.message ?: "Symbol recognition failed.")
                 return@launch
@@ -666,20 +662,21 @@ internal fun DrawingEditor(
             try {
                 if (uri != null) {
                     withContext(Dispatchers.IO) {
-                        file.inputStream().use { input ->
-                            val output = context.contentResolver.openOutputStream(uri, "wt")
-                                ?: throw IOException("Could not open the export destination.")
-                            output.use { input.copyTo(it) }
-                        }
+                        ProjectSharing.copyFileToUri(context, file, uri)
                     }
                     host.showMessage(successMessage)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to save the drawing.")
             } catch (error: Exception) {
                 host.showMessage(error.message ?: errorFallback)
             } finally {
-                file.delete()
+                withContext(NonCancellable + Dispatchers.IO) {
+                    file.delete()
+                }
                 busy = false
             }
         }
@@ -702,16 +699,23 @@ internal fun DrawingEditor(
                 PdfWork.render {
                     file.outputStream().use { stream ->
                         PlanExports.writePdf(context, drawing, stream, { settings.format(it) }, routeLabel)
+                        stream.flush()
+                        runCatching { stream.fd.sync() }
                     }
                 }
                 pendingPdf = file.name
                 pdf.launch("$baseName annotated.pdf")
             } catch (cancelled: CancellationException) {
-                file.delete()
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                pendingPdf = null
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to export the drawing.")
             } catch (error: Exception) {
                 pendingPdf = null
-                file.delete()
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
                 host.showMessage(error.message ?: "Could not export the drawing.")
             } finally {
                 busy = false
@@ -725,12 +729,20 @@ internal fun DrawingEditor(
             scope.launch {
                 try {
                     withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri, "wt")?.use { PlanExports.writeJson(drawing, it) }
+                        val out = context.contentResolver.openOutputStream(uri, "wt")
                             ?: throw IOException("Could not open the export destination.")
+                        out.use {
+                            PlanExports.writeJson(drawing, it)
+                            it.flush()
+                            if (it is FileOutputStream) runCatching { it.fd.sync() }
+                        }
                     }
                     host.showMessage("Drawing JSON saved.")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    trimDrawingsMemory(aggressive = true)
+                    host.showMessage("Not enough memory to save the drawing JSON.")
                 } catch (error: Exception) {
                     host.showMessage(error.message ?: "Could not save the drawing.")
                 } finally {
@@ -765,16 +777,23 @@ internal fun DrawingEditor(
                             routeLabel,
                             vector = request.vector,
                         )
+                        stream.flush()
+                        runCatching { stream.fd.sync() }
                     }
                 }
                 pendingSheetFile = file.name
                 saveSheet.launch(request.fileName)
             } catch (cancelled: CancellationException) {
-                file.delete()
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                pendingSheetFile = null
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to export this sheet.")
             } catch (error: Exception) {
                 pendingSheetFile = null
-                file.delete()
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
                 host.showMessage(error.message ?: "Could not export this sheet.")
             } finally {
                 busy = false
@@ -810,6 +829,9 @@ internal fun DrawingEditor(
                 context.startActivity(chooser)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to share this sheet.")
             } catch (error: Exception) {
                 host.showMessage(error.message ?: "Could not export this sheet.")
             } finally {

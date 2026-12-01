@@ -220,4 +220,19 @@ class BackupArchiveTest {
             BackupArchive.read(badManifestZip.toByteArray().inputStream()) { pdf, _ -> pdf.readBytes() }
         }
     }
+
+    @Test fun verifySourceHashesRejectsTamperedBackupMediaOnDisk() {
+        val fileA = temp.newFile("t-a.pdf").apply { writeText("corrupt-a") }
+        val fileB = temp.newFile("t-b.pdf").apply { writeText("corrupt-b") }
+        val files = mapOf(hashA to fileA, hashB to fileB)
+        assertThrows(IOException::class.java) {
+            BackupArchive.write(
+                ByteArrayOutputStream(),
+                backup,
+                fileForHash = { files.getValue(it) },
+                photoFileForHash = { temp.root },
+                verifySourceHashes = true,
+            )
+        }
+    }
 }

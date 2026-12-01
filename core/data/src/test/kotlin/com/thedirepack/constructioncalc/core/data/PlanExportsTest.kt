@@ -19,6 +19,8 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
+import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.util.Matrix
@@ -599,5 +601,68 @@ class PlanExportsTest {
         )
         assertTrue(rasterCalled)
         assertEquals("%PDF-RASTER", rasterOut.toByteArray().decodeToString())
+    }
+
+    @Test
+    fun missingOrCorruptSourceFailsAndOwnerProtectedPdfExportsCleanly() {
+        val cacheDir = temp.newFolder("cache4")
+        val missing = File(cacheDir, "does-not-exist.pdf")
+        assertThrows(IOException::class.java) {
+            PlanExports.writePdf(
+                source = missing,
+                cacheDir = cacheDir,
+                drawing = PlanDrawing(name = "Missing.pdf", sha256 = "a".repeat(64)),
+                out = ByteArrayOutputStream(),
+                format = { it.toString() },
+            )
+        }
+        val empty = temp.newFile("empty.pdf")
+        assertThrows(IOException::class.java) {
+            PlanExports.writePdf(
+                source = empty,
+                cacheDir = cacheDir,
+                drawing = PlanDrawing(name = "Empty.pdf", sha256 = "a".repeat(64)),
+                out = ByteArrayOutputStream(),
+                format = { it.toString() },
+            )
+        }
+
+        val smallMem = PlanExports.pdfBoxMemory(cacheDir, 1024L)
+        assertTrue(smallMem.useMainMemory())
+        assertTrue(File(cacheDir, "pdfbox-scratch").isDirectory)
+        val largeMem = PlanExports.pdfBoxMemory(cacheDir, 20L * 1024 * 1024)
+        assertFalse(largeMem.useMainMemory())
+        assertTrue(largeMem.useTempFile())
+
+        // Owner-restricted PDF (empty user password) should still export cleanly with annotations.
+        val protectedFile = temp.newFile("protected.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle(600f, 400f)))
+            val permission = AccessPermission().apply {
+                setCanModify(false)
+                setCanExtractContent(false)
+            }
+            doc.protect(StandardProtectionPolicy("owner-secret", "", permission))
+            doc.save(protectedFile)
+        }
+        val hash = sha256(protectedFile)
+        val drawing = PlanDrawing(
+            name = "Protected.pdf",
+            sha256 = hash,
+            marks = listOf(PlanMark(page = 0, kind = PlanMarkKind.TEXT, points = listOf(PlanPoint(50.0, 50.0)), text = "CHECK")),
+        )
+        val out = ByteArrayOutputStream()
+        PlanExports.writePdf(
+            source = protectedFile,
+            cacheDir = cacheDir,
+            drawing = drawing,
+            out = out,
+            format = { it.toString() },
+            overlayWriter = { _, overlay, _, _, _, _ -> writeVectorTestOverlay(overlay, 600, 400, "CHECK") },
+        )
+        PDDocument.load(out.toByteArray()).use { doc ->
+            assertEquals(1, doc.numberOfPages)
+            assertFalse(doc.isEncrypted)
+        }
     }
 }

@@ -163,4 +163,44 @@ class ProjectArchiveTest {
         val restored = ProjectArchive.read(legacyZip.toByteArray().inputStream()) { pdf, _ -> pdf.readBytes() }
         assertEquals(project, restored)
     }
+
+    @Test fun verifySourceHashesRejectsCorruptMediaOnDiskAndHashesThirtyTwoBytePayloads() {
+        val sources = mapOf(one to temp.newFile("v-one"), two to temp.newFile("v-two"))
+        sources.forEach { (hash, file) -> file.writeText(hash) }
+        assertThrows(IOException::class.java) {
+            ProjectArchive.write(
+                ByteArrayOutputStream(),
+                project,
+                1L,
+                fileForHash = { sources.getValue(it) },
+                photoFileForHash = { temp.root },
+                verifySourceHashes = true,
+            )
+        }
+
+        // Verify 32-byte JSON documents are hashed cleanly by PdfZip instead of echoed verbatim.
+        val thirtyTwoBytes = "12345678901234567890123456789012".encodeToByteArray()
+        assertEquals(32, thirtyTwoBytes.size)
+        val out = ByteArrayOutputStream()
+        ProjectArchive.zip.write(
+            out = out,
+            json = thirtyTwoBytes,
+            hashes = emptyList(),
+            fileForHash = { temp.root },
+            photoHashes = emptyList(),
+            photoFileForHash = { temp.root },
+        )
+        var manifest: BackupManifest? = null
+        ZipInputStream(out.toByteArray().inputStream()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name == AppFileCodec.MANIFEST_FILE) {
+                    manifest = AppFileCodec.decodeManifest(zip.readBytes().decodeToString())
+                } else zip.readBytes()
+                zip.closeEntry()
+            }
+        }
+        val expectedSha = MessageDigest.getInstance("SHA-256").digest(thirtyTwoBytes).joinToString("") { "%02x".format(it) }
+        assertEquals(expectedSha, manifest!!.documentSha256)
+    }
 }

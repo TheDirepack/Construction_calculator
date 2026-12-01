@@ -1,7 +1,9 @@
 package com.thedirepack.constructioncalc.core.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -62,5 +64,19 @@ class AtomicFilesTest {
 
         assertEquals(listOf("Second"), symbols.list().map { it.name })
         assertEquals(listOf("$id.json"), dir.list()!!.toList())
+    }
+
+    @Test fun moveIntoPlaceAndDeleteCreateMissingParentAndSync() {
+        val root = temp.newFolder("atomic-ops")
+        val target = root.resolve("nested/dir/target.bin")
+        val staged = root.resolve("staged.tmp").apply { writeText("payload") }
+
+        AtomicFiles.moveIntoPlace(staged, target)
+        assertFalse(staged.exists())
+        assertEquals("payload", target.readText())
+
+        assertTrue(AtomicFiles.delete(target))
+        assertFalse(target.exists())
+        assertFalse(AtomicFiles.delete(target))
     }
 }

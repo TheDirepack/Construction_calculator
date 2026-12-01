@@ -13,6 +13,7 @@ import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
 import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
 import com.thedirepack.constructioncalc.feature.panels.domain.PanelExportLayout
 import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,17 +61,22 @@ internal fun rememberExportActions(ctx: PanelsContext): ExportActions {
         ) {
             val c = current.value
             scope.launch {
-                runCatching {
-                    withContext(Dispatchers.IO) {
+                try {
+                    val intent = withContext(Dispatchers.IO) {
                         ProjectSharing.shareFileIntent(context, fileName, mimeType, subject, body, writer)
                     }
-                }.onSuccess { intent ->
                     try {
                         context.startActivity(intent)
                     } catch (_: ActivityNotFoundException) {
                         c.host.showMessage("No app available to share with")
                     }
-                }.onFailure { c.host.showMessage(it.message ?: errorFallback) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    c.host.showMessage("Not enough memory to export.")
+                } catch (error: Exception) {
+                    c.host.showMessage(error.message ?: errorFallback)
+                }
             }
         }
 

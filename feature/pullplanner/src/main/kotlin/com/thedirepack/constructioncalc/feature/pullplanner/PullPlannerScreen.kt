@@ -250,16 +250,14 @@ internal fun PullPlannerScreen(host: ToolHost) {
             try {
                 if (uri != null) {
                     withContext(Dispatchers.IO) {
-                        stagedFile.inputStream().use { input ->
-                            val output = context.contentResolver.openOutputStream(uri, "wt")
-                                ?: throw IOException("Could not open the export destination.")
-                            output.use { input.copyTo(it) }
-                        }
+                        ProjectSharing.copyFileToUri(context, stagedFile, uri)
                     }
                     host.showMessage("PDF report saved.")
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                host.showMessage("Not enough memory to save the PDF report.")
             } catch (error: Exception) {
                 host.showMessage(error.message ?: "Could not save the PDF report.")
             } finally {
@@ -317,6 +315,8 @@ internal fun PullPlannerScreen(host: ToolHost) {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                host.showMessage("Not enough memory to create the PDF report.")
             } catch (error: Exception) {
                 host.showMessage(error.message ?: "Couldn't create the PDF report.")
             } finally {
@@ -339,6 +339,8 @@ internal fun PullPlannerScreen(host: ToolHost) {
                     staged.parentFile?.mkdirs()
                     staged.outputStream().use { out ->
                         PullReportPdf.write(out, report, resultSnapshot)
+                        out.flush()
+                        runCatching { out.fd.sync() }
                     }
                 }
                 pendingPdfFile = staged.name
@@ -346,6 +348,9 @@ internal fun PullPlannerScreen(host: ToolHost) {
                 launched = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                pendingPdfFile = null
+                host.showMessage("Not enough memory to create the PDF report.")
             } catch (error: Exception) {
                 pendingPdfFile = null
                 host.showMessage(error.message ?: "Couldn't create the PDF report.")

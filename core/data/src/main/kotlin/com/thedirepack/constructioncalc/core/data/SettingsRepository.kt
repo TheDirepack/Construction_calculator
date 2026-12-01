@@ -104,6 +104,7 @@ class SettingsRepository internal constructor(
         modulePrefs = { toolId -> context.getSharedPreferences("module_$toolId", Context.MODE_PRIVATE) },
     )
 
+    private val stateLock = Any()
     private val state = MutableStateFlow(load().also(::syncCodeProfile))
     val settings: StateFlow<AppSettings> = state.asStateFlow()
 
@@ -114,11 +115,13 @@ class SettingsRepository internal constructor(
     fun setCompany(company: CompanyProfile) = save { it.copy(company = company) }
 
     /** A tool's own settings store, e.g. `module("foot-inch")`. */
-    fun module(toolId: String): ModuleSettings = synchronized(modules) {
+    fun module(toolId: String): ModuleSettings = module(toolId, commitRegistration = false)
+
+    private fun module(toolId: String, commitRegistration: Boolean): ModuleSettings = synchronized(modules) {
         require(isValidToolId(toolId)) { "Invalid tool id." }
         modules.getOrPut(toolId) {
             val known = prefs.getStringSet(KEY_MODULES, emptySet()).orEmpty()
-            if (toolId !in known) prefs.edit { putStringSet(KEY_MODULES, known + toolId) }
+            if (toolId !in known) prefs.edit(commit = commitRegistration) { putStringSet(KEY_MODULES, known + toolId) }
             ModuleSettings(modulePrefs(toolId))
         }
     }
@@ -155,7 +158,7 @@ class SettingsRepository internal constructor(
     }
 
     /** Applies settings from a backup. Missing or unknown values keep their current setting. */
-    fun importSettings(json: JsonObject) = save { current ->
+    fun importSettings(json: JsonObject, commit: Boolean = false) = save(commit = commit) { current ->
         fun str(key: String) = json[key]?.jsonPrimitive?.contentOrNull
         current.copy(
             themeMode = str(KEY_THEME)?.let { n -> ThemeMode.entries.firstOrNull { it.name == n } } ?: current.themeMode,
@@ -189,15 +192,15 @@ class SettingsRepository internal constructor(
             .associateWith { module(it).exportJson() }
             .filterValues { it.isNotEmpty() }
 
-    fun importToolSettings(values: Map<String, JsonObject>, replace: Boolean) {
+    fun importToolSettings(values: Map<String, JsonObject>, replace: Boolean, commit: Boolean = false) {
         if (replace) {
             val known = prefs.getStringSet(KEY_MODULES, emptySet()).orEmpty().filter(::isValidToolId)
             known.filterNot { it in values }.forEach { toolId ->
-                module(toolId).importJson(JsonObject(emptyMap()), replace = true)
+                module(toolId, commitRegistration = commit).importJson(JsonObject(emptyMap()), replace = true, commit = commit)
             }
         }
         values.forEach { (toolId, json) ->
-            if (isValidToolId(toolId)) module(toolId).importJson(json, replace)
+            if (isValidToolId(toolId)) module(toolId, commitRegistration = commit).importJson(json, replace, commit = commit)
         }
     }
 
@@ -231,11 +234,11 @@ class SettingsRepository internal constructor(
     fun setActiveTarget(projectId: String?, runId: String?) =
         save { it.copy(activeProjectId = projectId, activeRunId = runId) }
 
-    private fun save(change: (AppSettings) -> AppSettings) {
+    private fun save(commit: Boolean = false, change: (AppSettings) -> AppSettings) = synchronized(stateLock) {
         state.update(change)
         val s = state.value
         syncCodeProfile(s)
-        prefs.edit {
+        prefs.edit(commit = commit) {
             putString(KEY_THEME, s.themeMode.name)
             putBoolean(KEY_ANIMATIONS, s.animations)
             putInt(KEY_PRECISION, s.precision.denominator)
@@ -357,6 +360,7 @@ class SettingsRepository internal constructor(
  * in Settings stay in sync.
  */
 class ModuleSettings internal constructor(private val prefs: android.content.SharedPreferences) {
+    private val writeLock = Any()
     private val version = MutableStateFlow(0)
 
     /** Changes whenever any value changes; collect it to re-read values in Compose. */
@@ -390,7 +394,7 @@ class ModuleSettings internal constructor(private val prefs: android.content.Sha
     }
 
     /** Restores [exportJson] output. With [replace], values not in [json] are cleared first. */
-    fun importJson(json: JsonObject, replace: Boolean) = write {
+    fun importJson(json: JsonObject, replace: Boolean, commit: Boolean = false) = write(commit = commit) {
         if (replace) clear()
         json.forEach { (key, entry) ->
             val obj = (entry as? JsonObject) ?: return@forEach
@@ -406,8 +410,8 @@ class ModuleSettings internal constructor(private val prefs: android.content.Sha
         }
     }
 
-    private fun write(block: android.content.SharedPreferences.Editor.() -> Unit) {
-        prefs.edit(action = block)
+    private fun write(commit: Boolean = false, block: android.content.SharedPreferences.Editor.() -> Unit) = synchronized(writeLock) {
+        prefs.edit(commit = commit, action = block)
         version.update { it + 1 }
     }
 }

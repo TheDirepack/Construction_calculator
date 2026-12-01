@@ -136,4 +136,48 @@ class FileProjectStoreTest {
         assertEquals(setOf(changed, added), FileProjectStore(dir).loadAll().toSet())
         assertFalse(File(dir, ".restore-undo.zip").exists())
     }
+
+    @Test
+    fun loadAllCleansOrphanedTmpFilesAndKeepsUniqueQuarantineCopies() {
+        val dir = tempFolder.newFolder("projects_quarantine")
+        val store = FileProjectStore(dir)
+        val good = Project.create("Good", now = 1L)
+        store.save(good)
+        val orphanTmp = File(dir, ".project-crash.tmp").apply { writeText("partial") }
+
+        val targetFile = File(dir, "dup.json").apply { writeText("{ bad 1") }
+        assertEquals(listOf(good.id), store.loadAll().map { it.id })
+        assertFalse(orphanTmp.exists())
+        assertEquals(listOf("dup.json"), store.damaged())
+
+        targetFile.writeText("{ bad 2")
+        assertEquals(listOf(good.id), store.loadAll().map { it.id })
+        assertEquals(listOf("dup.json"), store.damaged())
+
+        val quarantined = store.damagedDir.listFiles().orEmpty().sortedBy { it.name }
+        assertEquals(2, quarantined.size)
+        assertEquals(setOf("{ bad 1", "{ bad 2"), quarantined.map { it.readText() }.toSet())
+    }
+
+    @Test
+    fun corruptRestoreJournalIsQuarantinedInsteadOfBrickingApp() {
+        val dir = tempFolder.newFolder("corrupt_journal")
+        val store = FileProjectStore(dir)
+        val project = Project.create("Survives", now = 5L)
+        store.save(project)
+
+        val journal = File(dir, ".restore-undo.zip").apply { writeText("not-a-valid-zip") }
+        val loaded = store.loadAll()
+
+        assertEquals(listOf(project), loaded)
+        assertFalse(journal.exists())
+        assertTrue(".restore-undo.zip" in store.damaged())
+        assertTrue(File(store.damagedDir, ".restore-undo.zip").isFile)
+
+        // Subsequent save and delete continue working normally.
+        val added = Project.create("Next", now = 6L)
+        store.save(added)
+        store.delete(project.id)
+        assertEquals(listOf(added), store.loadAll())
+    }
 }

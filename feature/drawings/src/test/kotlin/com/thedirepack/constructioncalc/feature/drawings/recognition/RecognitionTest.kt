@@ -224,4 +224,40 @@ class RecognitionTest {
         val error = runCatching { NotInstalledDetector.detect(TileImage(1, 1, IntArray(1))) }.exceptionOrNull()
         assertTrue(error is IllegalStateException && error !is CancellationException)
     }
+
+    @Test fun runRecognitionOpensAtMostOneSourceAtATimeAcrossDrawings() = runBlocking {
+        val pageWithSymbol = listOf(Glyph(40.0, 40.0, 10.0, DUPLEX))
+        var active = 0
+        var maxActive = 0
+        var closedCount = 0
+
+        fun closeableSource(pages: List<List<Glyph>>): PageRasterSource {
+            val delegate = FakePages(pages)
+            active++
+            maxActive = maxOf(maxActive, active)
+            return object : PageRasterSource by delegate, java.io.Closeable {
+                override fun close() {
+                    closedCount++
+                    active--
+                }
+            }
+        }
+
+        val stats = runRecognition(
+            targets = listOf(
+                RecognitionTarget("d1", "D1"),
+                RecognitionTarget("d2", "D2"),
+                RecognitionTarget("d3", "D3"),
+            ),
+            recognizer = SymbolRecognizer(FakeDetector(config), catalog),
+            openSource = { closeableSource(listOf(pageWithSymbol)) },
+            existing = { emptyList() },
+            onProgress = {},
+            onPage = { _, _ -> },
+        )
+        assertEquals(3, stats.proposed)
+        assertEquals(1, maxActive)
+        assertEquals(0, active)
+        assertTrue(closedCount >= 3)
+    }
 }

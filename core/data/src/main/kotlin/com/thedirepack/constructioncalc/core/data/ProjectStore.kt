@@ -6,7 +6,6 @@ import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
-import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -36,17 +35,16 @@ class FileProjectStore(private val dir: File) : ProjectStore {
     val damagedDir: File get() = File(dir, "damaged")
 
     override fun loadAll(): List<Project> {
-        dir.mkdirs()
-        recoverInterruptedRestore()
+        ensureDirectory()
+        cleanupOrphanedTemps()
         val bad = mutableListOf<String>()
+        recoverInterruptedRestore()?.let { bad += it }
         val projects = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().mapNotNull { file ->
-            runCatching { ProjectCodec.decode(file.readText()) }.getOrElse {
-                damagedDir.mkdirs()
-                val aside = File(damagedDir, file.name)
-                if (!file.renameTo(aside)) {
-                    file.copyTo(aside, overwrite = true)
-                    file.delete()
-                }
+            runCatching {
+                val text = file.inputStream().use { it.readBounded(PlanFiles.MAX_JSON_BYTES) }.decodeToString()
+                ProjectCodec.decode(text)
+            }.getOrElse {
+                quarantine(file)
                 bad += file.name
                 null
             }
@@ -58,18 +56,20 @@ class FileProjectStore(private val dir: File) : ProjectStore {
     override fun damaged(): List<String> = damaged
 
     override fun save(project: Project) {
-        recoverInterruptedRestore()
+        ensureDirectory()
+        recoverInterruptedRestore()?.let { damaged = (damaged + it).distinct() }
         writeProject(project)
     }
 
     override fun delete(projectId: String) {
-        recoverInterruptedRestore()
-        Files.deleteIfExists(fileFor(projectId).toPath())
+        ensureDirectory()
+        recoverInterruptedRestore()?.let { damaged = (damaged + it).distinct() }
+        AtomicFiles.delete(fileFor(projectId))
     }
 
     override fun writeBatch(upserts: List<Project>, removals: Set<String>) {
         ensureDirectory()
-        recoverInterruptedRestore()
+        recoverInterruptedRestore()?.let { damaged = (damaged + it).distinct() }
         val writtenIds = upserts.mapTo(mutableSetOf()) { it.id }
         val changes = writtenIds + removals
         if (changes.isEmpty()) return
@@ -83,7 +83,7 @@ class FileProjectStore(private val dir: File) : ProjectStore {
                     val exists = file.exists()
                     if (exists && !file.isFile) throw IOException("Could not read project $id.")
                     zip.putNextEntry(ZipEntry(if (exists) "$id.json" else "$id.absent"))
-                    if (exists) file.inputStream().use { it.copyTo(zip) }
+                    if (exists) file.inputStream().use { it.copyBounded(zip, PlanFiles.MAX_JSON_BYTES.toLong()) }
                     zip.closeEntry()
                 }
                 zip.finish()
@@ -91,8 +91,8 @@ class FileProjectStore(private val dir: File) : ProjectStore {
         }
         try {
             upserts.forEach { writeProject(it) }
-            (removals - writtenIds).forEach { Files.deleteIfExists(fileFor(it).toPath()) }
-            Files.delete(restoreJournal.toPath())
+            (removals - writtenIds).forEach { AtomicFiles.delete(fileFor(it)) }
+            AtomicFiles.delete(restoreJournal)
         } catch (error: Exception) {
             try {
                 recoverInterruptedRestore()
@@ -103,21 +103,94 @@ class FileProjectStore(private val dir: File) : ProjectStore {
         }
     }
 
-    private fun recoverInterruptedRestore() {
-        if (!restoreJournal.exists()) return
-        ZipFile(restoreJournal).use { journal ->
-            // Remove files created by the failed restore first to make space for the originals.
-            val (added, originals) = journal.entries().asSequence().partition { it.name.endsWith(".absent") }
-            if (originals.any { !it.name.endsWith(".json") }) throw IOException("Invalid project restore journal.")
-            for (entry in added) {
-                Files.deleteIfExists(fileFor(entry.name.removeSuffix(".absent")).toPath())
+    /**
+     * Replays an unfinished [restoreJournal] after a crash/failure.
+     * Returns the filename if the journal itself was corrupt and had to be quarantined (so startup is never bricked).
+     */
+    private fun recoverInterruptedRestore(): String? {
+        if (!restoreJournal.exists()) return null
+        val addedIds = mutableListOf<String>()
+        val originalEntries = mutableListOf<Pair<String, File>>()
+        val discard = object : OutputStream() {
+            override fun write(b: Int) = Unit
+            override fun write(b: ByteArray, off: Int, len: Int) = Unit
+        }
+        try {
+            ZipFile(restoreJournal).use { journal ->
+                val entries = journal.entries().asSequence().toList()
+                for (entry in entries) {
+                    when {
+                        entry.name.endsWith(".absent") -> {
+                            val id = entry.name.removeSuffix(".absent")
+                            fileFor(id) // validates id format
+                            addedIds += id
+                        }
+                        entry.name.endsWith(".json") -> {
+                            val id = entry.name.removeSuffix(".json")
+                            val destination = fileFor(id)
+                            journal.getInputStream(entry).use { it.copyBounded(discard, PlanFiles.MAX_JSON_BYTES.toLong()) }
+                            originalEntries += entry.name to destination
+                        }
+                        else -> throw IOException("Invalid project restore journal.")
+                    }
+                }
             }
-            for (entry in originals) {
-                val destination = fileFor(entry.name.removeSuffix(".json"))
-                writeAtomically(destination) { out -> journal.getInputStream(entry).use { it.copyTo(out) } }
+        } catch (_: Exception) {
+            // A truncated or invalid undo journal must never brick all future project loads/saves.
+            quarantine(restoreJournal)
+            return restoreJournal.name
+        }
+
+        // Remove files created by the failed restore first to make space for the originals.
+        for (id in addedIds) {
+            AtomicFiles.delete(fileFor(id))
+        }
+        ZipFile(restoreJournal).use { journal ->
+            for ((entryName, destination) in originalEntries) {
+                val entry = journal.getEntry(entryName) ?: throw IOException("Missing entry in restore journal.")
+                writeAtomically(destination) { out ->
+                    journal.getInputStream(entry).use { it.copyBounded(out, PlanFiles.MAX_JSON_BYTES.toLong()) }
+                }
             }
         }
-        Files.delete(restoreJournal.toPath())
+        AtomicFiles.delete(restoreJournal)
+        return null
+    }
+
+    private fun quarantine(file: File) {
+        if (!damagedDir.isDirectory && !damagedDir.mkdirs() && !damagedDir.isDirectory) return
+        var aside = File(damagedDir, file.name)
+        if (aside.exists()) {
+            val base = file.nameWithoutExtension
+            val ext = file.extension.takeIf { it.isNotEmpty() }?.let { ".$it" }.orEmpty()
+            var index = 1
+            do {
+                aside = File(damagedDir, "${base}_$index$ext")
+                index++
+            } while (aside.exists())
+        }
+        try {
+            AtomicFiles.moveIntoPlace(file, aside)
+            AtomicFiles.syncDirectory(dir)
+        } catch (_: Exception) {
+            if (!file.renameTo(aside)) {
+                runCatching {
+                    file.copyTo(aside, overwrite = false)
+                    AtomicFiles.delete(file)
+                }
+            } else {
+                AtomicFiles.syncDirectory(damagedDir)
+                AtomicFiles.syncDirectory(dir)
+            }
+        }
+    }
+
+    private fun cleanupOrphanedTemps() {
+        var deletedAny = false
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }.orEmpty().forEach { temp ->
+            if (temp.delete()) deletedAny = true
+        }
+        if (deletedAny) AtomicFiles.syncDirectory(dir)
     }
 
     private fun writeProject(project: Project) {
