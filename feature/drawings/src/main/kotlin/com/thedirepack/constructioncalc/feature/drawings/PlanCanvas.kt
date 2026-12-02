@@ -90,11 +90,13 @@ import com.thedirepack.constructioncalc.core.plans.SnapKind
 import com.thedirepack.constructioncalc.core.plans.SnapTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import kotlin.math.abs
@@ -108,13 +110,16 @@ internal data class PageBitmap(val image: Bitmap, val width: Float, val height: 
 
 private val PAGE_CACHE_KB = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(16 * 1024, 48 * 1024)
 
-private val pageBitmapCache = object : LruCache<String, PageBitmap>(PAGE_CACHE_KB) {
-    override fun sizeOf(key: String, value: PageBitmap): Int =
-        if (value.image.isRecycled) 1 else (value.image.allocationByteCount / 1024).coerceAtLeast(1)
+private val pageBitmapCacheLazy = lazy {
+    object : LruCache<String, PageBitmap>(PAGE_CACHE_KB) {
+        override fun sizeOf(key: String, value: PageBitmap): Int =
+            if (value.image.isRecycled) 1 else (value.image.allocationByteCount / 1024).coerceAtLeast(1)
+    }
 }
+private val pageBitmapCache: LruCache<String, PageBitmap> get() = pageBitmapCacheLazy.value
 
 internal fun clearPageBitmapCache() {
-    pageBitmapCache.evictAll()
+    if (pageBitmapCacheLazy.isInitialized()) pageBitmapCache.evictAll()
 }
 
 /** Keeps the latest function/callback even across capturing local `::fn` references whose `equals()` ignores captures. */
@@ -139,12 +144,36 @@ private sealed interface PageState {
     data class Error(val message: String) : PageState
 }
 
+internal sealed interface PageCountResult {
+    data class Loaded(val count: Int) : PageCountResult
+    data object OutOfMemory : PageCountResult
+    data object Failed : PageCountResult
+}
+
 internal fun pdfPageCount(file: File): Int =
     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
         // PdfRenderer owns the descriptor once construction succeeds. The outer scope also closes it
         // if the constructor fails before taking ownership.
         PdfRenderer(descriptor).use { it.pageCount }
     }
+
+internal suspend fun probePdfPageCount(
+    file: File,
+    countPages: (File) -> Int = ::pdfPageCount,
+    onOutOfMemory: () -> Unit = { trimDrawingsMemory(aggressive = true) },
+): PageCountResult = withContext(Dispatchers.IO) {
+    try {
+        val count = countPages(file)
+        if (count > 0) PageCountResult.Loaded(count) else PageCountResult.Failed
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: OutOfMemoryError) {
+        onOutOfMemory()
+        PageCountResult.OutOfMemory
+    } catch (_: Exception) {
+        PageCountResult.Failed
+    }
+}
 
 internal fun loadPage(file: File, pageIndex: Int, maxPixels: Float = 2000f): PageBitmap =
     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->

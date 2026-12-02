@@ -7,6 +7,7 @@ import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
 import com.thedirepack.constructioncalc.core.model.PlanCalibrationLayer
 import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
+import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
@@ -14,6 +15,7 @@ import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanZone
 import com.thedirepack.constructioncalc.core.model.Project
 import com.thedirepack.constructioncalc.core.model.stored
+import com.thedirepack.constructioncalc.feature.drawings.domain.DrawingHistory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -275,5 +277,101 @@ class EditorActionsTest {
         val boundedSave = with(CalibrationDraftSaver) { allowAll.save(giantDraft) }!!
         assertEquals("", boundedSave)
         assertNull(CalibrationDraftSaver.restore(boundedSave))
+    }
+
+    @Test fun retainedPhotoHashesAndLeaseTrackerProtectUndoRedoAndEvictionWithoutGaps() {
+        val hashA = "1".repeat(64)
+        val hashB = "2".repeat(64)
+        val hashC = "3".repeat(64)
+        fun photoMark(id: String, hash: String) =
+            PlanMark(id = id, page = 0, kind = PlanMarkKind.PHOTO, points = listOf(p(10.0, 10.0)), photoSha256 = hash)
+
+        val empty = drawing
+        val withA = drawing.copy(marks = listOf(photoMark("mA", hashA)))
+        val withAB = drawing.copy(marks = listOf(photoMark("mA", hashA), photoMark("mB", hashB)))
+        val withC = drawing.copy(marks = listOf(photoMark("mC", hashC)))
+
+        val events = mutableListOf<String>()
+        val activeLeases = mutableMapOf<String, Int>()
+        val tracker = PhotoLeaseTracker(
+            protect = { h ->
+                activeLeases[h] = (activeLeases[h] ?: 0) + 1
+                events.add("+$h")
+            },
+            unprotect = { h ->
+                val count = (activeLeases[h] ?: 0) - 1
+                if (count <= 0) activeLeases.remove(h) else activeLeases[h] = count
+                events.add("-$h")
+            },
+        )
+
+        // Pin A: previous empty state enters undo stack; no photo in history yet.
+        var history = DrawingHistory<PlanDrawing>(maxEntries = 2).push(empty)
+        var current = withA
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(emptyMap<String, Int>(), activeLeases)
+
+        // Undo A: A moves into redo stack and must be leased once before GC runs.
+        val (restoredEmpty, undoneA) = history.undo(current)!!
+        history = undoneA
+        current = restoredEmpty
+        tracker.protect(history.retainedPhotoHashes())
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(setOf(hashA), history.retainedPhotoHashes())
+        assertEquals(mapOf(hashA to 1), activeLeases)
+
+        // Canceling another photo picker leaves history unchanged: no duplicate protect or release.
+        val eventsBeforeIdleUpdate = events.size
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(eventsBeforeIdleUpdate, events.size)
+        assertEquals(mapOf(hashA to 1), activeLeases)
+
+        // Redo A: A returns to current drawing and leaves history; lease is released cleanly.
+        val (restoredA, redoneA) = history.redo(current)!!
+        history = redoneA
+        current = restoredA
+        tracker.protect(history.retainedPhotoHashes())
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(emptySet<String>(), history.retainedPhotoHashes())
+        assertEquals(emptyMap<String, Int>(), activeLeases)
+
+        // Delete A -> A enters undo stack; pin B -> undo B -> branch edit with C drops B while keeping A leased.
+        history = history.push(current)
+        current = empty
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(mapOf(hashA to 1), activeLeases)
+
+        history = history.push(current)
+        current = withAB
+        tracker.update(history.retainedPhotoHashes())
+        val (backToEmpty, undoneB) = history.undo(current)!!
+        history = undoneB
+        current = backToEmpty
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(setOf(hashA, hashB), history.retainedPhotoHashes())
+        assertEquals(mapOf(hashA to 1, hashB to 1), activeLeases)
+
+        // Branch edit drops B from redo, retains A (already protected) and pushes empty, then evicts A on maxEntries=2.
+        history = history.push(current)
+        current = withC
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(mapOf(hashA to 1), activeLeases)
+
+        // Verify update protects new hashes before unprotecting dropped hashes.
+        events.clear()
+        tracker.update(setOf(hashB))
+        assertEquals(listOf("+$hashB", "-$hashA"), events)
+        assertEquals(mapOf(hashB to 1), activeLeases)
+
+        // Pushing beyond maxEntries drops old snapshots; tracker releases evicted hashes.
+        history = DrawingHistory<PlanDrawing>(maxEntries = 1).push(withA).push(withC)
+        tracker.update(history.retainedPhotoHashes())
+        assertEquals(setOf(hashC), history.retainedPhotoHashes())
+        assertEquals(mapOf(hashC to 1), activeLeases)
+
+        // releaseAll clears every remaining lease and is idempotent.
+        tracker.releaseAll()
+        tracker.releaseAll()
+        assertEquals(emptyMap<String, Int>(), activeLeases)
     }
 }

@@ -299,19 +299,31 @@ internal fun DetailLinkDialog(
     var targetDrawingId by rememberSaveable(initialTargetDrawingId) { mutableStateOf(initialTargetDrawingId ?: currentDrawingId) }
     val targetDrawing = project.drawings.firstOrNull { it.id == targetDrawingId } ?: project.drawings.firstOrNull { it.id == currentDrawingId }
     val resolvedDrawingId = targetDrawing?.id ?: currentDrawingId
-    val resolvedPageCount by produceState(initialValue = if (resolvedDrawingId == currentDrawingId) currentPageCount else 1, resolvedDrawingId) {
-        value = if (resolvedDrawingId == currentDrawingId || targetDrawing == null) {
-            currentPageCount.coerceAtLeast(1)
+    var probeRetry by remember(resolvedDrawingId) { mutableStateOf(0) }
+    val targetPageCountResult by produceState<PageCountResult?>(
+        initialValue = if (resolvedDrawingId == currentDrawingId || targetDrawing == null) {
+            PageCountResult.Loaded(currentPageCount.coerceAtLeast(1))
         } else {
-            try {
-                withContext(Dispatchers.IO) { pdfPageCount(files.file(targetDrawing.sha256)).coerceAtLeast(1) }
-            } catch (_: Exception) {
-                1
-            }
+            null
+        },
+        resolvedDrawingId,
+        currentDrawingId,
+        currentPageCount,
+        targetDrawing?.sha256,
+        probeRetry,
+    ) {
+        value = if (resolvedDrawingId == currentDrawingId || targetDrawing == null) {
+            PageCountResult.Loaded(currentPageCount.coerceAtLeast(1))
+        } else {
+            value = null
+            probePdfPageCount(files.file(targetDrawing.sha256))
         }
     }
-    var targetPage by rememberSaveable(initialTargetPage) { mutableStateOf((initialTargetPage ?: currentPage).coerceIn(0, (resolvedPageCount - 1).coerceAtLeast(0))) }
-    if (targetPage >= resolvedPageCount) targetPage = (resolvedPageCount - 1).coerceAtLeast(0)
+    val resolvedPageCount = ((targetPageCountResult as? PageCountResult.Loaded)?.count ?: 1).coerceAtLeast(1)
+    var targetPage by rememberSaveable(initialTargetPage) { mutableStateOf((initialTargetPage ?: currentPage).coerceAtLeast(0)) }
+    if ((targetPageCountResult is PageCountResult.Loaded || targetPageCountResult is PageCountResult.Failed) && targetPage >= resolvedPageCount) {
+        targetPage = (resolvedPageCount - 1).coerceAtLeast(0)
+    }
     var pageInput by rememberSaveable(resolvedDrawingId, targetPage) { mutableStateOf((targetPage + 1).toString()) }
     val targetRevLabel = targetDrawing?.sheetRevisions?.get(targetPage)?.sheetId
         ?: if (resolvedDrawingId == currentDrawingId) currentLabels[targetPage]?.number else null
@@ -340,6 +352,27 @@ internal fun DetailLinkDialog(
                             )
                         }
                     }
+                }
+                when (targetPageCountResult) {
+                    null -> Text("Reading pages…", style = MaterialTheme.typography.bodySmall)
+                    PageCountResult.OutOfMemory -> Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "Not enough memory to read pages in this PDF. Close other apps and try again.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { probeRetry++ }) { Text("Try again") }
+                    }
+                    PageCountResult.Failed -> Text(
+                        "Could not read page count for this PDF.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    is PageCountResult.Loaded -> Unit
                 }
                 Text("Target page (1–$resolvedPageCount)", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -392,10 +425,14 @@ internal fun DetailLinkDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val saveDrawingId = if (resolvedDrawingId == currentDrawingId && initialTargetDrawingId == null) null else resolvedDrawingId
-                onSave(saveDrawingId, targetPage, label.trim().ifBlank { defaultCaption })
-            }) { Text("Save link") }
+            TextButton(
+                enabled = targetPageCountResult != null && targetPageCountResult != PageCountResult.OutOfMemory,
+                onClick = {
+                    val saveDrawingId = if (resolvedDrawingId == currentDrawingId && initialTargetDrawingId == null) null else resolvedDrawingId
+                    val boundedPage = targetPage.coerceIn(0, (resolvedPageCount - 1).coerceAtLeast(0))
+                    onSave(saveDrawingId, boundedPage, label.trim().ifBlank { defaultCaption })
+                },
+            ) { Text("Save link") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
