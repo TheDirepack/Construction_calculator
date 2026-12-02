@@ -14,6 +14,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -44,7 +45,10 @@ class AppFlowTest : AppUiTest() {
         for (key in listOf("Divide", "0", "Equals")) icon(key).activate()
         compose.onNodeWithText("Can't divide by zero").assertIsDisplayed()
         icon("Calculation tape").activate()
-        compose.onNodeWithText("Calculation Tape").assertIsDisplayed()
+        val tapeTitle = compose.onNodeWithText("Calculation Tape")
+        compose.waitUntil(conditionDescription = "Calculation Tape is visible", timeoutMillis = 20_000) {
+            tapeTitle.isDisplayed()
+        }
         // The inline tape under the display shows the same "= 5' 9"": match only the row inside the
         // sheet (a container holding the sheet title but not the toolbar's tape button).
         val tapeSheet = hasAnyDescendant(hasText("Calculation Tape")) and
