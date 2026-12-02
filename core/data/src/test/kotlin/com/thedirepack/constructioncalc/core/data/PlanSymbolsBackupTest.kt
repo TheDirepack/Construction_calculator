@@ -1,5 +1,11 @@
 package com.thedirepack.constructioncalc.core.data
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -11,8 +17,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.xmlpull.v1.XmlPullParserException
 import java.io.File
+import java.io.IOException
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class PlanSymbolsBackupTest {
     @get:Rule val temp = TemporaryFolder()
@@ -168,5 +180,210 @@ class PlanSymbolsBackupTest {
         assertEquals(listOf("NewOne"), symbols.list().map { it.name })
         assertFalse(File(dir, "$existingId.json").exists())
         assertTrue(File(dir, "$incomingId.json").isFile)
+    }
+
+    @Test fun replaceImportAbortsOnOutOfMemoryWithoutDeletingExistingLibrary() {
+        val dir = temp.newFolder("oom-replace")
+        val existingId = UUID.randomUUID().toString()
+        val incomingValidId = UUID.randomUUID().toString()
+        val incomingOomId = UUID.randomUUID().toString()
+        val symbols = PlanSymbols(
+            directory = dir,
+            validateSvg = { svg ->
+                if (svg.contains("trigger-oom")) throw OutOfMemoryError("Simulated OOM")
+                strictTestValidator(svg)
+            },
+        )
+        symbols.writeSymbol(PlanSymbol(existingId, "KeepOld", """<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3"/></svg>"""))
+        val originalMeta = SymbolLibraryMeta(
+            sets = mapOf("Existing" to listOf(existingId, "built-in:Switch")),
+            favorites = setOf(existingId),
+            recents = listOf(existingId),
+        )
+        symbols.writeMeta(originalMeta)
+
+        val payload = Json.parseToJsonElement(
+            """
+            {
+              "version": 1,
+              "symbols": [
+                {"id": "$incomingValidId", "name": "NewOne", "svg": "<svg viewBox=\"0 0 10 10\"><rect width=\"4\" height=\"4\"/></svg>"},
+                {"id": "$incomingOomId", "name": "TooBig", "svg": "<svg viewBox=\"0 0 10 10\"><g>trigger-oom</g></svg>"}
+              ],
+              "meta": {
+                "sets": {"Replaced": ["built-in:Dimmer"]},
+                "favorites": ["built-in:Dimmer"],
+                "recents": ["built-in:Dimmer"]
+              }
+            }
+            """.trimIndent(),
+        )
+
+        assertThrows(OutOfMemoryError::class.java) {
+            symbols.backup.import(payload, replace = true)
+        }
+        assertEquals(listOf(existingId), symbols.list().map { it.id })
+        assertTrue(File(dir, "$existingId.json").isFile)
+        assertFalse(File(dir, "$incomingValidId.json").exists())
+        assertEquals(originalMeta, symbols.readMeta())
+    }
+
+    @Test fun replaceImportSkipsXmlPullParserExceptionWithoutAborting() {
+        val dir = temp.newFolder("xml-parse-skip")
+        val oldId = UUID.randomUUID().toString()
+        val goodId = UUID.randomUUID().toString()
+        val badXmlId = UUID.randomUUID().toString()
+        val symbols = PlanSymbols(
+            directory = dir,
+            validateSvg = { svg ->
+                if (svg.contains("bad-xml")) throw XmlPullParserException("Malformed XML")
+                strictTestValidator(svg)
+            },
+        )
+        symbols.writeSymbol(PlanSymbol(oldId, "OldOne", """<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3"/></svg>"""))
+
+        val payload = Json.parseToJsonElement(
+            """
+            {
+              "version": 1,
+              "symbols": [
+                {"id": "$goodId", "name": "GoodOne", "svg": "<svg viewBox=\"0 0 10 10\"><rect width=\"4\" height=\"4\"/></svg>"},
+                {"id": "$badXmlId", "name": "BrokenXml", "svg": "<svg><g>bad-xml</g></svg>"}
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        symbols.backup.import(payload, replace = true)
+        assertEquals(listOf("GoodOne"), symbols.list().map { it.name })
+        assertFalse(File(dir, "$oldId.json").exists())
+        assertFalse(File(dir, "$badXmlId.json").exists())
+    }
+
+    @Test fun serializedMetaWritesPreventDelayedWriteFromOverwritingNewerEdit() {
+        val dir = temp.newFolder("serialized-meta")
+        val firstWriteStarted = CountDownLatch(1)
+        val releaseFirstWrite = CountDownLatch(1)
+        val writeOrder = Collections.synchronizedList(mutableListOf<String>())
+
+        val slowWriter = PlanSymbols(
+            directory = dir,
+            validateSvg = strictTestValidator,
+            writeFile = { target, prefix, payload ->
+                firstWriteStarted.countDown()
+                assertTrue("Timed out waiting to release first write", releaseFirstWrite.await(5, TimeUnit.SECONDS))
+                writeOrder += payload.decodeToString()
+                AtomicFiles.write(target, payload, prefix)
+            },
+        )
+        val fastWriter = PlanSymbols(
+            directory = dir,
+            validateSvg = strictTestValidator,
+            writeFile = { target, prefix, payload ->
+                writeOrder += payload.decodeToString()
+                AtomicFiles.write(target, payload, prefix)
+            },
+        )
+
+        val edit1 = slowWriter.enqueueMetaUpdate { it.copy(favorites = it.favorites + "sym-a") }
+        assertTrue("First write never started", firstWriteStarted.await(5, TimeUnit.SECONDS))
+
+        val edit2 = fastWriter.enqueueMetaUpdate { it.copy(favorites = it.favorites + "sym-b") }
+        val edit3 = fastWriter.enqueueMetaUpdate {
+            it.copy(favorites = it.favorites - "sym-a", sets = it.sets + ("Panel" to listOf("sym-b")))
+        }
+        val dialogScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val edit4 = fastWriter.enqueueMetaUpdate { it.copy(recents = listOf("sym-b") + it.recents) }
+        dialogScope.launch { edit4.await() }
+        dialogScope.cancel()
+
+        assertFalse(edit2.isCompleted)
+        assertFalse(edit3.isCompleted)
+        assertFalse(edit4.isCompleted)
+
+        releaseFirstWrite.countDown()
+        runBlocking {
+            edit1.await()
+            edit2.await()
+            edit3.await()
+            edit4.await()
+        }
+
+        assertEquals(4, writeOrder.size)
+        assertEquals(
+            SymbolLibraryMeta(
+                sets = mapOf("Panel" to listOf("sym-b")),
+                favorites = setOf("sym-b"),
+                recents = listOf("sym-b"),
+            ),
+            fastWriter.readMeta(),
+        )
+    }
+
+    @Test fun failedMetaWritePropagatesErrorWithoutBreakingQueue() {
+        val dir = temp.newFolder("failed-meta-queue")
+        val initial = SymbolLibraryMeta(favorites = setOf("initial"))
+        PlanSymbols(directory = dir, validateSvg = strictTestValidator).writeMeta(initial)
+
+        val attempt = AtomicInteger(0)
+        val failingStore = PlanSymbols(
+            directory = dir,
+            validateSvg = strictTestValidator,
+            writeFile = { target, prefix, payload ->
+                if (attempt.incrementAndGet() == 1) throw IOException("Disk full")
+                AtomicFiles.write(target, payload, prefix)
+            },
+        )
+
+        val edit1 = failingStore.enqueueMetaUpdate { it.copy(favorites = it.favorites + "broken") }
+        val edit2 = failingStore.enqueueMetaUpdate { it.copy(favorites = it.favorites + "recovered") }
+
+        val thrown = assertThrows(IOException::class.java) {
+            runBlocking { edit1.await() }
+        }
+        assertEquals("Disk full", thrown.message)
+
+        val result2 = runBlocking { edit2.await() }
+        val expected = SymbolLibraryMeta(favorites = setOf("initial", "recovered"))
+        assertEquals(expected, result2)
+        assertEquals(expected, failingStore.readMeta())
+    }
+
+    @Test fun largeSymbolSetsRoundTripAndBackupAndEnforceWriteLimit() {
+        val sourceDir = temp.newFolder("large-meta-src")
+        val source = PlanSymbols(directory = sourceDir, validateSvg = strictTestValidator)
+        val largeSets = (1..50).associate { setIndex ->
+            "Set-%02d".format(setIndex) to List(200) { UUID.randomUUID().toString() }
+        }
+        val largeMeta = SymbolLibraryMeta(
+            sets = largeSets,
+            favorites = (1..200).map { UUID.randomUUID().toString() }.toSet(),
+            recents = (1..24).map { UUID.randomUUID().toString() },
+        )
+
+        source.writeMeta(largeMeta)
+        val metaFile = File(sourceDir, "library-meta.json")
+        assertTrue("Expected metadata > 256 KiB, got ${metaFile.length()}", metaFile.length() > 256L * 1024)
+        assertTrue("Expected metadata <= 1 MiB, got ${metaFile.length()}", metaFile.length() <= PlanSymbols.MAX_META_BYTES.toLong())
+        assertEquals(largeMeta, source.readMeta())
+
+        val exported = source.backup.export()
+        assertNotNull(exported)
+
+        val dest = store("large-meta-dest")
+        dest.backup.import(exported!!, replace = true)
+        assertEquals(largeMeta, dest.readMeta())
+
+        // Enforce MAX_META_BYTES on write before replacing the existing file.
+        val oversizedSets = (1..50).associate { setIndex ->
+            "Set-%02d".format(setIndex) to List(200) { itemIndex ->
+                "sym-%02d-%03d-".format(setIndex, itemIndex) + "x".repeat(104)
+            }
+        }
+        val oversizedMeta = SymbolLibraryMeta(sets = oversizedSets)
+        assertThrows(IOException::class.java) {
+            dest.writeMeta(oversizedMeta)
+        }
+        assertEquals(largeMeta, dest.readMeta())
     }
 }
