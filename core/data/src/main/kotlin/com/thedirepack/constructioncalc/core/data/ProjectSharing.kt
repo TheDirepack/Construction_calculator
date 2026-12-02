@@ -243,7 +243,7 @@ object ProjectSharing {
                         if (first == BackupArchive.zip.document) AppFile.Backup(BackupArchive.readOpen(zip, first, stage, stagePhoto))
                         else AppFile.SingleProject(ProjectArchive.readOpen(zip, first, stage, stagePhoto))
                     }
-                    StorageMaintenance.protectArchiveMedia(staged.map { it.sha256 }, stagedPhotos.map { it.sha256 })
+                    StorageMaintenance.retainImportedMedia(staged.map { it.sha256 }, stagedPhotos.map { it.sha256 })
                     staged.forEach(files::commit)
                     stagedPhotos.forEach(photos::commit)
                     result

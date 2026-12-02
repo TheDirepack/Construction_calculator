@@ -97,8 +97,13 @@ class PlanPhotos internal constructor(
                 if (!decoded.isRecycled) decoded.recycle()
             }
             val staged = stage(encodedBytes.inputStream(), expectedHash = null, checkHeader = true)
-            commit(staged)
-            staged.sha256
+            try {
+                StorageMaintenance.retainImportedMedia(photos = listOf(staged.sha256))
+                commit(staged)
+                staged.sha256
+            } finally {
+                staged.temp.delete()
+            }
         } finally {
             rawTemp.delete()
         }

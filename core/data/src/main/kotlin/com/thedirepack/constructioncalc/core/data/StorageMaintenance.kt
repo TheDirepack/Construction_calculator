@@ -21,15 +21,14 @@ object StorageMaintenance {
     private val protectedPdfs = LinkedHashMap<String, Int>()
     private val protectedPhotos = LinkedHashMap<String, Int>()
 
-    // Archive extraction can finish before its confirmation dialog is delivered. Keep its blobs
-    // through process exit so queued results and dialogs can safely retain them.
-    private val archivePdfs = mutableSetOf<String>()
-    private val archivePhotos = mutableSetOf<String>()
+    // Import results can be queued before a dialog can acquire its own lease.
+    private val importedPdfs = mutableSetOf<String>()
+    private val importedPhotos = mutableSetOf<String>()
 
-    internal fun protectArchiveMedia(pdfs: List<String>, photos: List<String>) {
+    internal fun retainImportedMedia(pdfs: List<String> = emptyList(), photos: List<String> = emptyList()) {
         synchronized(protectLock) {
-            archivePdfs.addAll(pdfs)
-            archivePhotos.addAll(photos)
+            importedPdfs.addAll(pdfs)
+            importedPhotos.addAll(photos)
         }
     }
 
@@ -77,8 +76,8 @@ object StorageMaintenance {
                 }
                 synchronized(protectLock) {
                     val drawings = currentProjects.flatMap { it.drawings }
-                    val pdfHashes = drawings.mapTo(archivePdfs.toMutableSet()) { it.sha256 }
-                    val photoHashes = drawings.flatMapTo(archivePhotos.toMutableSet()) { it.referencedPhotoHashes() }
+                    val pdfHashes = drawings.mapTo(importedPdfs.toMutableSet()) { it.sha256 }
+                    val photoHashes = drawings.flatMapTo(importedPhotos.toMutableSet()) { it.referencedPhotoHashes() }
                     pdfHashes.addAll(protectedPdfs.keys)
                     photoHashes.addAll(protectedPhotos.keys)
                     PlanFiles(app).garbageCollect(pdfHashes) to PlanPhotos(app).garbageCollect(photoHashes)
