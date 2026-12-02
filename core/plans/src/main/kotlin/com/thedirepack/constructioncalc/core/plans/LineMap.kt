@@ -147,6 +147,7 @@ class LineMap(
 
         init {
             for (line in lines) {
+                if (!isFiniteLine(line)) continue
                 val pad = line.width / 2
                 val x0 = cell(min(line.x1, line.x2) - pad)
                 val x1 = cell(max(line.x1, line.x2) + pad)
@@ -154,7 +155,7 @@ class LineMap(
                 val y1 = cell(max(line.y1, line.y2) + pad)
                 if ((x1 - x0 + 1L) * (y1 - y0 + 1L) > 4096) {
                     // A long diagonal: only the cells it passes near.
-                    val steps = (line.length / CELL * 2).toInt() + 1
+                    val steps = (line.length / CELL * 2).coerceIn(1.0, MAX_GRID_STEPS.toDouble()).toInt()
                     val seen = HashSet<Long>()
                     for (k in 0..steps) {
                         val t = k.toDouble() / steps
@@ -167,6 +168,9 @@ class LineMap(
                 }
             }
         }
+
+        private fun isFiniteLine(line: PlanLine): Boolean =
+            listOf(line.x1, line.y1, line.x2, line.y2, line.width).all { it.isFinite() && abs(it) <= MAX_COORD }
 
         private fun add(i: Int, j: Int, line: PlanLine) {
             cells.getOrPut(key(i, j)) { mutableListOf() } += line
@@ -193,6 +197,8 @@ class LineMap(
 
         private const val CELL = 24.0
         private const val REACH_TOLERANCE = 1.0
+        private const val MAX_COORD = 1e7
+        private const val MAX_GRID_STEPS = 10_000
         private const val MIN_CORNER_ANGLE = 35.0 * PI / 180
     }
 }

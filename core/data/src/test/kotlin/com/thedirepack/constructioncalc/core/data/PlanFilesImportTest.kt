@@ -16,15 +16,20 @@ import com.thedirepack.constructioncalc.core.math.Rational
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.InputStream
 import java.io.IOException
 
 class PlanFilesImportTest {
+    @get:Rule val temp = TemporaryFolder()
     @Test fun acceptsAPdfHeaderAtTheStartOrAfterLeadingJunk() {
         assertNull(PlanFiles.pdfHeaderProblem("%PDF-1.7\n%âãÏÓ".encodeToByteArray()))
         // Some generators put a few bytes (a BOM, a mail header) before the marker.
@@ -84,5 +89,49 @@ class PlanFilesImportTest {
             val error = assertThrows(IOException::class.java) { DrawingJson.validatePages(candidate, 2) }
             assertTrue(error.message.orEmpty().endsWith("missing PDF page 3."))
         }
+    }
+
+    @Test fun storageMaintenanceRefCountsProtectionAndCleansOnlyStaleTemps() {
+        val pdfHash = "a".repeat(64)
+        val photoHash = "b".repeat(64)
+        StorageMaintenance.protectPdf(pdfHash)
+        StorageMaintenance.protectPdf(pdfHash)
+        StorageMaintenance.protectPhoto(photoHash)
+        try {
+            assertTrue(pdfHash in StorageMaintenance.protectedPdfHashes())
+            StorageMaintenance.unprotectPdf(pdfHash)
+            assertTrue(pdfHash in StorageMaintenance.protectedPdfHashes())
+            StorageMaintenance.unprotectPdf(pdfHash)
+            assertFalse(pdfHash in StorageMaintenance.protectedPdfHashes())
+            assertTrue(photoHash in StorageMaintenance.protectedPhotoHashes())
+        } finally {
+            StorageMaintenance.unprotectPhoto(photoHash)
+        }
+        assertFalse(photoHash in StorageMaintenance.protectedPhotoHashes())
+
+        val filesDir = temp.newFolder("app-files")
+        val cacheDir = temp.newFolder("app-cache")
+        val processStart = 1_700_000_000_000L
+        val oldTime = processStart - 10_000L
+        val expiredExportTime = processStart - 25L * 60 * 60 * 1000L
+        val freshExportTime = processStart - 5L * 60 * 1000L
+
+        val oldPdfTmp = File(filesDir, "plan-pdfs/drawing-1.tmp").apply { parentFile!!.mkdirs(); writeText("x"); setLastModified(oldTime) }
+        val keptPdf = File(filesDir, "plan-pdfs/$pdfHash.pdf").apply { writeText("ok"); setLastModified(oldTime) }
+        val newPdfTmp = File(filesDir, "plan-pdfs/drawing-2.tmp").apply { writeText("live"); setLastModified(processStart + 1000L) }
+        val oldOverlay = File(cacheDir, "plan-overlay-1.pdf").apply { writeText("ovl"); setLastModified(oldTime) }
+        val freshExport = File(cacheDir, "plan-export-1.pdf").apply { writeText("export"); setLastModified(freshExportTime) }
+        val staleExport = File(cacheDir, "plan-sheet-2.pdf").apply { writeText("old-export"); setLastModified(expiredExportTime) }
+        val scratchFile = File(cacheDir, "pdfbox-scratch/tmp1.buf").apply { parentFile!!.mkdirs(); writeText("buf"); setLastModified(oldTime) }
+
+        StorageMaintenance.cleanupStaleTemps(filesDir, cacheDir, processStartMs = processStart)
+
+        assertFalse(oldPdfTmp.exists())
+        assertTrue(keptPdf.isFile)
+        assertTrue(newPdfTmp.isFile)
+        assertFalse(oldOverlay.exists())
+        assertTrue("Exports under 24h must survive for SAF Save", freshExport.isFile)
+        assertFalse(staleExport.exists())
+        assertFalse(scratchFile.exists())
     }
 }

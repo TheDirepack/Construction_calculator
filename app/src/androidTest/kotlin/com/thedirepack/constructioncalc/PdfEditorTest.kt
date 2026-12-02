@@ -160,6 +160,8 @@ class PdfEditorTest : AppUiTest() {
         InstrumentationRegistry.getInstrumentation().context.assets
             .open(source.name).use { input -> source.outputStream().use { input.copyTo(it) } }
         withDocumentResult(Intent.ACTION_OPEN_DOCUMENT, source) { click("Import PDF") }
+        await(hasText("2 pages.", substring = true))
+        click("Import")
         awaitPage(1)
         return source
     }
@@ -175,7 +177,7 @@ class PdfEditorTest : AppUiTest() {
     private fun awaitPage(page: Int) = await(hasContentDescription("Drawing page $page.", substring = true))
 
     private fun selectMarkup(menu: String, tool: String) {
-        icon(menu).performScrollTo().activate()
+        icon(menu).activate()
         click(tool)
     }
 

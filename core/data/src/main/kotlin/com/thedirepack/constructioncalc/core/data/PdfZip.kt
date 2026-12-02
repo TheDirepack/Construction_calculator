@@ -46,6 +46,7 @@ internal class PdfZip(
         photoHashes: Collection<String>,
         photoFileForHash: (String) -> File,
         requireAllMedia: Boolean = false,
+        verifySourceHashes: Boolean = false,
         createdAt: Long = System.currentTimeMillis(),
     ) {
         if (json.size > PlanFiles.MAX_JSON_BYTES) throw IOException("This $label document is too large.")
@@ -75,7 +76,11 @@ internal class PdfZip(
                 zip.putNextEntry(ZipEntry(entryName))
                 file.inputStream().use { it.copyBounded(zip, PlanFiles.MAX_PDF_BYTES, digest) }
                 zip.closeEntry()
-                mediaSha256[entryName] = sha256Hex(digest.digest())
+                val actualHash = digestHex(digest.digest())
+                if (verifySourceHashes && actualHash != hash) {
+                    throw IOException("A stored PDF is damaged ($entryName). Re-import it before exporting.")
+                }
+                mediaSha256[entryName] = actualHash
             }
             for ((hash, file) in availablePhotos) {
                 val entryName = photoName(hash)
@@ -83,7 +88,11 @@ internal class PdfZip(
                 zip.putNextEntry(ZipEntry(entryName))
                 file.inputStream().use { it.copyBounded(zip, PlanPhotos.MAX_PHOTO_BYTES, digest) }
                 zip.closeEntry()
-                mediaSha256[entryName] = sha256Hex(digest.digest())
+                val actualHash = digestHex(digest.digest())
+                if (verifySourceHashes && actualHash != hash) {
+                    throw IOException("A stored photo is damaged ($entryName). Re-attach it before exporting.")
+                }
+                mediaSha256[entryName] = actualHash
             }
             val manifest = BackupManifest(
                 kind = label,
@@ -169,7 +178,7 @@ internal class PdfZip(
                     val bounded = boundedEntryStream(zip, digest) { remaining -= it; remaining >= 0 }
                     storePdf(bounded, pdfHash)
                     drain(bounded)
-                    actualMediaSha256[entry.name] = sha256Hex(digest.digest())
+                    actualMediaSha256[entry.name] = digestHex(digest.digest())
                 }
                 photoHash != null -> {
                     if (++receivedPhotos > maxPhotos) throw IOException("This $label has too many photos.")
@@ -182,7 +191,7 @@ internal class PdfZip(
                     }
                     storePhoto(bounded, photoHash)
                     drain(bounded)
-                    actualMediaSha256[entry.name] = sha256Hex(digest.digest())
+                    actualMediaSha256[entry.name] = digestHex(digest.digest())
                 }
                 else -> throw IOException("Unexpected file in the $label ZIP.")
             }
@@ -235,9 +244,11 @@ internal class PdfZip(
                 }
         }
 
+    private fun digestHex(digestBytes: ByteArray): String =
+        digestBytes.joinToString("") { "%02x".format(it) }
+
     private fun sha256Hex(bytes: ByteArray): String =
-        if (bytes.size == 32) bytes.joinToString("") { "%02x".format(it) }
-        else MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        digestHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     private fun pdfName(hash: String) = "drawings/$hash.pdf"
     private fun photoName(hash: String) = "photos/$hash.jpg"

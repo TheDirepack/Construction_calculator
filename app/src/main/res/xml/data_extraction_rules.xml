@@ -2,6 +2,7 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="plan-pdfs/" />
+        <exclude domain="file" path="plan-photos/" />
     </cloud-backup>
     <device-transfer>
         <include domain="root" path="." />

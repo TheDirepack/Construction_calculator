@@ -96,6 +96,25 @@ internal fun vectorSheetSourceMatrix(
 }
 
 object PlanExports {
+    fun pdfBoxMemory(cacheDir: File, fileLengthBytes: Long = Long.MAX_VALUE): MemoryUsageSetting {
+        val scratchDir = File(cacheDir, "pdfbox-scratch").apply { mkdirs() }
+        return if (fileLengthBytes >= 16L * 1024 * 1024) {
+            MemoryUsageSetting.setupTempFileOnly().setTempDir(scratchDir)
+        } else {
+            MemoryUsageSetting.setupMixed(8L * 1024 * 1024).setTempDir(scratchDir)
+        }
+    }
+
+    fun clearDashCache() {
+        dashCache.evictAll()
+    }
+
+    private fun validateSourcePdf(source: File) {
+        if (!source.isFile) throw IOException("The original PDF is missing. Re-import it and try again.")
+        val head = source.inputStream().use { it.readNBytesCompat(PlanFiles.PDF_HEADER_WINDOW) }
+        PlanFiles.pdfHeaderProblem(head)?.let { throw IOException(it) }
+    }
+
     fun writeJson(drawing: PlanDrawing, out: OutputStream) {
         val bytes = DrawingJson.encode(drawing).encodeToByteArray()
         if (bytes.size > PlanFiles.MAX_JSON_BYTES) throw IOException("Drawing JSON is too large to export.")
@@ -133,6 +152,7 @@ object PlanExports {
         overlayWriter: (File, File, PlanDrawing, List<Int>, (Quantity) -> String, (String) -> String) -> List<Pair<Int, Int>> =
             { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = true) },
     ) {
+        validateSourcePdf(source)
         val markedPages = (
             drawing.marks.map { it.page } +
                 drawing.measurements.map { it.page } +
@@ -149,9 +169,9 @@ object PlanExports {
         try {
             val sizes = overlayWriter(source, overlay, drawing, markedPages, format, routeLabel)
             initPdfBox()
-            val memory = { MemoryUsageSetting.setupMixed(24L * 1024 * 1024).setTempDir(cacheDir) }
-            PDDocument.load(source, memory()).use { original ->
-                PDDocument.load(overlay, memory()).use { markup ->
+            PDDocument.load(source, pdfBoxMemory(cacheDir, source.length())).use { original ->
+                original.isAllSecurityToBeRemoved = true
+                PDDocument.load(overlay, pdfBoxMemory(cacheDir, overlay.length())).use { markup ->
                     val layers = LayerUtility(original)
                     markedPages.forEachIndexed { index, pageNumber ->
                         if (pageNumber !in 0 until original.numberOfPages) {
@@ -180,14 +200,22 @@ object PlanExports {
         val descriptor = ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY)
         val renderer = try {
             PdfRenderer(descriptor)
-        } catch (error: Exception) {
+        } catch (error: OutOfMemoryError) {
+            descriptor.close()
+            throw IOException("Not enough memory to render this PDF.", error)
+        } catch (error: Throwable) {
             descriptor.close()
             throw error
         }
         val sizes = renderer.use {
             markedPages.map { page ->
                 if (page !in 0 until it.pageCount) throw IOException("A markup refers to a missing PDF page.")
-                it.openPage(page).use { original -> original.width to original.height }
+                it.openPage(page).use { original ->
+                    if (original.width <= 0 || original.height <= 0) {
+                        throw IOException("A PDF page has invalid dimensions.")
+                    }
+                    original.width to original.height
+                }
             }
         }
         val document = PdfDocument()
@@ -392,34 +420,73 @@ object PlanExports {
     ) {
         require(source.drawingId == drawing.id && source.sha256 == drawing.sha256)
         val file = PlanFiles(context).file(source.sha256)
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-            PdfRenderer(descriptor).use { renderer ->
-                if (source.page !in 0 until renderer.pageCount) {
-                    throw IOException("Sheet refers to missing PDF page ${source.page + 1}.")
+        validateSourcePdf(file)
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = try {
+            PdfRenderer(descriptor)
+        } catch (oom: OutOfMemoryError) {
+            descriptor.close()
+            throw IOException("Not enough memory to render this sheet.", oom)
+        } catch (error: Throwable) {
+            descriptor.close()
+            throw error
+        }
+        renderer.use { r ->
+            if (source.page !in 0 until r.pageCount) {
+                throw IOException("Sheet refers to missing PDF page ${source.page + 1}.")
+            }
+            r.openPage(source.page).use { page ->
+                if (page.width <= 0 || page.height <= 0) {
+                    throw IOException("This PDF page has invalid dimensions.")
                 }
-                renderer.openPage(source.page).use { page ->
-                    val region = crop ?: PlanExportCrop(0f, 0f, page.width.toFloat(), page.height.toFloat())
-                    require(region.right <= page.width && region.bottom <= page.height)
-                    val detail = min(3f, 4096f / maxOf(region.width, region.height))
-                    val bitmap = Bitmap.createBitmap(
-                        ceil(region.width * detail).toInt().coerceAtLeast(1),
-                        ceil(region.height * detail).toInt().coerceAtLeast(1),
-                        Bitmap.Config.ARGB_8888,
-                    )
+                val region = crop ?: PlanExportCrop(0f, 0f, page.width.toFloat(), page.height.toFloat())
+                require(
+                    region.width > 0f &&
+                        region.height > 0f &&
+                        region.left >= -1f &&
+                        region.top >= -1f &&
+                        region.right <= page.width + 1f &&
+                        region.bottom <= page.height + 1f,
+                )
+                val clamped = PlanExportCrop(
+                    left = region.left.coerceIn(0f, page.width.toFloat()),
+                    top = region.top.coerceIn(0f, page.height.toFloat()),
+                    right = region.right.coerceIn(0f, page.width.toFloat()),
+                    bottom = region.bottom.coerceIn(0f, page.height.toFloat()),
+                )
+                require(clamped.width > 0f && clamped.height > 0f)
+                var exported = false
+                var lastOom: OutOfMemoryError? = null
+                for (maxPx in floatArrayOf(2048f, 1024f)) {
+                    var bitmap: Bitmap? = null
                     try {
-                        bitmap.eraseColor(Color.WHITE)
+                        val detail = min(3f, maxPx / maxOf(clamped.width, clamped.height))
+                        val rendered = Bitmap.createBitmap(
+                            ceil(clamped.width * detail).toInt().coerceAtLeast(1),
+                            ceil(clamped.height * detail).toInt().coerceAtLeast(1),
+                            Bitmap.Config.ARGB_8888,
+                        )
+                        bitmap = rendered
+                        rendered.eraseColor(Color.WHITE)
                         val map = android.graphics.Matrix().apply {
-                            setTranslate(-region.left, -region.top)
-                            postScale(bitmap.width / region.width, bitmap.height / region.height)
+                            setTranslate(-clamped.left, -clamped.top)
+                            postScale(rendered.width / clamped.width, rendered.height / clamped.height)
                         }
-                        page.render(bitmap, null, map, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                        val pixels = Canvas(bitmap)
+                        page.render(rendered, null, map, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                        val pixels = Canvas(rendered)
                         pixels.concat(map)
                         drawAnnotations(pixels, drawing, source.page, format, routeLabel)
-                        writeStampedSheet(bitmap, region, source, out)
+                        writeStampedSheet(rendered, clamped, source, out)
+                        exported = true
+                        break
+                    } catch (oom: OutOfMemoryError) {
+                        lastOom = oom
                     } finally {
-                        bitmap.recycle()
+                        if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
                     }
+                }
+                if (!exported) {
+                    throw IOException("Not enough memory to export this sheet image.", lastOom)
                 }
             }
         }
@@ -474,9 +541,10 @@ object PlanExports {
             { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = false) },
     ) {
         require(source.drawingId == drawing.id && source.sha256 == drawing.sha256)
+        validateSourcePdf(sourceFile)
         initPdfBox()
-        val memory = { MemoryUsageSetting.setupMixed(24L * 1024 * 1024).setTempDir(cacheDir) }
-        PDDocument.load(sourceFile, memory()).use { original ->
+        PDDocument.load(sourceFile, pdfBoxMemory(cacheDir, sourceFile.length())).use { original ->
+            original.isAllSecurityToBeRemoved = true
             if (source.page !in 0 until original.numberOfPages) {
                 throw IOException("Sheet refers to missing PDF page ${source.page + 1}.")
             }
@@ -489,16 +557,24 @@ object PlanExports {
                 throw IOException("This PDF page has an empty crop box.")
             }
             val targetCropBox = crop?.let { cropBoxInUserSpace(sourceBox, sourcePage.rotation, it) }
+            if (targetCropBox != null && (
+                    !targetCropBox.width.isFinite() || !targetCropBox.height.isFinite() ||
+                        targetCropBox.width <= 0f || targetCropBox.height <= 0f
+                    )
+            ) {
+                throw IOException("Invalid export crop bounds.")
+            }
             val hasOverlay = hasPageAnnotations(drawing, source.page)
             val overlay = if (hasOverlay) File.createTempFile("plan-sheet-overlay-", ".pdf", cacheDir) else null
             try {
                 val sizes = if (overlay != null) {
                     overlayWriter(sourceFile, overlay, drawing, listOf(source.page), format, routeLabel)
                 } else emptyList()
-                PDDocument(memory()).use { exported ->
+                PDDocument(pdfBoxMemory(cacheDir, 0L)).use { exported ->
+                    exported.isAllSecurityToBeRemoved = true
                     val page = importSinglePage(exported, sourcePage)
                     if (overlay != null) {
-                        PDDocument.load(overlay, memory()).use { markup ->
+                        PDDocument.load(overlay, pdfBoxMemory(cacheDir, overlay.length())).use { markup ->
                             val layers = LayerUtility(exported)
                             appendOverlayForm(exported, page, layers, markup, 0, sizes[0])
                         }
@@ -560,7 +636,7 @@ object PlanExports {
     }
 
     private fun stampVectorHeader(document: PDDocument, page: PDPage, source: PlanSheetSource) {
-        val box = page.cropBox
+        val box = page.cropBox ?: page.mediaBox ?: return
         val turn = ((page.rotation % 360) + 360) % 360
         val dispW = if (turn == 90 || turn == 270) box.height else box.width
         val dispH = if (turn == 90 || turn == 270) box.width else box.height
@@ -790,11 +866,16 @@ object PlanExports {
 
     /** The form uses bottom-left coordinates in the displayed page orientation. */
     private fun overlayMatrix(page: PDPage, width: Float, height: Float): Matrix {
-        val crop = page.cropBox
+        val crop = page.cropBox ?: page.mediaBox ?: throw IOException("PDF page has no bounds.")
         val x = crop.lowerLeftX
         val y = crop.lowerLeftY
         val w = crop.width
         val h = crop.height
+        if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f ||
+            !w.isFinite() || !h.isFinite() || w <= 0f || h <= 0f
+        ) {
+            throw IOException("Invalid PDF page dimensions.")
+        }
         val rotation = ((page.rotation % 360) + 360) % 360
         return when (rotation) {
             90 -> Matrix(0f, h / width, -w / height, 0f, x + w, y)

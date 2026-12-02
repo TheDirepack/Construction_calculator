@@ -26,6 +26,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.BackupSections
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
+import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.model.AppFile
 import com.thedirepack.constructioncalc.core.model.AppFileCodec
 import com.thedirepack.constructioncalc.core.model.BackupDocument
@@ -46,6 +49,7 @@ import com.thedirepack.constructioncalc.core.ui.tool.LocalTools
 import com.thedirepack.constructioncalc.core.ui.tool.titleOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -97,9 +101,43 @@ class BackupExporter internal constructor(
 )
 
 private data class BackupExportRequest(
+    val sections: BackupSections,
     val backup: BackupDocument,
     val label: String,
     val share: Boolean,
+)
+
+private data class PendingBackupExport(
+    val projects: Boolean,
+    val settings: Boolean,
+    val toolData: Boolean,
+    val recents: Boolean,
+    val incompleteMedia: Boolean,
+) {
+    fun toSections() = BackupSections(
+        projects = projects,
+        settings = settings,
+        toolData = toolData,
+        recents = recents,
+    )
+}
+
+private val PendingBackupExportSaver = listSaver<PendingBackupExport?, Any>(
+    save = { item ->
+        if (item == null) emptyList()
+        else listOf(item.projects, item.settings, item.toolData, item.recents, item.incompleteMedia)
+    },
+    restore = { saved ->
+        if (saved.size == 5) {
+            PendingBackupExport(
+                projects = saved[0] as Boolean,
+                settings = saved[1] as Boolean,
+                toolData = saved[2] as Boolean,
+                recents = saved[3] as Boolean,
+                incompleteMedia = saved[4] as Boolean,
+            )
+        } else null
+    },
 )
 
 private fun List<String>.backupMediaDetails(): String = buildString {
@@ -113,17 +151,32 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
     val services = LocalAppServices.current
     val tools = LocalTools.current
     val scope = rememberCoroutineScope()
-    var pending by remember { mutableStateOf<BackupDocument?>(null) }
+    var pending by rememberSaveable(stateSaver = PendingBackupExportSaver) { mutableStateOf<PendingBackupExport?>(null) }
     var incompleteRequest by remember { mutableStateOf<BackupExportRequest?>(null) }
     var missingMedia by remember { mutableStateOf<List<String>>(emptyList()) }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(ProjectSharing.ZIP_MIME_TYPE)) { uri ->
-        val backup = pending
+        val token = pending
         pending = null
-        if (uri == null || backup == null) return@rememberLauncherForActivityResult
+        if (uri == null || token == null) return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching { withContext(Dispatchers.IO) { ProjectSharing.writeBackup(context, uri, backup) } }
-                .onSuccess { onMessage(if (backup.incompleteMedia) "Incomplete backup saved" else "Backup saved") }
-                .onFailure { onMessage(it.message ?: "Couldn't save the file") }
+            try {
+                val backup = withContext(Dispatchers.IO) {
+                    services.projects.loaded.first { it }
+                    services.projects.flush()
+                    val doc = services.backup.create(token.toSections()).let {
+                        if (token.incompleteMedia) it.copy(incompleteMedia = true) else it
+                    }
+                    ProjectSharing.writeBackup(context, uri, doc)
+                    doc
+                }
+                onMessage(if (backup.incompleteMedia) "Incomplete backup saved" else "Backup saved")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                onMessage("Not enough memory to save the backup")
+            } catch (failure: Exception) {
+                onMessage(failure.message ?: "Couldn't save the file")
+            }
         }
     }
 
@@ -140,7 +193,13 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
                 onMessage("No app available to share with")
             }
         } else {
-            pending = request.backup
+            pending = PendingBackupExport(
+                projects = request.sections.projects,
+                settings = request.sections.settings,
+                toolData = request.sections.toolData,
+                recents = request.sections.recents,
+                incompleteMedia = request.backup.incompleteMedia,
+            )
             saver.launch(name)
         }
     }
@@ -149,10 +208,12 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
         scope.launch {
             try {
                 val (backup, missing) = withContext(Dispatchers.IO) {
+                    services.projects.loaded.first { it }
+                    services.projects.flush()
                     val backup = services.backup.create(sections)
                     backup to ProjectSharing.missingBackupMedia(context, backup)
                 }
-                val request = BackupExportRequest(backup, label, share)
+                val request = BackupExportRequest(sections, backup, label, share)
                 if (missing.isEmpty()) {
                     export(request)
                 } else {
@@ -161,6 +222,8 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                onMessage("Not enough memory to create the backup")
             } catch (failure: Exception) {
                 onMessage(failure.message ?: "Couldn't create the backup")
             }
@@ -182,6 +245,8 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
                             export(request.copy(backup = request.backup.copy(incompleteMedia = true)))
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: OutOfMemoryError) {
+                            onMessage("Not enough memory to create the backup")
                         } catch (failure: Exception) {
                             onMessage(failure.message ?: "Couldn't create the backup")
                         }
@@ -424,12 +489,20 @@ private fun RestoreBackupDialog(backup: BackupDocument, onFinished: (String, Str
                     val selectedMode = mode
                     restoring = true
                     error = null
+                    val appContext = context.applicationContext
                     scope.launch {
                         try {
                             val report = services.backup.restore(backup, sections, selectedMode)
+                            if (sections.projects && selectedMode == ProjectMergeMode.REPLACE) {
+                                services.backgroundScope.launch {
+                                    StorageMaintenance.garbageCollectMedia(appContext, services.projects)
+                                }
+                            }
                             onFinished(report.toString(), null)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: OutOfMemoryError) {
+                            error = "Not enough memory to restore this backup."
                         } catch (failure: Exception) {
                             error = failure.message ?: "The backup could not be restored."
                         } finally {

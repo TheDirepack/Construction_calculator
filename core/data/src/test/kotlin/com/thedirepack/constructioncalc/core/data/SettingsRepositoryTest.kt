@@ -90,8 +90,30 @@ class SettingsRepositoryTest {
         assertEquals(CodeProfile(CodeEdition.NEC_2023, CodeRegions.MASSACHUSETTS_ID), Code.globalProfile)
     }
 
+    @Test
+    fun backupRestoreCommitsSynchronouslyWhileUiEditsApplyAsync() {
+        val appPrefs = FakeSharedPreferences()
+        val modPrefsMap = mutableMapOf<String, FakeSharedPreferences>()
+        val repo = newRepo(appPrefs, modPrefsMap)
+
+        repo.setThemeMode(ThemeMode.DARK)
+        assertEquals(0, appPrefs.commits)
+
+        val mod = repo.module("foot-inch")
+        mod.setBoolean("hint", false)
+        assertEquals(0, modPrefsMap.getValue("foot-inch").commits)
+
+        repo.importSettings(repo.exportSettings(), commit = true)
+        assertEquals(1, appPrefs.commits)
+
+        repo.importToolSettings(repo.exportToolSettings(), replace = true, commit = true)
+        assertEquals(1, modPrefsMap.getValue("foot-inch").commits)
+    }
+
     private class FakeSharedPreferences : SharedPreferences {
         private val data = linkedMapOf<String, Any?>()
+        var commits = 0
+            private set
 
         override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
         override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
@@ -120,7 +142,7 @@ class SettingsRepositoryTest {
             override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
             override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
             override fun clear() = apply { clearAll = true; pending.clear() }
-            override fun commit(): Boolean { apply(); return true }
+            override fun commit(): Boolean { commits++; apply(); return true }
             override fun apply() {
                 if (clearAll) data.clear()
                 pending.forEach { (k, v) -> if (v == null) data.remove(k) else data[k] = v }

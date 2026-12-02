@@ -158,10 +158,28 @@ internal fun RevisionOverlayDialog(
     val other = files.file(comparison.drawing.sha256)
     val preview by key(file, page, other, comparison.page) {
         produceState<Result<Pair<PageBitmap, PageBitmap>>?>(null) {
+            fun loadPair(maxPixels: Float): Pair<PageBitmap, PageBitmap> {
+                val first = loadPage(file, page, maxPixels)
+                return try {
+                    first to loadPage(other, comparison.page, maxPixels)
+                } catch (error: Throwable) {
+                    if (!first.image.isRecycled) first.image.recycle()
+                    throw error
+                }
+            }
             value = try {
-                Result.success(PdfWork.render { loadPage(file, page) to loadPage(other, comparison.page) })
+                val pair = try {
+                    PdfWork.render { loadPair(2000f) }
+                } catch (_: OutOfMemoryError) {
+                    clearPageBitmapCache()
+                    clearThumbnailCache()
+                    PdfWork.render { loadPair(1024f) }
+                }
+                Result.success(pair)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                Result.failure(IllegalStateException("Not enough memory to compare these sheets."))
             } catch (error: Exception) {
                 Result.failure(error)
             }

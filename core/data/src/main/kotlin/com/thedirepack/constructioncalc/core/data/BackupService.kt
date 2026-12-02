@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import java.io.IOException
 
 /** Which sections go into, or come out of, a backup. */
 data class BackupSections(
@@ -58,16 +59,17 @@ class BackupService internal constructor(
         settings = object : BackupSettingsPort {
             override fun exportSettings() = settings.exportSettings()
             override fun exportToolSettings() = settings.exportToolSettings()
-            override fun importSettings(json: JsonObject) = settings.importSettings(json)
+            override fun importSettings(json: JsonObject) = settings.importSettings(json, commit = true)
             override fun importToolSettings(toolSettings: Map<String, JsonObject>, replace: Boolean) =
-                settings.importToolSettings(toolSettings, replace)
+                settings.importToolSettings(toolSettings, replace, commit = true)
             override fun activeProjectId() = settings.settings.value.activeProjectId
             override fun clearActiveTarget() = settings.setActiveTarget(null, null)
         },
         projects = projects,
         recents = object : BackupRecentsPort {
             override fun current() = recents.recents.value
-            override fun importAll(results: List<RecentResult>, replace: Boolean) = recents.importAll(results, replace)
+            override fun importAll(results: List<RecentResult>, replace: Boolean) =
+                recents.importAll(results, replace, commit = true)
         },
         toolBackups = toolBackups,
         clock = clock,
@@ -126,7 +128,13 @@ class BackupService internal constructor(
             var restored = 0
             backup.toolData.forEach { (id, data) ->
                 val target = toolBackups[id] ?: return@forEach // a tool this app version doesn't have
-                if (runCatching { target.import(data, replace) }.isSuccess) restored++
+                try {
+                    target.import(data, replace)
+                    restored++
+                } catch (error: IOException) {
+                    throw error
+                } catch (_: Exception) {
+                }
             }
             if (restored > 0) lines += "Tool data restored"
         }

@@ -8,6 +8,7 @@ import android.os.ParcelFileDescriptor
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.plans.SnapKind
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -22,7 +23,15 @@ internal data class PageSize(val width: Float, val height: Float)
 internal fun pdfPageSize(file: File, pageIndex: Int): PageSize =
     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
         PdfRenderer(descriptor).use { renderer ->
-            renderer.openPage(pageIndex).use { PageSize(it.width.toFloat(), it.height.toFloat()) }
+            if (pageIndex !in 0 until renderer.pageCount) {
+                throw IOException("PDF page ${pageIndex + 1} is out of range.")
+            }
+            renderer.openPage(pageIndex).use { page ->
+                if (page.width <= 0 || page.height <= 0) {
+                    throw IOException("PDF page ${pageIndex + 1} has invalid dimensions.")
+                }
+                PageSize(page.width.toFloat(), page.height.toFloat())
+            }
         }
     }
 
@@ -31,22 +40,36 @@ internal fun pdfPageSize(file: File, pageIndex: Int): PageSize =
  * vector sheets stay sharp at any zoom, and scans show all the detail they have.
  */
 internal fun renderRegion(file: File, pageIndex: Int, region: RectF, scale: Float): Bitmap {
-    val width = ceil(region.width() * scale).toInt().coerceIn(1, MAX_REGION_PIXELS)
-    val height = ceil(region.height() * scale).toInt().coerceIn(1, MAX_REGION_PIXELS)
-    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    bitmap.eraseColor(android.graphics.Color.WHITE)
-    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+    require(region.width() > 0f && region.height() > 0f && scale > 0f) { "Invalid render region." }
+    val cappedScale = minOf(scale, MAX_REGION_PIXELS / region.width(), MAX_REGION_PIXELS / region.height())
+        .coerceAtLeast(0.1f)
+    val width = ceil(region.width() * cappedScale).toInt().coerceIn(1, MAX_REGION_PIXELS)
+    val height = ceil(region.height() * cappedScale).toInt().coerceIn(1, MAX_REGION_PIXELS)
+    return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
         PdfRenderer(descriptor).use { renderer ->
+            if (pageIndex !in 0 until renderer.pageCount) {
+                throw IOException("PDF page ${pageIndex + 1} is out of range.")
+            }
             renderer.openPage(pageIndex).use { page ->
-                val transform = Matrix().apply {
-                    setTranslate(-region.left, -region.top)
-                    postScale(scale, scale)
+                if (page.width <= 0 || page.height <= 0) {
+                    throw IOException("PDF page ${pageIndex + 1} has invalid dimensions.")
                 }
-                page.render(bitmap, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(android.graphics.Color.WHITE)
+                    val transform = Matrix().apply {
+                        setTranslate(-region.left, -region.top)
+                        postScale(cappedScale, cappedScale)
+                    }
+                    page.render(bitmap, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap
+                } catch (error: Throwable) {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                    throw error
+                }
             }
         }
     }
-    return bitmap
 }
 
 /**
@@ -70,4 +93,4 @@ internal object PdfWork {
 internal data class SnappedPoint(val point: PlanPoint, val kind: SnapKind)
 
 /** Largest side of a rendered region, to bound memory. */
-private const val MAX_REGION_PIXELS = 4096
+private const val MAX_REGION_PIXELS = 2048

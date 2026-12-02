@@ -104,6 +104,7 @@ class FootInchHistory private constructor(context: Context) {
     private val prefs = context.getSharedPreferences("foot_inch_history", Context.MODE_PRIVATE)
     private val groupsSerializer = ListSerializer(CalcGroup.serializer())
     private val memorySerializer = ListSerializer(MemoryEntry.serializer())
+    private val writeLock = Any()
 
     private val groupState = MutableStateFlow(loadGroups())
     val groups: StateFlow<List<CalcGroup>> = groupState.asStateFlow()
@@ -113,71 +114,93 @@ class FootInchHistory private constructor(context: Context) {
 
     // --- Calculation tape ---
 
-    fun startNewGroup(expressionTokens: List<Token>): CalcGroup {
+    fun startNewGroup(expressionTokens: List<Token>): CalcGroup = synchronized(writeLock) {
         val (updated, group) = CalculationTapeOps.startNewGroup(groupState.value, expressionTokens)
         setGroups(updated)
-        return group
+        group
     }
 
     /** Returns how many steps were added (0 when the group is gone). */
-    fun appendToGroup(groupId: Long, expressionTokens: List<Token>): Int {
+    fun appendToGroup(groupId: Long, expressionTokens: List<Token>): Int = synchronized(writeLock) {
         val outcome = CalculationTapeOps.appendToGroup(groupState.value, groupId, expressionTokens) ?: return 0
         setGroups(outcome.groups)
-        return outcome.appendedCount
+        outcome.appendedCount
     }
 
     /** Returns how many steps replaced the old ones (0 when the group is gone). */
-    fun replaceLastSteps(groupId: Long, replaceCount: Int, expressionTokens: List<Token>): Int {
+    fun replaceLastSteps(groupId: Long, replaceCount: Int, expressionTokens: List<Token>): Int = synchronized(writeLock) {
         val outcome = CalculationTapeOps.replaceLastSteps(groupState.value, groupId, replaceCount, expressionTokens) ?: return 0
         setGroups(outcome.groups)
-        return outcome.appendedCount
+        outcome.appendedCount
     }
 
-    fun editStep(groupId: Long, stepId: Long, newTokens: List<SavedToken>): TapeEditResult =
+    fun editStep(groupId: Long, stepId: Long, newTokens: List<SavedToken>): TapeEditResult = synchronized(writeLock) {
         CalculationTapeOps.editStep(groupState.value, groupId, stepId, newTokens).also {
             if (it is TapeEditResult.Updated) setGroups(it.groups)
         }
+    }
 
-    fun deleteStep(groupId: Long, stepId: Long): TapeEditResult =
+    fun deleteStep(groupId: Long, stepId: Long): TapeEditResult = synchronized(writeLock) {
         CalculationTapeOps.deleteStep(groupState.value, groupId, stepId).also {
             if (it is TapeEditResult.Updated) setGroups(it.groups)
         }
+    }
 
-    fun toggleFavorite(groupId: Long) = setGroups(CalculationTapeOps.toggleFavorite(groupState.value, groupId))
+    fun toggleFavorite(groupId: Long) = synchronized(writeLock) {
+        setGroups(CalculationTapeOps.toggleFavorite(groupState.value, groupId))
+    }
 
-    fun setGroupLabel(groupId: Long, label: String) = setGroups(CalculationTapeOps.setGroupLabel(groupState.value, groupId, label))
+    fun setGroupLabel(groupId: Long, label: String) = synchronized(writeLock) {
+        setGroups(CalculationTapeOps.setGroupLabel(groupState.value, groupId, label))
+    }
 
-    fun setStepLabel(groupId: Long, stepId: Long, label: String) =
+    fun setStepLabel(groupId: Long, stepId: Long, label: String) = synchronized(writeLock) {
         setGroups(CalculationTapeOps.setStepLabel(groupState.value, groupId, stepId, label))
+    }
 
-    fun removeGroup(groupId: Long) = setGroups(CalculationTapeOps.removeGroup(groupState.value, groupId))
+    fun removeGroup(groupId: Long) = synchronized(writeLock) {
+        setGroups(CalculationTapeOps.removeGroup(groupState.value, groupId))
+    }
 
     /** Clears the tape except starred calculations. */
-    fun clearRecent() = setGroups(CalculationTapeOps.clearRecent(groupState.value))
+    fun clearRecent() = synchronized(writeLock) {
+        setGroups(CalculationTapeOps.clearRecent(groupState.value))
+    }
 
-    fun clear() = setGroups(emptyList())
+    fun clear() = synchronized(writeLock) {
+        setGroups(emptyList())
+    }
 
     // --- Named memory ---
 
     /** Saves [value] as [label] (blank: next free `M1`, `M2`…); returns the slot id. */
-    fun storeMemory(value: Quantity, preferInches: Boolean?, label: String = ""): Long {
+    fun storeMemory(value: Quantity, preferInches: Boolean?, label: String = ""): Long = synchronized(writeLock) {
         val (updated, id) = MemoryOps.store(memoryState.value, value, preferInches, label)
         setMemory(updated)
-        return id
+        id
     }
 
-    fun applyMemoryOp(op: Operator, operand: Quantity, operandPreferInches: Boolean?): MemoryOpResult =
+    fun applyMemoryOp(op: Operator, operand: Quantity, operandPreferInches: Boolean?): MemoryOpResult = synchronized(writeLock) {
         MemoryOps.applyOperator(memoryState.value, op, operand, operandPreferInches).also {
             if (it is MemoryOpResult.Success) setMemory(it.entries)
         }
+    }
 
-    fun touchMemory(id: Long) = setMemory(MemoryOps.touch(memoryState.value, id))
+    fun touchMemory(id: Long) = synchronized(writeLock) {
+        setMemory(MemoryOps.touch(memoryState.value, id))
+    }
 
-    fun renameMemory(id: Long, label: String) = setMemory(MemoryOps.rename(memoryState.value, id, label))
+    fun renameMemory(id: Long, label: String) = synchronized(writeLock) {
+        setMemory(MemoryOps.rename(memoryState.value, id, label))
+    }
 
-    fun removeMemory(id: Long) = setMemory(MemoryOps.remove(memoryState.value, id))
+    fun removeMemory(id: Long) = synchronized(writeLock) {
+        setMemory(MemoryOps.remove(memoryState.value, id))
+    }
 
-    fun clearMemory() = setMemory(emptyList())
+    fun clearMemory() = synchronized(writeLock) {
+        setMemory(emptyList())
+    }
 
     /** Backup hook: the tape and memory go into full backups and come back on restore. */
     val backup: ToolBackup = object : ToolBackup {
@@ -191,17 +214,27 @@ class FootInchHistory private constructor(context: Context) {
 
         override fun import(data: JsonElement, replace: Boolean) {
             val doc = ProjectCodec.json.decodeFromJsonElement(FootInchBackup.serializer(), data)
-            setGroups(CalculationTapeOps.mergeGroups(groupState.value, doc.groups, replace))
-            setMemory(MemoryOps.merge(memoryState.value, doc.memory, replace))
+            synchronized(writeLock) {
+                val mergedGroups = CalculationTapeOps.mergeGroups(groupState.value, doc.groups, replace)
+                val mergedMemory = MemoryOps.merge(memoryState.value, doc.memory, replace)
+                val groupsJson = ProjectCodec.json.encodeToString(groupsSerializer, mergedGroups)
+                val memoryJson = ProjectCodec.json.encodeToString(memorySerializer, mergedMemory)
+                prefs.edit(commit = true) {
+                    putString(KEY_GROUPS, groupsJson)
+                    putString(KEY_MEMORY, memoryJson)
+                }
+                groupState.value = mergedGroups
+                memoryState.value = mergedMemory
+            }
         }
     }
 
-    private fun setGroups(groups: List<CalcGroup>) {
+    private fun setGroups(groups: List<CalcGroup>) = synchronized(writeLock) {
         groupState.value = groups
         prefs.edit { putString(KEY_GROUPS, ProjectCodec.json.encodeToString(groupsSerializer, groups)) }
     }
 
-    private fun setMemory(entries: List<MemoryEntry>) {
+    private fun setMemory(entries: List<MemoryEntry>) = synchronized(writeLock) {
         memoryState.value = entries
         prefs.edit { putString(KEY_MEMORY, ProjectCodec.json.encodeToString(memorySerializer, entries)) }
     }

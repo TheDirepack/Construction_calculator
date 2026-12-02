@@ -20,7 +20,9 @@ import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.ProjectFormatException
 import com.thedirepack.constructioncalc.core.model.ProjectText
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.io.PushbackInputStream
 import java.time.ZoneId
 import java.util.UUID
@@ -114,8 +116,12 @@ object ProjectSharing {
         val dir = File(shared, UUID.randomUUID().toString()).apply { mkdirs() }
         val file = File(dir, fileName)
         try {
-            file.outputStream().use(write)
-        } catch (error: Exception) {
+            file.outputStream().use { out ->
+                write(out)
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+        } catch (error: Throwable) {
             dir.deleteRecursively()
             throw error
         }
@@ -142,7 +148,20 @@ object ProjectSharing {
     @Throws(IOException::class)
     fun writeText(context: Context, uri: Uri, text: String) {
         val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
-        out.use { it.write(text.toByteArray()) }
+        out.use {
+            it.write(text.toByteArray())
+            flushAndSync(it)
+        }
+    }
+
+    /** Copies a staged local file to a document picked with ACTION_CREATE_DOCUMENT, flushing and syncing it. */
+    @Throws(IOException::class)
+    fun copyFileToUri(context: Context, source: File, uri: Uri) {
+        val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
+        out.use { output ->
+            source.inputStream().use { it.copyTo(output) }
+            flushAndSync(output)
+        }
     }
 
     fun shareTextIntent(subject: String, text: String): Intent {
@@ -158,23 +177,34 @@ object ProjectSharing {
     @Throws(IOException::class)
     fun write(context: Context, uri: Uri, project: Project, now: Long) {
         val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
-        out.use { writeProject(context, it, project, now) }
+        out.use {
+            writeProject(context, it, project, now)
+            flushAndSync(it)
+        }
     }
 
-    private fun writeProject(context: Context, out: java.io.OutputStream, project: Project, now: Long) {
+    private fun writeProject(context: Context, out: OutputStream, project: Project, now: Long) {
         if (project.drawings.isEmpty()) out.write(ProjectCodec.encode(project, exportedAt = now).encodeToByteArray())
-        else ProjectArchive.write(out, project, now, PlanFiles(context)::file, PlanPhotos(context)::file)
+        else ProjectArchive.write(out, project, now, PlanFiles(context)::file, PlanPhotos(context)::file, verifySourceHashes = true)
     }
 
     /** Writes a full backup archive (`.backup.zip`) to a document picked with ACTION_CREATE_DOCUMENT. */
     @Throws(IOException::class)
     fun writeBackup(context: Context, uri: Uri, backup: BackupDocument) {
         val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
-        out.use { writeBackup(context, it, backup) }
+        out.use {
+            writeBackup(context, it, backup)
+            flushAndSync(it)
+        }
     }
 
-    private fun writeBackup(context: Context, out: java.io.OutputStream, backup: BackupDocument) {
-        BackupArchive.write(out, backup, PlanFiles(context)::file, PlanPhotos(context)::file)
+    private fun writeBackup(context: Context, out: OutputStream, backup: BackupDocument) {
+        BackupArchive.write(out, backup, PlanFiles(context)::file, PlanPhotos(context)::file, verifySourceHashes = true)
+    }
+
+    private fun flushAndSync(out: OutputStream) {
+        out.flush()
+        if (out is FileOutputStream) runCatching { out.fd.sync() }
     }
 
     /** Reads a project or backup file (`.backup.zip`, `.project.zip`, `.backup.json`, `.project.json`, or compact text). */

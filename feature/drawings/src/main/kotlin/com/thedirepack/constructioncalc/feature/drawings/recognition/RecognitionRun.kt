@@ -39,35 +39,68 @@ suspend fun runRecognition(
     onPage: (drawingId: String, PageRecognition) -> Unit,
 ): RecognitionStats {
     var total = RecognitionStats()
-    val opened = LinkedHashMap<RecognitionTarget, PageRasterSource>()
-    try {
-        for (target in targets) opened[target] = withContext(Dispatchers.IO) { openSource(target.drawingId) }
-        val plan = opened.map { (target, source) ->
-            val count = source.pageCount
-            target to (target.pages?.filter { it in 0 until count }?.distinct() ?: (0 until count).toList())
-        }
-        val pagesTotal = plan.sumOf { it.second.size }
-        var pagesDone = 0
-        for ((target, pages) in plan) {
-            val source = opened.getValue(target)
-            for (page in pages) {
-                currentCoroutineContext().ensureActive()
-                onProgress(RecognitionProgress(target.drawingName, page, pagesDone, pagesTotal, 0, 0))
-                val marks = existing(target.drawingId)
-                val done = pagesDone
-                val result = withContext(Dispatchers.Default) {
-                    recognizer.recognizePage(source, page, marks) { tiles, tilesTotal ->
-                        onProgress(RecognitionProgress(target.drawingName, page, done, pagesTotal, tiles, tilesTotal))
-                    }
+    suspend fun processTarget(
+        target: RecognitionTarget,
+        source: PageRasterSource,
+        pages: List<Int>,
+        pagesDoneStart: Int,
+        pagesTotal: Int,
+    ): Int {
+        var pagesDone = pagesDoneStart
+        for (page in pages) {
+            currentCoroutineContext().ensureActive()
+            onProgress(RecognitionProgress(target.drawingName, page, pagesDone, pagesTotal, 0, 0))
+            val marks = existing(target.drawingId)
+            val done = pagesDone
+            val result = withContext(Dispatchers.Default) {
+                recognizer.recognizePage(source, page, marks) { tiles, tilesTotal ->
+                    onProgress(RecognitionProgress(target.drawingName, page, done, pagesTotal, tiles, tilesTotal))
                 }
-                pagesDone++
-                total += result.stats
-                onPage(target.drawingId, result)
             }
+            pagesDone++
+            total += result.stats
+            onPage(target.drawingId, result)
         }
-        onProgress(RecognitionProgress(plan.lastOrNull()?.first?.drawingName.orEmpty(), -1, pagesDone, pagesTotal, 0, 0))
-    } finally {
-        opened.values.forEach { (it as? Closeable)?.close() }
+        return pagesDone
     }
+
+    fun selectPages(target: RecognitionTarget, count: Int): List<Int> =
+        target.pages?.filter { it in 0 until count }?.distinct() ?: (0 until count).toList()
+
+    if (targets.isEmpty()) return total
+    if (targets.size == 1) {
+        val target = targets.single()
+        val source = withContext(Dispatchers.IO) { openSource(target.drawingId) }
+        try {
+            val pages = selectPages(target, source.pageCount)
+            val pagesDone = processTarget(target, source, pages, 0, pages.size)
+            onProgress(RecognitionProgress(target.drawingName, -1, pagesDone, pages.size, 0, 0))
+        } finally {
+            (source as? Closeable)?.close()
+        }
+        return total
+    }
+
+    // Open one drawing source at a time to bound native PdfRenderer / bitmap memory across projects.
+    val plan = targets.map { target ->
+        val source = withContext(Dispatchers.IO) { openSource(target.drawingId) }
+        try {
+            target to selectPages(target, source.pageCount)
+        } finally {
+            (source as? Closeable)?.close()
+        }
+    }
+    val pagesTotal = plan.sumOf { it.second.size }
+    var pagesDone = 0
+    for ((target, pages) in plan) {
+        if (pages.isEmpty()) continue
+        val source = withContext(Dispatchers.IO) { openSource(target.drawingId) }
+        try {
+            pagesDone = processTarget(target, source, pages, pagesDone, pagesTotal)
+        } finally {
+            (source as? Closeable)?.close()
+        }
+    }
+    onProgress(RecognitionProgress(plan.lastOrNull()?.first?.drawingName.orEmpty(), -1, pagesDone, pagesTotal, 0, 0))
     return total
 }

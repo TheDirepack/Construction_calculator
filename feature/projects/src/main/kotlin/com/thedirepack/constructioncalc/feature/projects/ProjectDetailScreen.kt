@@ -58,6 +58,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
+import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.model.CompactShare
 import com.thedirepack.constructioncalc.core.model.Project
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
@@ -342,8 +343,12 @@ internal fun ProjectDetailScreen(project: Project, host: ToolHost, onBack: () ->
             "This removes the project and everything saved in it from this device. Shared copies aren't affected.",
             "Delete",
             onConfirm = {
+                val appContext = context.applicationContext
                 services.projects.delete(project.id)
                 if (isActive) services.settings.setActiveTarget(null, null)
+                services.backgroundScope.launch {
+                    StorageMaintenance.garbageCollectMedia(appContext, services.projects)
+                }
                 prompt = null
                 onBack()
             },

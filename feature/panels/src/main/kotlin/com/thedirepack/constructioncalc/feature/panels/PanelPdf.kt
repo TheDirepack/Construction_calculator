@@ -66,14 +66,20 @@ internal object PanelPdf {
         try {
             panels.forEachIndexed { index, panel ->
                 val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, index + 1).create())
-                drawPanel(page.canvas, project, design, panel, header, date, index + 1, totalPages, layout = layout)
-                doc.finishPage(page)
+                try {
+                    drawPanel(page.canvas, project, design, panel, header, date, index + 1, totalPages, layout = layout)
+                } finally {
+                    doc.finishPage(page)
+                }
             }
             if (panels.isEmpty()) {
                 val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, 1).create())
-                page.canvas.drawText("No panels.", MARGIN, MARGIN + 20f, paint(12f))
-                drawPageFooter(page.canvas, date, 1, totalPages, width)
-                doc.finishPage(page)
+                try {
+                    page.canvas.drawText("No panels.", MARGIN, MARGIN + 20f, paint(12f))
+                    drawPageFooter(page.canvas, date, 1, totalPages, width)
+                } finally {
+                    doc.finishPage(page)
+                }
             }
             // Project-wide pages: pulls and the material takeoff, as plain lines.
             if (extraChunks.isNotEmpty()) {
@@ -83,19 +89,23 @@ internal object PanelPdf {
                 extraChunks.forEach { chunk ->
                     pageNumber++
                     val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, pageNumber).create())
-                    var y = MARGIN + 14f
-                    page.canvas.drawText(fit("${project.name} · $date", bold, width), MARGIN, y, bold)
-                    y += 24f
-                    chunk.forEach { text ->
-                        val heading = text.isNotEmpty() && !text.startsWith(" ")
-                        page.canvas.drawText(fit(text, if (heading) bold else body, width), MARGIN, y, if (heading) bold else body)
-                        y += lineHeight
+                    try {
+                        var y = MARGIN + 14f
+                        page.canvas.drawText(fit("${project.name} · $date", bold, width), MARGIN, y, bold)
+                        y += 24f
+                        chunk.forEach { text ->
+                            val heading = text.isNotEmpty() && !text.startsWith(" ")
+                            page.canvas.drawText(fit(text, if (heading) bold else body, width), MARGIN, y, if (heading) bold else body)
+                            y += lineHeight
+                        }
+                        drawPageFooter(page.canvas, date, pageNumber, totalPages, width)
+                    } finally {
+                        doc.finishPage(page)
                     }
-                    drawPageFooter(page.canvas, date, pageNumber, totalPages, width)
-                    doc.finishPage(page)
                 }
             }
             doc.writeTo(out)
+            out.flush()
         } finally {
             doc.close()
         }

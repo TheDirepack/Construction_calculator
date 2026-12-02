@@ -95,11 +95,15 @@ internal object PullReportPdf {
             pages.forEachIndexed { index, commands ->
                 val pageNumber = index + 1
                 val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, pageNumber).create())
-                commands.forEach { draw -> draw(page.canvas) }
-                drawFooter(page.canvas, report.date, pageNumber, totalPages)
-                doc.finishPage(page)
+                try {
+                    commands.forEach { draw -> draw(page.canvas) }
+                    drawFooter(page.canvas, report.date, pageNumber, totalPages)
+                } finally {
+                    doc.finishPage(page)
+                }
             }
             doc.writeTo(out)
+            out.flush()
         } finally {
             doc.close()
         }

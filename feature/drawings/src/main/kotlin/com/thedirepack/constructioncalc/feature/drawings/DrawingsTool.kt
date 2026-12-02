@@ -12,6 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,14 +21,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -37,8 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.saveable.listSaver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.thedirepack.constructioncalc.core.data.PlanFiles
-import com.thedirepack.constructioncalc.core.data.PlanPhotos
 import com.thedirepack.constructioncalc.core.data.PlanSymbols
+import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.data.ToolBackup
 import com.thedirepack.constructioncalc.core.data.activeTarget
 import com.thedirepack.constructioncalc.core.measure.Quantity
@@ -48,6 +52,7 @@ import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
 import com.thedirepack.constructioncalc.core.model.Project
+import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.ResultValue
 import com.thedirepack.constructioncalc.core.model.Run
 import com.thedirepack.constructioncalc.core.model.ToolTarget
@@ -86,6 +91,20 @@ object DrawingsTool : ToolModule {
     override fun SettingsContent() = DrawingsSettingsScreen()
 }
 
+/** Clears cached rendered PDF pages/thumbnails (and line maps when [aggressive]) under memory pressure. */
+fun trimDrawingsMemory(aggressive: Boolean) {
+    clearPageBitmapCache()
+    clearThumbnailCache()
+    if (aggressive) PlanLineStore.clearMemoryCache()
+}
+
+private val PlanDrawingSaver = Saver<PlanDrawing?, String>(
+    save = { it?.let { d -> ProjectCodec.json.encodeToString(PlanDrawing.serializer(), d) } ?: "" },
+    restore = { raw ->
+        if (raw.isEmpty()) null else runCatching { ProjectCodec.json.decodeFromString(PlanDrawing.serializer(), raw) }.getOrNull()
+    },
+)
+
 private data class DetailJumpTarget(val drawingId: String, val page: Int)
 
 private val DetailJumpSaver = listSaver<DetailJumpTarget?, Any>(
@@ -96,9 +115,10 @@ private val DetailJumpSaver = listSaver<DetailJumpTarget?, Any>(
 @Composable
 private fun DrawingsScreen(host: ToolHost) {
     val context = LocalContext.current
-    val files = remember(context) { PlanFiles(context.applicationContext) }
-    val photos = remember(context) { PlanPhotos(context.applicationContext) }
+    val appContext = remember(context) { context.applicationContext }
+    val files = remember(appContext) { PlanFiles(appContext) }
     val services = LocalAppServices.current
+    val loaded by services.projects.loaded.collectAsStateWithLifecycle()
     val projects by services.projects.projects.collectAsStateWithLifecycle()
     val appSettings = rememberAppSettings()
     val project = host.target?.projectId?.let { id -> projects.firstOrNull { it.id == id } }
@@ -119,7 +139,19 @@ private fun DrawingsScreen(host: ToolHost) {
     var importing by remember { mutableStateOf(false) }
     var pendingJsonImport by remember { mutableStateOf<PlanDrawing?>(null) }
     // A picked PDF waiting on its page preview before it joins the project.
-    var pendingPdfImport by remember { mutableStateOf<PlanDrawing?>(null) }
+    var pendingPdfImport by rememberSaveable(project?.id, stateSaver = PlanDrawingSaver) { mutableStateOf<PlanDrawing?>(null) }
+    val pendingPdfReleased = remember(pendingPdfImport?.sha256) { java.util.concurrent.atomic.AtomicBoolean(false) }
+
+    DisposableEffect(pendingPdfImport?.sha256, pendingPdfReleased) {
+        val stagedHash = pendingPdfImport?.sha256
+        val releaseGuard = pendingPdfReleased
+        if (stagedHash != null) StorageMaintenance.protectPdf(stagedHash)
+        onDispose {
+            if (stagedHash != null && releaseGuard.compareAndSet(false, true)) {
+                StorageMaintenance.unprotectPdf(stagedHash)
+            }
+        }
+    }
 
     fun attachImportedDrawing(source: PlanDrawing, projectId: String, chosenName: String? = null, asJson: Boolean = false) {
         var attached: PlanDrawing? = null
@@ -170,6 +202,8 @@ private fun DrawingsScreen(host: ToolHost) {
                     attachImportedDrawing(source, projectId, asJson = asJson)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    host.showMessage("Not enough memory to import this drawing.")
                 } catch (error: Exception) {
                     host.showMessage(error.message ?: "Could not import this drawing.")
                 } finally {
@@ -216,18 +250,11 @@ private fun DrawingsScreen(host: ToolHost) {
         if (activeDrawingId == target.id) {
             activeDrawingId = null
             returnTarget = null
+        } else if (returnTarget?.drawingId == target.id) {
+            returnTarget = null
         }
-        // Garbage-collect unreferenced PDFs and field photos across all projects.
-        val remainingProjects = services.projects.projects.value
-        val stillReferenced = remainingProjects.any { p ->
-            p.drawings.any { it.sha256 == target.sha256 }
-        }
-        val referencedPhotos = remainingProjects.flatMap { p ->
-            p.drawings.flatMap { it.referencedPhotoHashes() }
-        }.toSet()
-        scope.launch(Dispatchers.IO) {
-            if (!stillReferenced) runCatching { files.file(target.sha256).delete() }
-            runCatching { photos.garbageCollect(referencedPhotos) }
+        services.backgroundScope.launch {
+            StorageMaintenance.garbageCollectMedia(appContext, services.projects)
         }
         host.showMessage("Deleted “${target.name}”.")
     }
@@ -294,16 +321,24 @@ private fun DrawingsScreen(host: ToolHost) {
             onReturnToSheet = returnTarget?.let { back ->
                 {
                     returnTarget = null
-                    activeDrawingId = back.drawingId
-                    pendingJumpPage = back.page
-                    jumpSerial++
+                    if (project.drawings.any { it.id == back.drawingId }) {
+                        activeDrawingId = back.drawingId
+                        pendingJumpPage = back.page
+                        jumpSerial++
+                    } else {
+                        host.showMessage("Previous drawing is no longer in this project.")
+                    }
                 }
             },
             onJumpToSheet = { targetDrawingId, targetPage, fromPage ->
-                returnTarget = DetailJumpTarget(drawing.id, fromPage)
-                activeDrawingId = targetDrawingId
-                pendingJumpPage = targetPage
-                jumpSerial++
+                if (project.drawings.any { it.id == targetDrawingId }) {
+                    returnTarget = DetailJumpTarget(drawing.id, fromPage)
+                    activeDrawingId = targetDrawingId
+                    pendingJumpPage = targetPage
+                    jumpSerial++
+                } else {
+                    host.showMessage("Target drawing is no longer in this project.")
+                }
             },
             onChange = { updateDrawing(it) },
             onChangeDrawing = { id, change -> updateDrawing(id, change) },
@@ -328,6 +363,9 @@ private fun DrawingsScreen(host: ToolHost) {
         },
     ) { padding ->
         when {
+            !loaded -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
             project == null -> Column(Modifier.padding(padding).padding(20.dp)) {
                 Text("Choose a project to store your drawings.")
                 TextButton(onClick = { host.openProject(null) }) { Text("Open projects") }
@@ -348,6 +386,7 @@ private fun DrawingsScreen(host: ToolHost) {
 
     pendingPdfImport?.let { source ->
         val pdf = remember(source.sha256) { files.file(source.sha256) }
+        val releaseGuard = pendingPdfReleased
         PdfImportPreviewDialog(
             file = pdf,
             name = source.name,
@@ -355,17 +394,23 @@ private fun DrawingsScreen(host: ToolHost) {
                 pendingPdfImport = null
                 val projectId = project?.id
                 if (projectId == null) {
+                    if (releaseGuard.compareAndSet(false, true)) StorageMaintenance.unprotectPdf(source.sha256)
+                    services.backgroundScope.launch {
+                        StorageMaintenance.garbageCollectMedia(appContext, services.projects)
+                    }
                     host.showMessage("The project is unavailable for editing.")
                 } else {
                     context.getSharedPreferences("drawing-views", 0).edit().putInt("${source.id}/page", openPage).apply()
                     attachImportedDrawing(source, projectId)
+                    if (releaseGuard.compareAndSet(false, true)) StorageMaintenance.unprotectPdf(source.sha256)
                 }
             },
             onCancel = {
                 pendingPdfImport = null
-                // Nothing references the copied PDF yet unless another drawing uses the same file.
-                val referenced = services.projects.projects.value.any { p -> p.drawings.any { it.sha256 == source.sha256 } }
-                if (!referenced) scope.launch(Dispatchers.IO) { runCatching { pdf.delete() } }
+                if (releaseGuard.compareAndSet(false, true)) StorageMaintenance.unprotectPdf(source.sha256)
+                services.backgroundScope.launch {
+                    StorageMaintenance.garbageCollectMedia(appContext, services.projects)
+                }
             },
         )
     }

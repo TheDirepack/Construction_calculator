@@ -1,5 +1,6 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
+import androidx.compose.runtime.saveable.Saver
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
@@ -9,7 +10,20 @@ import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanZone
+import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.newId
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.hypot
 
 internal enum class ToolGroup(val label: String) { TAKEOFF("Takeoff"), MARKUP("Markup") }
@@ -424,3 +438,114 @@ internal object EditorActions {
 
     private fun <T> List<T>.replaced(index: Int, value: T): List<T> = mapIndexed { i, item -> if (i == index) value else item }
 }
+
+private const val MAX_SAVED_ROUTE_POINTS = 500
+private const val MAX_SAVED_BUNDLE_CHARS = 64 * 1024
+
+/** Saves active editor navigation, mode, zone, route focus, and bounded in-progress op across process death. */
+internal val SessionSaver = Saver<EditorSession, String>(
+    save = { session ->
+        buildJsonObject {
+            put("page", JsonPrimitive(session.page))
+            put("mode", JsonPrimitive(session.mode.name))
+            session.selectedZoneId?.let { put("selectedZoneId", JsonPrimitive(it)) }
+            session.focusedRouteId?.let { put("focusedRouteId", JsonPrimitive(it)) }
+            when (val op = session.op) {
+                EditOp.Idle -> Unit
+                is EditOp.FirstPoint -> put(
+                    "first",
+                    buildJsonArray {
+                        add(JsonPrimitive(op.point.x))
+                        add(JsonPrimitive(op.point.y))
+                    },
+                )
+                is EditOp.Tracing -> if (op.points.size <= MAX_SAVED_ROUTE_POINTS) {
+                    put(
+                        "tracing",
+                        buildJsonArray {
+                            op.points.forEach { pt ->
+                                add(JsonPrimitive(pt.x))
+                                add(JsonPrimitive(pt.y))
+                            }
+                        },
+                    )
+                }
+            }
+        }.toString().takeIf { it.length <= MAX_SAVED_BUNDLE_CHARS }
+            ?: buildJsonObject {
+                put("page", JsonPrimitive(session.page))
+                put("mode", JsonPrimitive(session.mode.name))
+                session.selectedZoneId?.let { put("selectedZoneId", JsonPrimitive(it)) }
+                session.focusedRouteId?.let { put("focusedRouteId", JsonPrimitive(it)) }
+            }.toString()
+    },
+    restore = { raw ->
+        runCatching {
+            val obj = Json.parseToJsonElement(raw).jsonObject
+            val page = (obj["page"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+            val mode = obj["mode"]?.jsonPrimitive?.contentOrNull?.let { name ->
+                DrawingMode.entries.firstOrNull { it.name == name }
+            } ?: DrawingMode.Adjust
+            val selectedZoneId = obj["selectedZoneId"]?.jsonPrimitive?.contentOrNull
+            val focusedRouteId = obj["focusedRouteId"]?.jsonPrimitive?.contentOrNull
+            val op: EditOp = obj["first"]?.jsonArray?.takeIf { it.size == 2 }?.let { arr ->
+                val x = arr[0].jsonPrimitive.doubleOrNull
+                val y = arr[1].jsonPrimitive.doubleOrNull
+                if (x != null && y != null) EditOp.FirstPoint(PlanPoint(x, y)) else EditOp.Idle
+            } ?: obj["tracing"]?.jsonArray?.let { arr ->
+                if (arr.size % 2 != 0 || arr.size / 2 > MAX_SAVED_ROUTE_POINTS) null
+                else {
+                    val pts = (0 until arr.size step 2).mapNotNull { i ->
+                        val x = arr[i].jsonPrimitive.doubleOrNull
+                        val y = arr[i + 1].jsonPrimitive.doubleOrNull
+                        if (x != null && y != null) PlanPoint(x, y) else null
+                    }
+                    if (pts.size == arr.size / 2 && pts.isNotEmpty()) EditOp.Tracing(pts) else EditOp.Idle
+                }
+            } ?: EditOp.Idle
+            EditorSession(
+                page = page,
+                mode = mode,
+                op = op,
+                selectedZoneId = selectedZoneId,
+                focusedRouteId = focusedRouteId,
+            )
+        }.getOrDefault(EditorSession())
+    },
+)
+
+/** Saves staged calibration references across process death within Binder Bundle limits. */
+internal val CalibrationDraftSaver = Saver<List<StagedCalibrationRef>?, String>(
+    save = { draft ->
+        if (draft == null) ""
+        else {
+            val encoded = buildJsonArray {
+                draft.forEach { item ->
+                    add(buildJsonObject {
+                        put("id", JsonPrimitive(item.id))
+                        item.zoneId?.let { put("zoneId", JsonPrimitive(it)) }
+                        put("ref", ProjectCodec.json.encodeToJsonElement(PlanReference.serializer(), item.ref))
+                    })
+                }
+            }.toString()
+            if (encoded.length <= MAX_SAVED_BUNDLE_CHARS) encoded else ""
+        }
+    },
+    restore = { raw ->
+        if (raw.isEmpty()) null
+        else runCatching {
+            val array = Json.parseToJsonElement(raw) as? JsonArray ?: return@runCatching null
+            array.map { element ->
+                val obj = element.jsonObject
+                StagedCalibrationRef(
+                    id = obj["id"]?.jsonPrimitive?.contentOrNull ?: newId(),
+                    zoneId = obj["zoneId"]?.jsonPrimitive?.contentOrNull,
+                    ref = ProjectCodec.json.decodeFromJsonElement(
+                        PlanReference.serializer(),
+                        obj["ref"] ?: error("Missing calibration ref"),
+                    ),
+                )
+            }
+        }.getOrNull()
+    },
+)

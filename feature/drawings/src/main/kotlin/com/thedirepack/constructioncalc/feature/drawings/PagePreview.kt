@@ -42,19 +42,37 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Thumbnails rendered for a PDF, shared by every grid showing that file in this session. */
-private val thumbnailCache = object : LruCache<String, ImageBitmap>(8 * 1024) {
+private val THUMBNAIL_CACHE_KB = (Runtime.getRuntime().maxMemory() / 1024L / 24L).toInt().coerceIn(4 * 1024, 16 * 1024)
+
+private val thumbnailCache = object : LruCache<String, ImageBitmap>(THUMBNAIL_CACHE_KB) {
     override fun sizeOf(key: String, value: ImageBitmap) = (value.width * value.height * 4 / 1024).coerceAtLeast(1)
+}
+
+internal fun clearThumbnailCache() {
+    thumbnailCache.evictAll()
+}
+
+internal fun thumbnailCacheKey(file: File, page: Int, maxPixels: Int): String =
+    "${file.absolutePath}#${file.length()}#${file.lastModified()}#$page@$maxPixels"
+
+internal fun cachedThumbnail(key: String): ImageBitmap? = thumbnailCache.get(key)
+
+internal fun cacheThumbnail(key: String, bitmap: ImageBitmap) {
+    thumbnailCache.put(key, bitmap)
 }
 
 @Composable
 internal fun PageThumbnail(file: File, page: Int, modifier: Modifier = Modifier) {
-    val key = "${file.absolutePath}#$page"
-    val image by produceState(thumbnailCache.get(key), key) {
+    val key = thumbnailCacheKey(file, page, 220)
+    val image by produceState(cachedThumbnail(key), key) {
         if (value != null) return@produceState
         value = try {
-            PdfWork.render { loadPage(file, page, 220f).image.asImageBitmap() }.also { thumbnailCache.put(key, it) }
+            PdfWork.render { loadPage(file, page, 220f).image.asImageBitmap() }.also { cacheThumbnail(key, it) }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: OutOfMemoryError) {
+            clearThumbnailCache()
+            null
         } catch (_: Exception) {
             null
         }

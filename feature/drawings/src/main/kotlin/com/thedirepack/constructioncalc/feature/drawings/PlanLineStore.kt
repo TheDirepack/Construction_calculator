@@ -7,14 +7,16 @@ import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import com.thedirepack.constructioncalc.core.data.AtomicFiles
+import com.thedirepack.constructioncalc.core.data.PlanExports
 import com.thedirepack.constructioncalc.core.plans.GrayImage
 import com.thedirepack.constructioncalc.core.plans.LineMap
+import com.thedirepack.constructioncalc.core.plans.LineSource
 import com.thedirepack.constructioncalc.core.plans.RasterLines
 import com.thedirepack.constructioncalc.core.plans.VectorPathCollector
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.contentstream.PDFGraphicsStreamEngine
 import com.tom_roush.pdfbox.cos.COSName
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImage
@@ -28,6 +30,7 @@ import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
  * Builds and caches each page's [LineMap] ahead of time from the source PDF:
@@ -47,93 +50,134 @@ internal class PlanLineStore(private val context: Context) {
         synchronized(memoryCache) { memoryCache[key] }?.let { return@withContext it }
         val cacheFile = cacheFile(sha256, pageIndex)
         if (cacheFile.isFile) {
-            runCatching { json.decodeFromString<LineMap>(cacheFile.readText()) }.getOrNull()
-                ?.takeIf { it.version == LineMap.VERSION }
-                ?.let { cached ->
-                    putMemory(key, cached)
-                    return@withContext cached
-                }
+            val cached = if (cacheFile.length() <= MAX_CACHE_BYTES) {
+                runCatching { json.decodeFromString<LineMap>(cacheFile.readText()) }.getOrNull()
+                    ?.takeIf { it.version == LineMap.VERSION }
+            } else null
+            if (cached != null) {
+                putMemory(key, cached)
+                return@withContext cached
+            }
+            cacheFile.delete()
         }
-        val built = PdfWork.lineMap { buildLineMap(file, pageIndex) }
-        saveCache(cacheFile, built)
+        val built = PdfWork.lineMap<LineMap?> { buildLineMap(file, pageIndex) }
+            ?: return@withContext LineMap(1.0, 1.0, emptyList(), LineSource.VECTOR, LineMap.DEFAULT_MINIMUM_LENGTH)
+        if (built.lines.size <= MAX_CACHED_LINES) {
+            saveCache(cacheFile, built)
+        }
         putMemory(key, built)
         built
     }
 
-    private fun buildLineMap(file: File, pageIndex: Int): LineMap {
-        PDFBoxResourceLoader.init(context.applicationContext)
-        val memory = MemoryUsageSetting.setupMixed(24L * 1024 * 1024).setTempDir(context.cacheDir)
-        val (collector, vectorMap) = PDDocument.load(file, memory).use { doc ->
-            val page = doc.getPage(pageIndex)
-            val box = page.cropBox
-            val c = VectorPathCollector(
-                doubleArrayOf(
-                    box.lowerLeftX.toDouble(),
-                    box.lowerLeftY.toDouble(),
-                    box.upperRightX.toDouble(),
-                    box.upperRightY.toDouble(),
-                ),
-                page.rotation,
-            )
-            AndroidPdfPathEngine(page, c).processPage(page)
-            c to c.lineMap()
+    private fun buildLineMap(file: File, pageIndex: Int): LineMap? {
+        if (!file.isFile) return null
+        return try {
+            PDFBoxResourceLoader.init(context.applicationContext)
+            val memory = PlanExports.pdfBoxMemory(context.cacheDir, file.length())
+            val (collector, vectorMap) = PDDocument.load(file, memory).use { doc ->
+                if (pageIndex !in 0 until doc.numberOfPages) return null
+                val page = doc.getPage(pageIndex)
+                val box = page.cropBox ?: page.mediaBox ?: return null
+                if (!box.width.isFinite() || !box.height.isFinite() || box.width <= 0f || box.height <= 0f) {
+                    return null
+                }
+                val c = VectorPathCollector(
+                    doubleArrayOf(
+                        box.lowerLeftX.toDouble(),
+                        box.lowerLeftY.toDouble(),
+                        box.upperRightX.toDouble(),
+                        box.upperRightY.toDouble(),
+                    ),
+                    page.rotation,
+                ).apply {
+                    limit = MAX_COLLECTED_LINES
+                }
+                AndroidPdfPathEngine(page, c).processPage(page)
+                c to c.lineMap()
+            }
+            val pageArea = max(1.0, collector.width * collector.height)
+            val mainImage = collector.images.maxByOrNull { it.area }
+            val looksLikeScan = mainImage != null && mainImage.area >= pageArea * 0.5 && vectorMap.lines.size < 20
+            if (vectorMap.lines.isNotEmpty() && !looksLikeScan) {
+                return vectorMap
+            }
+            // Scanned or photographed page: render at the embedded image's native resolution (capped
+            // for mobile memory) and extract lines with OpenCV.
+            val desiredScale = (mainImage?.pixelsPerPoint ?: DEFAULT_RASTER_SCALE).coerceIn(1.0, MAX_RASTER_SCALE)
+            val maxSide = max(collector.width, collector.height).coerceAtLeast(1.0)
+            val areaScale = sqrt(MAX_RASTER_AREA.toDouble() / pageArea)
+            val scale = min(desiredScale, min(MAX_RASTER_PIXELS / maxSide, areaScale)).coerceIn(0.25, MAX_RASTER_SCALE)
+            if (!openCvLoaded) {
+                openCvLoaded = OpenCVLoader.initLocal()
+            }
+            if (!openCvLoaded) return vectorMap
+            val gray = renderPageGrayscale(file, pageIndex, scale.toFloat()) ?: return null
+            RasterLines.find(gray, pointsPerPixel = 1.0 / scale)
+        } catch (_: OutOfMemoryError) {
+            null
         }
-        val pageArea = max(1.0, collector.width * collector.height)
-        val mainImage = collector.images.maxByOrNull { it.area }
-        val looksLikeScan = mainImage != null && mainImage.area >= pageArea * 0.5 && vectorMap.lines.size < 20
-        if (vectorMap.lines.isNotEmpty() && !looksLikeScan) {
-            return vectorMap
-        }
-        // Scanned or photographed page: render at the embedded image's native resolution (capped
-        // for mobile memory) and extract lines with OpenCV.
-        val desiredScale = (mainImage?.pixelsPerPoint ?: DEFAULT_RASTER_SCALE).coerceIn(1.0, MAX_RASTER_SCALE)
-        val maxSide = max(collector.width, collector.height).coerceAtLeast(1.0)
-        val scale = min(desiredScale, MAX_RASTER_PIXELS / maxSide).coerceAtLeast(0.5)
-        if (!openCvLoaded) {
-            openCvLoaded = OpenCVLoader.initLocal()
-        }
-        if (!openCvLoaded) return vectorMap
-        val gray = renderPageGrayscale(file, pageIndex, scale.toFloat()) ?: return vectorMap
-        return RasterLines.find(gray, pointsPerPixel = 1.0 / scale)
     }
 
-    private fun renderPageGrayscale(file: File, pageIndex: Int, scale: Float): GrayImage? =
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-            PdfRenderer(descriptor).use { renderer ->
-                renderer.openPage(pageIndex).use { page ->
-                    val width = ceil(page.width * scale).toInt().coerceIn(1, MAX_RASTER_PIXELS)
-                    val height = ceil(page.height * scale).toInt().coerceIn(1, MAX_RASTER_PIXELS)
-                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                    try {
-                        bitmap.eraseColor(android.graphics.Color.WHITE)
-                        val transform = Matrix().apply { setScale(scale, scale) }
-                        page.render(bitmap, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        val pixels = IntArray(width * height)
-                        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-                        GrayImage.fromArgb(width, height, pixels)
-                    } finally {
-                        bitmap.recycle()
+    private fun renderPageGrayscale(file: File, pageIndex: Int, scale: Float): GrayImage? {
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = try {
+            PdfRenderer(descriptor)
+        } catch (_: OutOfMemoryError) {
+            descriptor.close()
+            return null
+        } catch (error: Throwable) {
+            descriptor.close()
+            throw error
+        }
+        return renderer.use { r ->
+            if (pageIndex !in 0 until r.pageCount) return@use null
+            r.openPage(pageIndex).use { page ->
+                if (page.width <= 0 || page.height <= 0) return@use null
+                var width = ceil(page.width * scale).toInt().coerceIn(1, MAX_RASTER_PIXELS)
+                var height = ceil(page.height * scale).toInt().coerceIn(1, MAX_RASTER_PIXELS)
+                val area = width.toLong() * height
+                if (area > MAX_RASTER_AREA) {
+                    val shrink = sqrt(MAX_RASTER_AREA.toDouble() / area)
+                    width = (width * shrink).toInt().coerceIn(1, MAX_RASTER_PIXELS)
+                    height = (height * shrink).toInt().coerceIn(1, MAX_RASTER_PIXELS)
+                }
+                var bitmap: Bitmap? = null
+                try {
+                    val created = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    bitmap = created
+                    created.eraseColor(android.graphics.Color.WHITE)
+                    val transform = Matrix().apply {
+                        setScale(width.toFloat() / page.width, height.toFloat() / page.height)
                     }
+                    page.render(created, null, transform, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    val row = IntArray(width)
+                    val gray = ByteArray(width * height)
+                    for (y in 0 until height) {
+                        created.getPixels(row, 0, width, 0, y, width, 1)
+                        val offset = y * width
+                        for (x in 0 until width) {
+                            val color = row[x]
+                            val alpha = color ushr 24
+                            val luminance = ((color shr 16 and 255) * 299 + (color shr 8 and 255) * 587 + (color and 255) * 114) / 1000
+                            gray[offset + x] = ((luminance * alpha + 255 * (255 - alpha)) / 255).toByte()
+                        }
+                    }
+                    GrayImage(width, height, gray)
+                } catch (_: OutOfMemoryError) {
+                    null
+                } finally {
+                    if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
                 }
             }
         }
+    }
 
     private fun cacheFile(sha256: String, pageIndex: Int): File =
         File(File(cacheRoot, sha256), "page-$pageIndex-v${LineMap.VERSION}.json")
 
     private fun saveCache(target: File, map: LineMap) {
         runCatching {
-            target.parentFile?.mkdirs()
-            val temp = File.createTempFile("lines-", ".tmp", target.parentFile)
-            try {
-                temp.writeText(json.encodeToString(map))
-                if (!temp.renameTo(target)) {
-                    temp.copyTo(target, overwrite = true)
-                    temp.delete()
-                }
-            } catch (_: Exception) {
-                temp.delete()
-            }
+            AtomicFiles.write(target, json.encodeToString(map).encodeToByteArray(), "lines-")
         }
     }
 
@@ -209,13 +253,21 @@ internal class PlanLineStore(private val context: Context) {
         override fun shadingFill(shadingName: COSName) {}
     }
 
-    private companion object {
+    companion object {
         @Volatile
         private var openCvLoaded = false
         private val memoryCache = LinkedHashMap<String, LineMap>(8, 0.75f, true)
         private const val MAX_MEMORY_PAGES = 6
         private const val DEFAULT_RASTER_SCALE = 2.5
         private const val MAX_RASTER_SCALE = 4.0
-        private const val MAX_RASTER_PIXELS = 3200
+        private const val MAX_RASTER_PIXELS = 2400
+        private const val MAX_RASTER_AREA = 6_000_000L
+        private const val MAX_COLLECTED_LINES = 250_000
+        private const val MAX_CACHED_LINES = 100_000
+        private const val MAX_CACHE_BYTES = 16L * 1024 * 1024
+
+        fun clearMemoryCache() {
+            synchronized(memoryCache) { memoryCache.clear() }
+        }
     }
 }
