@@ -37,13 +37,13 @@ class FileProjectStore(private val dir: File) : ProjectStore {
     override fun loadAll(): List<Project> {
         ensureDirectory()
         cleanupOrphanedTemps()
-        val bad = mutableListOf<String>()
+        val bad = damagedDir.list()?.toMutableList() ?: mutableListOf()
         recoverInterruptedRestore()?.let { bad += it }
         val projects = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().mapNotNull { file ->
-            runCatching {
+            try {
                 val text = file.inputStream().use { it.readBounded(PlanFiles.MAX_JSON_BYTES) }.decodeToString()
                 ProjectCodec.decode(text)
-            }.getOrElse {
+            } catch (_: Exception) {
                 quarantine(file)
                 bad += file.name
                 null
@@ -195,7 +195,9 @@ class FileProjectStore(private val dir: File) : ProjectStore {
 
     private fun writeProject(project: Project) {
         ensureDirectory()
-        writeAtomically(fileFor(project.id)) { it.write(ProjectCodec.encode(project).encodeToByteArray()) }
+        val bytes = ProjectCodec.encode(project).encodeToByteArray()
+        if (bytes.size > PlanFiles.MAX_JSON_BYTES) throw IOException("Project is too large to save.")
+        writeAtomically(fileFor(project.id)) { it.write(bytes) }
     }
 
     private fun ensureDirectory() {

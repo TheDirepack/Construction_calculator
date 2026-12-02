@@ -64,6 +64,8 @@ class ProjectRepository(
                 synchronized(stateLock) {
                     state.update { current -> (current + all).distinctBy { it.id }.sortedByDescending { it.updatedAt } }
                 }
+            } catch (_: OutOfMemoryError) {
+                _saveError.value = "Not enough memory to load saved projects."
             } catch (error: Exception) {
                 _saveError.value = error.message ?: "Couldn't load saved projects."
             } finally {
@@ -326,6 +328,23 @@ class ProjectRepository(
                 pendingWrites.update { it - 1 }
             }
         }
+    }
+
+    internal suspend fun <T> withStableProjects(unavailable: T, action: (List<Project>) -> T): T =
+        writeLock.withLock {
+            synchronized(stateLock) {
+                if (saveError.value != null || damaged.value.isNotEmpty() || hasPendingWrites || dirtyIds.isNotEmpty()) {
+                    unavailable
+                } else {
+                    action(state.value)
+                }
+            }
+        }
+
+    /** Returns a storage failure for this project after its queued writes complete. */
+    suspend fun awaitSave(projectId: String): String? {
+        flush()
+        return synchronized(stateLock) { failedErrors[projectId] }
     }
 
     /** Suspends until every write started so far has reached the store. */

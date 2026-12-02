@@ -1,7 +1,6 @@
 package com.thedirepack.constructioncalc.core.data
 
 import android.content.Context
-import androidx.core.content.edit
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.RecentResult
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,7 +44,7 @@ class RecentResultsRepository(context: Context) {
         persist(commit = false)
     }
 
-    private fun persist(commit: Boolean = false) = prefs.edit(commit = commit) {
+    private fun persist(commit: Boolean = false) = prefs.persistEdit(commit = commit) {
         putString(KEY, ProjectCodec.json.encodeToString(serializer, state.value))
     }
 

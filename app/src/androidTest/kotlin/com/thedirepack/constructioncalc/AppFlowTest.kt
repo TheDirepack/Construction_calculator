@@ -205,6 +205,9 @@ abstract class AppUiTest {
         instrumentation.addMonitor(monitor)
         try {
             launchPicker()
+            compose.waitUntil(conditionDescription = "$action picker request", timeoutMillis = 30_000) {
+                monitor.hits > 0
+            }
             compose.waitForIdle()
             assertEquals("Expected one picker request for $action", 1, monitor.hits)
         } finally {

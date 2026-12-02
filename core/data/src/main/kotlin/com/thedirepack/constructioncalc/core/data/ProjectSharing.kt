@@ -147,9 +147,10 @@ object ProjectSharing {
     /** Writes any text (a project or backup file) to a document picked with ACTION_CREATE_DOCUMENT. */
     @Throws(IOException::class)
     fun writeText(context: Context, uri: Uri, text: String) {
+        val bytes = text.toByteArray()
         val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
         out.use {
-            it.write(text.toByteArray())
+            it.write(bytes)
             flushAndSync(it)
         }
     }
@@ -157,10 +158,12 @@ object ProjectSharing {
     /** Copies a staged local file to a document picked with ACTION_CREATE_DOCUMENT, flushing and syncing it. */
     @Throws(IOException::class)
     fun copyFileToUri(context: Context, source: File, uri: Uri) {
-        val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
-        out.use { output ->
-            source.inputStream().use { it.copyTo(output) }
-            flushAndSync(output)
+        source.inputStream().use { input ->
+            val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
+            out.use { output ->
+                input.copyTo(output)
+                flushAndSync(output)
+            }
         }
     }
 
@@ -176,11 +179,7 @@ object ProjectSharing {
     /** Writes to a document the user picked with ACTION_CREATE_DOCUMENT. */
     @Throws(IOException::class)
     fun write(context: Context, uri: Uri, project: Project, now: Long) {
-        val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
-        out.use {
-            writeProject(context, it, project, now)
-            flushAndSync(it)
-        }
+        stageDocument(context, uri) { writeProject(context, it, project, now) }
     }
 
     private fun writeProject(context: Context, out: OutputStream, project: Project, now: Long) {
@@ -191,15 +190,21 @@ object ProjectSharing {
     /** Writes a full backup archive (`.backup.zip`) to a document picked with ACTION_CREATE_DOCUMENT. */
     @Throws(IOException::class)
     fun writeBackup(context: Context, uri: Uri, backup: BackupDocument) {
-        val out = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Can't write to that file")
-        out.use {
-            writeBackup(context, it, backup)
-            flushAndSync(it)
-        }
+        stageDocument(context, uri) { writeBackup(context, it, backup) }
     }
 
     private fun writeBackup(context: Context, out: OutputStream, backup: BackupDocument) {
         BackupArchive.write(out, backup, PlanFiles(context)::file, PlanPhotos(context)::file, verifySourceHashes = true)
+    }
+
+    private fun stageDocument(context: Context, uri: Uri, write: (OutputStream) -> Unit) {
+        val staged = File.createTempFile("archive-export-", ".tmp", context.cacheDir)
+        try {
+            staged.outputStream().use(write)
+            copyFileToUri(context, staged, uri)
+        } finally {
+            staged.delete()
+        }
     }
 
     private fun flushAndSync(out: OutputStream) {
@@ -238,6 +243,7 @@ object ProjectSharing {
                         if (first == BackupArchive.zip.document) AppFile.Backup(BackupArchive.readOpen(zip, first, stage, stagePhoto))
                         else AppFile.SingleProject(ProjectArchive.readOpen(zip, first, stage, stagePhoto))
                     }
+                    StorageMaintenance.protectArchiveMedia(staged.map { it.sha256 }, stagedPhotos.map { it.sha256 })
                     staged.forEach(files::commit)
                     stagedPhotos.forEach(photos::commit)
                     result
