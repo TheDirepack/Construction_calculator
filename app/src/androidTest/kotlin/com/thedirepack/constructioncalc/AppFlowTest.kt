@@ -46,14 +46,14 @@ class AppFlowTest : AppUiTest() {
         compose.onNodeWithText("Can't divide by zero").assertIsDisplayed()
         icon("Calculation tape").activate()
         val tapeTitle = compose.onNodeWithText("Calculation Tape")
-        compose.waitUntil(conditionDescription = "Calculation Tape is visible", timeoutMillis = 20_000) {
-            tapeTitle.isDisplayed()
-        }
         // The inline tape under the display shows the same "= 5' 9"": match only the row inside the
         // sheet (a container holding the sheet title but not the toolbar's tape button).
         val tapeSheet = hasAnyDescendant(hasText("Calculation Tape")) and
             !hasAnyDescendant(hasContentDescription("Calculation tape"))
-        compose.onNode(hasText("= 5' 9\"") and hasAnyAncestor(tapeSheet)).assertIsDisplayed()
+        val savedCalculation = compose.onNode(hasText("= 5' 9\"") and hasAnyAncestor(tapeSheet))
+        compose.waitUntil(conditionDescription = "Calculation is visible in the tape sheet", timeoutMillis = 20_000) {
+            tapeTitle.isDisplayed() && savedCalculation.isDisplayed()
+        }
     }
 
     @Test
