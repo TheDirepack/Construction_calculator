@@ -56,6 +56,8 @@ class ProjectRepository(
     /** Project files that couldn't be read when the app started (set aside by the store). */
     val damaged: StateFlow<List<String>> = _damaged.asStateFlow()
 
+    private var loadFailure: String? = null
+
     private val initialLoad: Job = scope.launch(io) {
         writeLock.withLock {
             try {
@@ -65,9 +67,11 @@ class ProjectRepository(
                     state.update { current -> (current + all).distinctBy { it.id }.sortedByDescending { it.updatedAt } }
                 }
             } catch (_: OutOfMemoryError) {
-                _saveError.value = "Not enough memory to load saved projects."
+                loadFailure = "Not enough memory to load saved projects."
+                _saveError.value = loadFailure
             } catch (error: Exception) {
-                _saveError.value = error.message ?: "Couldn't load saved projects."
+                loadFailure = error.message ?: "Couldn't load saved projects."
+                _saveError.value = loadFailure
             } finally {
                 _loaded.value = true
             }
@@ -207,6 +211,7 @@ class ProjectRepository(
         loaded.first { it }
         return withContext(io + NonCancellable) {
             writeLock.withLock {
+                loadFailure?.let { throw java.io.IOException(it) }
                 val before = synchronized(stateLock) { state.value }
                 val plan = when (mode) {
                     ProjectMergeMode.MERGE -> ProjectMerge.plan(before, incoming)
@@ -309,6 +314,7 @@ class ProjectRepository(
                     writeLock.withLock {
                         val latest = synchronized(stateLock) { get(projectId) }
                         try {
+                            loadFailure?.let { throw java.io.IOException(it) }
                             if (latest == null) store.delete(projectId) else store.save(latest)
                             synchronized(stateLock) {
                                 failedErrors.remove(projectId)

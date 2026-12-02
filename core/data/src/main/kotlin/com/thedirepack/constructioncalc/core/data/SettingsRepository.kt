@@ -234,9 +234,7 @@ class SettingsRepository internal constructor(
         save { it.copy(activeProjectId = projectId, activeRunId = runId) }
 
     private fun save(commit: Boolean = false, change: (AppSettings) -> AppSettings) = synchronized(stateLock) {
-        state.update(change)
-        val s = state.value
-        syncCodeProfile(s)
+        val s = change(state.value)
         prefs.persistEdit(commit = commit) {
             putString(KEY_THEME, s.themeMode.name)
             putBoolean(KEY_ANIMATIONS, s.animations)
@@ -260,6 +258,8 @@ class SettingsRepository internal constructor(
             putString(KEY_CO_EMAIL, s.company.email)
             putString(KEY_CO_ADDRESS, s.company.address)
         }
+        state.value = s
+        syncCodeProfile(s)
     }
 
     private fun load() = AppSettings(

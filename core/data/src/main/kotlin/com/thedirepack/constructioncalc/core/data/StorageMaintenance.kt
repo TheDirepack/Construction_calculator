@@ -71,6 +71,10 @@ object StorageMaintenance {
         return withContext(Dispatchers.IO + NonCancellable) {
             projects.flush()
             projects.withStableProjects(0 to 0) { currentProjects ->
+                val damaged = File(app.filesDir, "projects/damaged")
+                if (damaged.exists() && damaged.list()?.isEmpty() != true) {
+                    return@withStableProjects 0 to 0
+                }
                 synchronized(protectLock) {
                     val drawings = currentProjects.flatMap { it.drawings }
                     val pdfHashes = drawings.mapTo(archivePdfs.toMutableSet()) { it.sha256 }

@@ -32,11 +32,10 @@ class RecentResultsRepository(context: Context) {
 
     /** Restores recents from a backup: replaces, or merges keeping the newest of each value. */
     fun importAll(results: List<RecentResult>, replace: Boolean, commit: Boolean = false) = synchronized(stateLock) {
-        state.update { current ->
-            val all = if (replace) results else results + current
-            all.sortedByDescending { it.at }.distinctBy { it.identity }.take(MAX)
-        }
-        persist(commit = commit)
+        val all = if (replace) results else results + state.value
+        val next = all.sortedByDescending { it.at }.distinctBy { it.identity }.take(MAX)
+        persist(commit = commit, results = next)
+        state.value = next
     }
 
     fun clear() = synchronized(stateLock) {
@@ -44,9 +43,10 @@ class RecentResultsRepository(context: Context) {
         persist(commit = false)
     }
 
-    private fun persist(commit: Boolean = false) = prefs.persistEdit(commit = commit) {
-        putString(KEY, ProjectCodec.json.encodeToString(serializer, state.value))
-    }
+    private fun persist(commit: Boolean = false, results: List<RecentResult> = state.value) =
+        prefs.persistEdit(commit = commit) {
+            putString(KEY, ProjectCodec.json.encodeToString(serializer, results))
+        }
 
     private fun load(): List<RecentResult> = prefs.getString(KEY, null)
         ?.let { runCatching { ProjectCodec.json.decodeFromString(serializer, it) }.getOrNull() }
