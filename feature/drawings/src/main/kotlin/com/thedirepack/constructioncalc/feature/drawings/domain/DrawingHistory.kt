@@ -50,4 +50,11 @@ data class DrawingHistory<T>(
     }
 
     fun clear(): DrawingHistory<T> = copy(undoStack = emptyList(), redoStack = emptyList())
+
+    /** All historical snapshots currently reachable via undo or redo. */
+    fun retainedStates(): List<T> = when {
+        undoStack.isEmpty() -> redoStack
+        redoStack.isEmpty() -> undoStack
+        else -> undoStack + redoStack
+    }
 }

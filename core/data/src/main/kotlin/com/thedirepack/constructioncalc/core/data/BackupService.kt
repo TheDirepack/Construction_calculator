@@ -105,19 +105,6 @@ class BackupService internal constructor(
     private suspend fun restoreOffMain(backup: BackupDocument, sections: BackupSections, mode: ProjectMergeMode): Report {
         if (sections.settings) SettingsRepository.validateBackup(backup.settings, backup.toolSettings)
         val lines = mutableListOf<String>()
-        if (sections.projects && backup.projects.isNotEmpty()) {
-            val plan = projects.restore(backup.projects, mode)
-            when (mode) {
-                ProjectMergeMode.REPLACE -> lines += "${backup.projects.size} projects restored"
-                ProjectMergeMode.MERGE -> {
-                    lines += buildList {
-                        if (plan.added > 0) add("${plan.added} added")
-                        if (plan.updated > 0) add("${plan.updated} updated")
-                        if (plan.unchanged > 0) add("${plan.unchanged} already up to date")
-                    }.joinToString(", ", prefix = "Projects: ")
-                }
-            }
-        }
         val replace = mode == ProjectMergeMode.REPLACE
         if (sections.settings && backup.hasSettings) {
             backup.settings?.let(settings::importSettings)
@@ -141,6 +128,19 @@ class BackupService internal constructor(
         if (sections.recents && backup.recents.isNotEmpty()) {
             recents.importAll(backup.recents, replace)
             lines += "Recent values restored"
+        }
+        if (sections.projects && backup.projects.isNotEmpty()) {
+            val plan = projects.restore(backup.projects, mode)
+            when (mode) {
+                ProjectMergeMode.REPLACE -> lines += "${backup.projects.size} projects restored"
+                ProjectMergeMode.MERGE -> {
+                    lines += buildList {
+                        if (plan.added > 0) add("${plan.added} added")
+                        if (plan.updated > 0) add("${plan.updated} updated")
+                        if (plan.unchanged > 0) add("${plan.unchanged} already up to date")
+                    }.joinToString(", ", prefix = "Projects: ")
+                }
+            }
         }
         // Drop an active project that no longer exists.
         val active = settings.activeProjectId()

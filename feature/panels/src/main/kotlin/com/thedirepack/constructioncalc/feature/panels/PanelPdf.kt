@@ -13,28 +13,24 @@ import com.thedirepack.constructioncalc.core.model.CircuitKind
 import com.thedirepack.constructioncalc.core.model.Panel
 import com.thedirepack.constructioncalc.core.model.Project
 import com.thedirepack.constructioncalc.core.model.design.PanelDesign
-import com.thedirepack.constructioncalc.core.model.design.PanelLayout
 import com.thedirepack.constructioncalc.core.model.design.ProjectDesign
 import com.thedirepack.constructioncalc.core.model.design.Wire
 import com.thedirepack.constructioncalc.feature.panels.domain.LoadMath
 import com.thedirepack.constructioncalc.feature.panels.domain.PanelExportLayout
-import com.thedirepack.constructioncalc.feature.panels.domain.PanelFacts
 import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleBlock
 import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleLayout
-import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleText
 import java.io.OutputStream
-import java.util.Locale
 
 /**
  * Panel schedules as a PDF (android.graphics.pdf.PdfDocument: no library, no permissions).
- * Letter size, one panel per page, supporting [PanelExportLayout] variants:
+ * Letter size, supporting [PanelExportLayout] variants:
  * standard two-column branch schedule, large-print panel door directory, or single-column
- * distribution feeder schedule.
+ * distribution feeder schedule (paginated across multiple Letter pages when needed).
  */
 internal object PanelPdf {
-    internal const val PAGE_W = 612
-    internal const val PAGE_H = 792
-    private const val MARGIN = 36f
+    internal const val PAGE_W = PanelExportMetrics.PAGE_W
+    internal const val PAGE_H = PanelExportMetrics.PAGE_H
+    private const val MARGIN = PanelExportMetrics.MARGIN
 
     fun write(
         out: OutputStream,
@@ -46,62 +42,64 @@ internal object PanelPdf {
         units: UnitSystem = UnitSystem.IMPERIAL,
         layout: PanelExportLayout = PanelExportLayout.BRANCH_STANDARD,
     ) {
-        val panels = panelIds?.mapNotNull(project::panel) ?: project.panels
-        // Panels with more warnings than fit on their page get the full list on the extra pages.
-        val overflow = panels.mapNotNull { p -> warningsOf(design, p).takeIf { it.size > MAX_PAGE_WARNINGS }?.let { p to it } }
-        val warningLines = if (overflow.isEmpty()) emptyList() else buildList {
-            add("WARNINGS")
-            overflow.forEach { (p, list) -> add("  ${p.name}"); list.forEach { add("    $it") } }
-            add("")
-        }
-        val extras = warningLines + ScheduleText.projectExtras(project, design, units)
-        val lineHeight = 14f
-        val linesPerExtraPage = ((PAGE_H - 2 * MARGIN - 56f) / lineHeight).toInt().coerceAtLeast(1)
-        val extraChunks = if (extras.isEmpty()) emptyList() else extras.chunked(linesPerExtraPage)
-        val panelPages = maxOf(panels.size, 1)
-        val totalPages = panelPages + extraChunks.size
+        val docPlan = planPdfDocument(project, design, panelIds, header, units, layout)
+        val totalPages = docPlan.totalPages
         val width = PAGE_W - 2 * MARGIN
 
         val doc = PdfDocument()
         try {
-            panels.forEachIndexed { index, panel ->
-                val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, index + 1).create())
+            val body = paint(10f)
+            val bold = paint(11f, bold = true)
+            docPlan.pages.forEach { entry ->
+                val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, entry.pageNumber).create())
                 try {
-                    drawPanel(page.canvas, project, design, panel, header, date, index + 1, totalPages, layout = layout)
-                } finally {
-                    doc.finishPage(page)
-                }
-            }
-            if (panels.isEmpty()) {
-                val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, 1).create())
-                try {
-                    page.canvas.drawText("No panels.", MARGIN, MARGIN + 20f, paint(12f))
-                    drawPageFooter(page.canvas, date, 1, totalPages, width)
-                } finally {
-                    doc.finishPage(page)
-                }
-            }
-            // Project-wide pages: pulls and the material takeoff, as plain lines.
-            if (extraChunks.isNotEmpty()) {
-                var pageNumber = panelPages
-                val body = paint(10f)
-                val bold = paint(11f, bold = true)
-                extraChunks.forEach { chunk ->
-                    pageNumber++
-                    val page = doc.startPage(PdfDocument.PageInfo.Builder(PAGE_W, PAGE_H, pageNumber).create())
-                    try {
-                        var y = MARGIN + 14f
-                        page.canvas.drawText(fit("${project.name} · $date", bold, width), MARGIN, y, bold)
-                        y += 24f
-                        chunk.forEach { text ->
-                            val heading = text.isNotEmpty() && !text.startsWith(" ")
-                            page.canvas.drawText(fit(text, if (heading) bold else body, width), MARGIN, y, if (heading) bold else body)
-                            y += lineHeight
+                    when (entry) {
+                        is PanelPdfPageEntry.BranchOrDoor -> drawPanel(
+                            page.canvas,
+                            project,
+                            design,
+                            entry.panel,
+                            header,
+                            date,
+                            entry.pageNumber,
+                            totalPages,
+                            layout = layout,
+                        )
+                        is PanelPdfPageEntry.Distribution -> drawDistributionSinglePage(
+                            page.canvas,
+                            project,
+                            design,
+                            entry.plan,
+                            entry.slice,
+                            header,
+                            date,
+                            entry.pageNumber,
+                            totalPages,
+                            pageHeight = PAGE_H.toFloat(),
+                        )
+                        is PanelPdfPageEntry.EmptyPanels -> {
+                            page.canvas.drawText("No panels.", MARGIN, MARGIN + 20f, paint(12f))
+                            drawPageFooter(page.canvas, date, entry.pageNumber, totalPages, width)
                         }
-                        drawPageFooter(page.canvas, date, pageNumber, totalPages, width)
-                    } finally {
-                        doc.finishPage(page)
+                        is PanelPdfPageEntry.Extras -> {
+                            var y = MARGIN + 14f
+                            page.canvas.drawText(fit("${project.name} · $date", bold, width), MARGIN, y, bold)
+                            y += 24f
+                            entry.lines.forEach { text ->
+                                val heading = text.isNotEmpty() && !text.startsWith(" ")
+                                page.canvas.drawText(
+                                    fit(text, if (heading) bold else body, width),
+                                    MARGIN,
+                                    y,
+                                    if (heading) bold else body,
+                                )
+                                y += PanelExportMetrics.EXTRA_PAGE_LINE_HEIGHT
+                            }
+                            drawPageFooter(page.canvas, date, entry.pageNumber, totalPages, width)
+                        }
                     }
+                } finally {
+                    doc.finishPage(page)
                 }
             }
             doc.writeTo(out)
@@ -111,10 +109,17 @@ internal object PanelPdf {
         }
     }
 
-    private fun drawPageFooter(canvas: Canvas, date: String, pageNumber: Int, pageCount: Int, width: Float) {
+    private fun drawPageFooter(
+        canvas: Canvas,
+        date: String,
+        pageNumber: Int,
+        pageCount: Int,
+        width: Float,
+        pageHeight: Float = PAGE_H.toFloat(),
+    ) {
         val foot = paint(7f, gray = true)
         val pageText = "Construction Calc · $date · page $pageNumber of $pageCount"
-        canvas.drawText(pageText, MARGIN + width - foot.measureText(pageText), PAGE_H - MARGIN + 16f, foot)
+        canvas.drawText(pageText, MARGIN + width - foot.measureText(pageText), pageHeight - MARGIN + 16f, foot)
     }
 
     private fun paint(size: Float, bold: Boolean = false, gray: Boolean = false, colorOverride: Int? = null) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -134,13 +139,11 @@ internal object PanelPdf {
         TextUtils.ellipsize(text, TextPaint(p), width.coerceAtLeast(0f), TextUtils.TruncateAt.END).toString()
 
     /** How many warnings fit under a panel's totals; the rest are counted and listed elsewhere. */
-    private const val MAX_PAGE_WARNINGS = 4
+    private const val MAX_PAGE_WARNINGS = PanelExportMetrics.MAX_PAGE_WARNINGS
 
     /** Every conflict and note for [panel], in schedule order. */
-    internal fun warningsOf(design: ProjectDesign, panel: Panel): List<String> {
-        val pd = design.panels.firstOrNull { it.panel.id == panel.id }
-        return pd?.conflicts.orEmpty() + pd?.notes.orEmpty().map { it.text }
-    }
+    internal fun warningsOf(design: ProjectDesign, panel: Panel): List<String> =
+        panelWarningsOf(design, panel)
 
     internal fun drawPanel(
         canvas: Canvas,
@@ -161,9 +164,12 @@ internal object PanelPdf {
             PanelExportLayout.PANEL_DOOR -> drawPanelDoor(
                 canvas, project, design, panel, header, date, pageNumber, pageCount, overflowHint,
             )
-            PanelExportLayout.DISTRIBUTION_SINGLE -> drawDistributionSingle(
-                canvas, project, design, panel, header, date, pageNumber, pageCount, overflowHint,
-            )
+            PanelExportLayout.DISTRIBUTION_SINGLE -> {
+                val pngLayout = planDistributionPng(project, design, panel, header, overflowHint)
+                drawDistributionSingleCanvas(
+                    canvas, project, design, panel, pngLayout, header, date, pageNumber, pageCount,
+                )
+            }
         }
     }
 
@@ -188,26 +194,15 @@ internal object PanelPdf {
         canvas.drawText(fit("${project.name} · $date", sub, width), MARGIN, y, sub)
 
         val info = paint(9f)
-        val facts = buildList {
-            add(PanelFacts.summary(panel))
-            if (panel.location.isNotBlank()) add("Location: ${panel.location.trim()}")
-            PanelFacts.fedFromText(project, panel)?.let { add("Fed from: $it") }
-            if (panel.note.isNotBlank()) add("Note: ${panel.note.trim().replace('\n', ' ')}")
-        }
+        val facts = panelHeaderFacts(project, panel)
         y += 4f
         facts.forEach { y += 12f; canvas.drawText(fit(it, info, width), MARGIN, y, info) }
         y += 10f
         return y
     }
 
-    private fun pageWarnings(design: ProjectDesign, panel: Panel, overflowHint: String): List<String> {
-        val all = warningsOf(design, panel)
-        return if (all.size <= MAX_PAGE_WARNINGS) {
-            all
-        } else {
-            all.take(MAX_PAGE_WARNINGS - 1) + "${all.size - MAX_PAGE_WARNINGS + 1} more — $overflowHint"
-        }
-    }
+    private fun pageWarnings(design: ProjectDesign, panel: Panel, overflowHint: String): List<String> =
+        panelPageWarnings(design, panel, overflowHint)
 
     private fun drawBranchStandard(
         canvas: Canvas,
@@ -479,109 +474,76 @@ internal object PanelPdf {
         drawTotalsAndFooter(canvas, pd, warnings, bottom, width, date, pageNumber, pageCount)
     }
 
-    private data class DistRow(
-        val slots: String,
-        val phase: String,
-        val breaker: String,
-        val description: String,
-        val wire: String,
-        val loadVa: String,
-        val status: String,
-        val muted: Boolean = false,
-        val warning: Boolean = false,
-    )
-
-    private fun drawDistributionSingle(
+    internal fun drawDistributionSingleCanvas(
         canvas: Canvas,
         project: Project,
         design: ProjectDesign,
         panel: Panel,
+        pngLayout: DistributionPngLayout,
         header: List<String>,
         date: String,
         pageNumber: Int,
         pageCount: Int,
-        overflowHint: String,
     ) {
+        val slice = DistributionPdfPage(
+            panelPageIndex = 1,
+            panelPageCount = 1,
+            rows = pngLayout.rows,
+            firstRowIndex = 0,
+            isLastPage = true,
+            availableTableBodyHeight = pngLayout.canvasHeightPt - MARGIN - pngLayout.totalsHeight - pngLayout.tableBodyTopY,
+        )
+        val plan = DistributionPdfPlan(
+            panel = panel,
+            allRows = pngLayout.rows,
+            warnings = pngLayout.warnings,
+            headerBottomY = pngLayout.headerBottomY,
+            totalsHeight = pngLayout.totalsHeight,
+            rowHeight = pngLayout.rowHeight,
+            fontSize = pngLayout.fontSize,
+            pages = listOf(slice),
+        )
+        drawDistributionSinglePage(
+            canvas = canvas,
+            project = project,
+            design = design,
+            plan = plan,
+            slice = slice,
+            header = header,
+            date = date,
+            pageNumber = pageNumber,
+            pageCount = pageCount,
+            pageHeight = pngLayout.canvasHeightPt,
+        )
+    }
+
+    internal fun drawDistributionSinglePage(
+        canvas: Canvas,
+        project: Project,
+        design: ProjectDesign,
+        plan: DistributionPdfPlan,
+        slice: DistributionPdfPage,
+        header: List<String>,
+        date: String,
+        pageNumber: Int,
+        pageCount: Int,
+        pageHeight: Float = PAGE_H.toFloat(),
+    ) {
+        val panel = plan.panel
         val width = PAGE_W - 2 * MARGIN
-        val y = drawPanelHeader(canvas, project, panel, header, date, width, "Distribution schedule: ${panel.name}")
+        val title = if (slice.panelPageCount > 1) {
+            "Distribution schedule: ${panel.name} (page ${slice.panelPageIndex} of ${slice.panelPageCount})"
+        } else {
+            "Distribution schedule: ${panel.name}"
+        }
+        val y = drawPanelHeader(canvas, project, panel, header, date, width, title)
 
         val pd = design.panels.firstOrNull { it.panel.id == panel.id }
-        val warnings = pageWarnings(design, panel, overflowHint)
-        val totalsHeight = 16f + 12f * (4 + warnings.size) + 24f
-
-        val schedule = ScheduleLayout.build(panel)
-        val unplacedIds = schedule.unplaced.map { it.id }.toSet()
-        val distRows = buildList {
-            panel.circuits.sortedBy { it.slot }.forEach { c ->
-                val d = design.circuits[c.id]
-                val slotsText = c.slots.joinToString(",")
-                val phaseText = PanelFacts.phaseText(c, panel.system.phases)
-                val brkText = if (c.kind == CircuitKind.SPACE) "space" else ScheduleLayout.breakerText(c)
-                val descText = when {
-                    c.kind == CircuitKind.SPACE -> "Space" + c.description.takeIf { it.isNotBlank() }?.let { " – ${it.trim()}" }.orEmpty()
-                    c.kind == CircuitKind.SPARE -> "Spare" + c.description.takeIf { it.isNotBlank() }?.let { " – ${it.trim()}" }.orEmpty()
-                    else -> c.description.trim().ifEmpty { "(no description)" }
-                }
-                val wireText = if (c.kind == CircuitKind.LOAD) d?.let(Wire::text).orEmpty() else ""
-                val vaText = if (c.kind == CircuitKind.LOAD) {
-                    (d?.loadVa ?: c.loadVa)?.let { va ->
-                        String.format(Locale.US, "%,.0f", va) + if (d?.loadFromFedPanels == true) " (fed)" else ""
-                    }.orEmpty()
-                } else {
-                    ""
-                }
-                val warningText = when {
-                    c.id in unplacedIds -> "Unplaced (past ${panel.spaces} / overlap)"
-                    else -> d?.notes?.firstOrNull { it.isWarning }?.text
-                }
-                val statusText = when {
-                    warningText != null -> warningText
-                    c.kind == CircuitKind.SPACE -> c.note.trim().ifEmpty { "Space" }
-                    c.kind == CircuitKind.SPARE -> c.note.trim().ifEmpty { "Spare" }
-                    else -> listOfNotNull(
-                        d?.amps?.let(Wire::amps),
-                        if (c.continuous) "Cont." else null,
-                        d?.voltageDropPercent?.let { "VD ${Wire.percent(it)}" },
-                        c.note.trim().takeIf { it.isNotEmpty() },
-                    ).joinToString(" · ").ifEmpty { if (d?.loadFromFedPanels == true) "Feeder" else "" }
-                }
-                add(
-                    DistRow(
-                        slots = slotsText,
-                        phase = phaseText,
-                        breaker = brkText,
-                        description = descText,
-                        wire = wireText,
-                        loadVa = vaText,
-                        status = statusText,
-                        muted = c.kind == CircuitKind.SPACE,
-                        warning = warningText != null,
-                    ),
-                )
-            }
-            val occupied = PanelLayout.occupancy(panel).keys
-            val openSlots = (1..panel.spaces).filter { it !in occupied }
-            if (openSlots.isNotEmpty()) {
-                add(
-                    DistRow(
-                        slots = formatSlotRanges(openSlots),
-                        phase = "—",
-                        breaker = "space",
-                        description = if (panel.circuits.isEmpty()) "No circuits assigned" else "Available spaces",
-                        wire = "",
-                        loadVa = "",
-                        status = "${openSlots.size} open",
-                        muted = true,
-                    ),
-                )
-            }
-        }
-
-        val rowCount = distRows.size.coerceAtLeast(1)
-        val headerRow = 16f
-        val available = PAGE_H - MARGIN - totalsHeight - y - headerRow
-        val rowH = (available / rowCount).coerceIn(8.5f, 20f)
-        val font = (rowH * 0.54f).coerceIn(5.8f, 8.5f)
+        val rows = slice.rows
+        val rowCount = rows.size.coerceAtLeast(1)
+        val headerRow = PanelExportMetrics.DIST_HEADER_ROW_H
+        val rowH = plan.rowHeight
+        val font = plan.fontSize
         val text = paint(font)
         val bold = paint(font, bold = true)
         val mutedPaint = paint(font, gray = true)
@@ -610,7 +572,7 @@ internal object PanelPdf {
         val bottom = body + rowH * rowCount
 
         canvas.drawRect(MARGIN, top, MARGIN + width, body, headerFill)
-        distRows.forEachIndexed { idx, _ ->
+        rows.forEachIndexed { idx, _ ->
             if (idx % 2 == 1) {
                 val ry = body + rowH * idx
                 canvas.drawRect(MARGIN, ry, MARGIN + width, ry + rowH, altRowFill)
@@ -635,10 +597,10 @@ internal object PanelPdf {
             canvas.drawLine(it, top, it, bottom, line)
         }
 
-        distRows.forEachIndexed { idx, row ->
+        rows.forEachIndexed { idx, row ->
             val ry = body + rowH * idx
             val base = ry + rowH * 0.5f + font * 0.35f
-            if (idx < distRows.lastIndex) {
+            if (idx < rows.lastIndex) {
                 canvas.drawLine(MARGIN, ry + rowH, MARGIN + width, ry + rowH, line)
             }
             val rowPaint = if (row.muted) mutedPaint else text
@@ -660,16 +622,32 @@ internal object PanelPdf {
             canvas.drawText(fit(row.status, statusPaint, wStatus - 6f), xStatus + 3f, base, statusPaint)
         }
 
-        val usedPositions = panel.circuits.sumOf { if (it.kind == CircuitKind.SPACE) 0 else it.poles }
-        val peakAmps = pd?.phaseAmps?.values?.maxOrNull() ?: 0.0
-        val extraSummary = buildList {
-            add("Positions: $usedPositions of ${panel.spaces} used")
-            panel.busAmps?.let { add("Bus: $it A") }
-            add("Main: ${panel.mainAmps?.let { "$it A" } ?: "MLO"}")
-            add("Peak phase: ${Wire.amps(peakAmps)}")
-        }.joinToString(" · ")
+        if (slice.isLastPage) {
+            val usedPositions = panel.circuits.sumOf { if (it.kind == CircuitKind.SPACE) 0 else it.poles }
+            val peakAmps = pd?.phaseAmps?.values?.maxOrNull() ?: 0.0
+            val extraSummary = buildList {
+                add("Positions: $usedPositions of ${panel.spaces} used")
+                panel.busAmps?.let { add("Bus: $it A") }
+                add("Main: ${panel.mainAmps?.let { "$it A" } ?: "MLO"}")
+                add("Peak phase: ${Wire.amps(peakAmps)}")
+            }.joinToString(" · ")
 
-        drawTotalsAndFooter(canvas, pd, warnings, bottom, width, date, pageNumber, pageCount, extraLine = extraSummary)
+            drawTotalsAndFooter(
+                canvas = canvas,
+                pd = pd,
+                warnings = plan.warnings,
+                bottom = bottom,
+                width = width,
+                date = date,
+                pageNumber = pageNumber,
+                pageCount = pageCount,
+                extraLine = extraSummary,
+                pageHeight = pageHeight,
+            )
+        } else {
+            canvas.drawText("Continued on next page…", MARGIN, bottom + 12f, paint(8f, gray = true))
+            drawPageFooter(canvas, date, pageNumber, pageCount, width, pageHeight)
+        }
     }
 
     private fun drawTotalsAndFooter(
@@ -682,6 +660,7 @@ internal object PanelPdf {
         pageNumber: Int,
         pageCount: Int,
         extraLine: String? = null,
+        pageHeight: Float = PAGE_H.toFloat(),
     ) {
         var y = bottom + 16f
         val t = paint(9f)
@@ -708,36 +687,16 @@ internal object PanelPdf {
         canvas.drawText(
             "Wire: conductors in the cable or conduit (phases + neutral) and G = equipment grounding conductor. Sized per ${Code.label}; verify before installing.",
             MARGIN,
-            PAGE_H - MARGIN + 6f,
+            pageHeight - MARGIN + 6f,
             foot,
         )
         val pageText = "Construction Calc · $date · page $pageNumber of $pageCount"
-        canvas.drawText(pageText, MARGIN + width - foot.measureText(pageText), PAGE_H - MARGIN + 16f, foot)
+        canvas.drawText(pageText, MARGIN + width - foot.measureText(pageText), pageHeight - MARGIN + 16f, foot)
     }
 
     private fun circuitDescription(c: Circuit): String = when {
         c.kind == CircuitKind.SPACE -> "space" + c.description.takeIf { it.isNotBlank() }?.let { " – ${it.trim()}" }.orEmpty()
         c.kind == CircuitKind.SPARE -> "Spare" + c.description.takeIf { it.isNotBlank() }?.let { " – ${it.trim()}" }.orEmpty()
         else -> c.description
-    }
-
-    /** Formats sorted slot integers into compact ranges like `"19–24, 27, 29–30"`. */
-    private fun formatSlotRanges(slots: List<Int>): String {
-        if (slots.isEmpty()) return ""
-        val parts = mutableListOf<String>()
-        var start = slots.first()
-        var prev = start
-        for (i in 1 until slots.size) {
-            val s = slots[i]
-            if (s == prev + 1) {
-                prev = s
-            } else {
-                parts += if (start == prev) "$start" else "$start–$prev"
-                start = s
-                prev = s
-            }
-        }
-        parts += if (start == prev) "$start" else "$start–$prev"
-        return parts.joinToString(", ")
     }
 }

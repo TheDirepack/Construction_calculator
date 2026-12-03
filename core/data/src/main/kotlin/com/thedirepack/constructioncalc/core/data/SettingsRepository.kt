@@ -2,7 +2,6 @@ package com.thedirepack.constructioncalc.core.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.core.content.edit
 import com.thedirepack.constructioncalc.core.electrical.code.Code
 import com.thedirepack.constructioncalc.core.electrical.code.CodeEdition
 import com.thedirepack.constructioncalc.core.electrical.code.CodeProfile
@@ -121,7 +120,7 @@ class SettingsRepository internal constructor(
         require(isValidToolId(toolId)) { "Invalid tool id." }
         modules.getOrPut(toolId) {
             val known = prefs.getStringSet(KEY_MODULES, emptySet()).orEmpty()
-            if (toolId !in known) prefs.edit(commit = commitRegistration) { putStringSet(KEY_MODULES, known + toolId) }
+            if (toolId !in known) prefs.persistEdit(commit = commitRegistration) { putStringSet(KEY_MODULES, known + toolId) }
             ModuleSettings(modulePrefs(toolId))
         }
     }
@@ -235,10 +234,8 @@ class SettingsRepository internal constructor(
         save { it.copy(activeProjectId = projectId, activeRunId = runId) }
 
     private fun save(commit: Boolean = false, change: (AppSettings) -> AppSettings) = synchronized(stateLock) {
-        state.update(change)
-        val s = state.value
-        syncCodeProfile(s)
-        prefs.edit(commit = commit) {
+        val s = change(state.value)
+        prefs.persistEdit(commit = commit) {
             putString(KEY_THEME, s.themeMode.name)
             putBoolean(KEY_ANIMATIONS, s.animations)
             putInt(KEY_PRECISION, s.precision.denominator)
@@ -261,6 +258,8 @@ class SettingsRepository internal constructor(
             putString(KEY_CO_EMAIL, s.company.email)
             putString(KEY_CO_ADDRESS, s.company.address)
         }
+        state.value = s
+        syncCodeProfile(s)
     }
 
     private fun load() = AppSettings(
@@ -366,9 +365,15 @@ class ModuleSettings internal constructor(private val prefs: android.content.Sha
     /** Changes whenever any value changes; collect it to re-read values in Compose. */
     val changes: StateFlow<Int> = version.asStateFlow()
 
-    fun getBoolean(key: String, default: Boolean) = prefs.getBoolean(key, default)
-    fun getString(key: String, default: String) = prefs.getString(key, default) ?: default
-    fun getInt(key: String, default: Int) = prefs.getInt(key, default)
+    fun getBoolean(key: String, default: Boolean) = typedPreference(default) { prefs.getBoolean(key, default) }
+    fun getString(key: String, default: String) = typedPreference(default) { prefs.getString(key, default) ?: default }
+    fun getInt(key: String, default: Int) = typedPreference(default) { prefs.getInt(key, default) }
+
+    private inline fun <T> typedPreference(default: T, read: () -> T): T = try {
+        read()
+    } catch (_: ClassCastException) {
+        default
+    }
 
     fun setBoolean(key: String, value: Boolean) = write { putBoolean(key, value) }
     fun setString(key: String, value: String) = write { putString(key, value) }
@@ -411,7 +416,19 @@ class ModuleSettings internal constructor(private val prefs: android.content.Sha
     }
 
     private fun write(commit: Boolean = false, block: android.content.SharedPreferences.Editor.() -> Unit) = synchronized(writeLock) {
-        prefs.edit(commit = commit, action = block)
+        prefs.persistEdit(commit = commit, action = block)
         version.update { it + 1 }
+    }
+}
+
+internal inline fun android.content.SharedPreferences.persistEdit(
+    commit: Boolean,
+    action: android.content.SharedPreferences.Editor.() -> Unit,
+) {
+    val editor = edit().apply(action)
+    if (commit) {
+        if (!editor.commit()) throw java.io.IOException("Could not save preferences.")
+    } else {
+        editor.apply()
     }
 }

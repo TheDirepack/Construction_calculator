@@ -51,13 +51,20 @@ class PlanFiles(private val context: Context) {
         } catch (error: SecurityException) {
             throw IOException("Construction Calc isn't allowed to read that file. Pick it again from the file picker.", error)
         } ?: throw IOException("Couldn't open the PDF.")
-        val sha256 = input.use { store(it, validatePdf = true) }
-        PlanDrawing(name = name, sha256 = sha256)
+        val staged = input.use { stage(it, validatePdf = true) }
+        try {
+            StorageMaintenance.retainImportedMedia(pdfs = listOf(staged.sha256))
+            commit(staged)
+            PlanDrawing(name = name, sha256 = staged.sha256)
+        } finally {
+            staged.temp.delete()
+        }
     }
 
     suspend fun importDrawingJson(uri: Uri): PlanDrawing = withContext(Dispatchers.IO) {
         val input = context.contentResolver.openInputStream(uri) ?: throw IOException("Couldn't open drawing JSON.")
         val drawing = input.use { DrawingJson.decode(it.readBounded(MAX_JSON_BYTES).decodeToString()) }
+        StorageMaintenance.retainImportedMedia(pdfs = listOf(drawing.sha256))
         val source = file(drawing.sha256)
         if (!source.isFile) {
             throw IOException("Import the matching original PDF before opening this drawing JSON.")

@@ -11,12 +11,18 @@ import com.thedirepack.constructioncalc.core.model.PlanReviewState
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
 import com.thedirepack.constructioncalc.core.model.PlanSymbolSource
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class SymbolEditingTest {
     private val catalog = DeviceCatalog.bundled
@@ -138,5 +144,86 @@ class SymbolEditingTest {
         val stats = com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionStats(proposed = 4, alreadyMarked = 1, unknownClasses = mapOf("x" to 2))
         assertEquals("Found 4 symbols to review (1 already marked, 2 not in the device catalog skipped).", recognitionSummary(stats, cancelled = false))
         assertTrue(recognitionSummary(stats, cancelled = true).startsWith("Recognition stopped."))
+    }
+
+    @Test fun metaControllerPreservesLatestStateAcrossOutOfOrderCompletionsAndDismissal() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var uiMeta = SymbolLibraryMeta()
+        var problem: String? = "stale error"
+        var diskMeta = SymbolLibraryMeta()
+        val deferreds = mutableListOf<CompletableDeferred<SymbolLibraryMeta>>()
+        val queuedTransforms = mutableListOf<(SymbolLibraryMeta) -> SymbolLibraryMeta>()
+
+        val controller = SymbolMetaController(
+            enqueueUpdate = { transform ->
+                queuedTransforms += transform
+                CompletableDeferred<SymbolLibraryMeta>().also { deferreds += it }
+            },
+            readMeta = { diskMeta },
+            scope = scope,
+            onMeta = { uiMeta = it },
+            onProblem = { problem = it },
+        )
+
+        val requestIdAtLoadStart = controller.latestRequestId
+        controller.submit { it.copy(favorites = it.favorites + "a") }
+        // A stale initial load finishing after an edit starts must not clobber optimistic state.
+        controller.syncLoaded(SymbolLibraryMeta(favorites = setOf("stale-disk")), requestIdAtLoadStart)
+        assertEquals(setOf("a"), uiMeta.favorites)
+
+        controller.submit { it.copy(favorites = it.favorites + "b") }
+        controller.submit { it.copy(favorites = it.favorites - "a", sets = it.sets + ("Panel" to listOf("b"))) }
+
+        val expectedFinal = SymbolLibraryMeta(sets = mapOf("Panel" to listOf("b")), favorites = setOf("b"))
+        assertEquals(expectedFinal, uiMeta)
+
+        // Complete request 3 first, then stale request 1 and 2 out of order.
+        deferreds[2].complete(expectedFinal)
+        assertNull(problem)
+        deferreds[0].complete(SymbolLibraryMeta(favorites = setOf("a")))
+        deferreds[1].complete(SymbolLibraryMeta(favorites = setOf("a", "b")))
+        assertEquals(expectedFinal, uiMeta)
+
+        // Cancelling the dialog scope does not drop an already-submitted edit from the writer queue.
+        controller.submit { it.copy(recents = listOf("b") + it.recents) }
+        scope.cancel()
+        assertEquals(4, queuedTransforms.size)
+        for (transform in queuedTransforms) {
+            diskMeta = transform(diskMeta)
+        }
+        deferreds[3].complete(diskMeta)
+        assertEquals(expectedFinal.copy(recents = listOf("b")), diskMeta)
+    }
+
+    @Test fun metaControllerSurfacesWriteFailureResyncsAndClearsOnRetry() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var uiMeta = SymbolLibraryMeta()
+        var problem: String? = null
+        val diskMeta = SymbolLibraryMeta(favorites = setOf("saved"))
+        val deferreds = mutableListOf<CompletableDeferred<SymbolLibraryMeta>>()
+
+        val controller = SymbolMetaController(
+            enqueueUpdate = { CompletableDeferred<SymbolLibraryMeta>().also { deferreds += it } },
+            readMeta = { diskMeta },
+            scope = scope,
+            onMeta = { uiMeta = it },
+            onProblem = { problem = it },
+        )
+
+        controller.syncLoaded(diskMeta, controller.latestRequestId)
+        assertEquals(diskMeta, uiMeta)
+
+        controller.submit { it.copy(favorites = it.favorites + "bad") }
+        assertEquals(setOf("saved", "bad"), uiMeta.favorites)
+
+        deferreds[0].completeExceptionally(IOException("Disk full"))
+        assertEquals("Disk full", problem)
+        assertEquals(diskMeta, uiMeta)
+
+        controller.submit { it.copy(favorites = it.favorites + "good") }
+        val persisted = SymbolLibraryMeta(favorites = setOf("saved", "good"))
+        deferreds[1].complete(persisted)
+        assertNull(problem)
+        assertEquals(persisted, uiMeta)
     }
 }

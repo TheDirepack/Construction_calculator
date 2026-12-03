@@ -57,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -76,6 +77,7 @@ import com.thedirepack.constructioncalc.core.data.PlanExports
 import com.thedirepack.constructioncalc.core.data.PlanFiles
 import com.thedirepack.constructioncalc.core.data.PlanSheetExportMode
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
+import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.math.Rational
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PathSegment
@@ -144,15 +146,12 @@ internal fun DrawingEditor(
     val (prefs, prefsStore) = rememberDrawingsPrefs()
     val lineStore = remember(context) { PlanLineStore(context.applicationContext) }
     val scope = rememberCoroutineScope()
-    val pageCount by produceState<Int?>(null, file) {
-        value = try {
-            withContext(Dispatchers.IO) { pdfPageCount(file) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            0
-        }
+    var pageCountRetry by remember(file) { mutableStateOf(0) }
+    val pageCountResult by produceState<PageCountResult?>(null, file, pageCountRetry) {
+        value = null
+        value = probePdfPageCount(file)
     }
+    val pageCount = (pageCountResult as? PageCountResult.Loaded)?.count
     val focusRoute = drawing.routes.firstOrNull { it.id == focusRouteId }
     val views = remember(context) { context.getSharedPreferences("drawing-views", 0) }
     var rotation by rememberSaveable(drawing.id) { mutableStateOf(views.getInt("${drawing.id}/rotation", 0)) }
@@ -228,6 +227,15 @@ internal fun DrawingEditor(
         )
     }
     var history by remember(drawing.id) { mutableStateOf(DrawingHistory<PlanDrawing>()) }
+    val historyPhotoLeases = remember(drawing.id) { PhotoLeaseTracker() }
+    val retainedPhotoHashes = remember(history) { history.retainedPhotoHashes() }
+    DisposableEffect(historyPhotoLeases) {
+        onDispose { historyPhotoLeases.releaseAll() }
+    }
+    DisposableEffect(historyPhotoLeases, retainedPhotoHashes) {
+        historyPhotoLeases.update(retainedPhotoHashes)
+        onDispose {}
+    }
     var pageSize by remember(drawing.id, session.page) { mutableStateOf<PageSize?>(null) }
     var busy by remember { mutableStateOf(false) }
     var revisionOpen by remember(drawing.id, session.page) { mutableStateOf(false) }
@@ -474,21 +482,26 @@ internal fun DrawingEditor(
         routeSummary?.corners?.map { corner -> corner.point to "${corner.bendDegrees.roundToInt()}°" }.orEmpty()
     }
 
+    fun setHistory(next: DrawingHistory<PlanDrawing>) {
+        historyPhotoLeases.protect(next.retainedPhotoHashes())
+        history = next
+    }
+
     fun editDrawing(change: (PlanDrawing) -> PlanDrawing) {
-        history = history.push(drawing)
+        setHistory(history.push(drawing))
         onChange(change)
     }
 
     // Markup undo preserves run links, sheet identity, and scale lock.
     fun undo() {
         val (restored, next) = history.undo(drawing) ?: return
-        history = next
+        setHistory(next)
         onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions, scaleLocked = current.scaleLocked) }
     }
 
     fun redo() {
         val (restored, next) = history.redo(drawing) ?: return
-        history = next
+        setHistory(next)
         onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions, scaleLocked = current.scaleLocked) }
     }
 
@@ -523,7 +536,7 @@ internal fun DrawingEditor(
             RecognitionRequest.AllPages -> listOf(RecognitionTarget(drawing.id, drawing.name))
             RecognitionRequest.AllDrawings -> project.drawings.map { RecognitionTarget(it.id, it.name) }
         }
-        history = history.push(drawing)
+        setHistory(history.push(drawing))
         recognition = null
         recognitionJob = scope.launch {
             var found = RecognitionStats()
@@ -841,14 +854,26 @@ internal fun DrawingEditor(
     }
 
     Column(modifier.fillMaxSize()) {
-        val count = pageCount
-        if (count == null) {
-            CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
-            return@Column
-        }
-        if (count <= 0) {
-            Text("This drawing could not be opened. Check that its source PDF is available.", Modifier.padding(16.dp))
-            return@Column
+        val count = when (val result = pageCountResult) {
+            null -> {
+                CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
+                return@Column
+            }
+            PageCountResult.OutOfMemory -> {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Not enough memory to open this drawing. Close other apps or try again.",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(onClick = { pageCountRetry++ }) { Text("Try again") }
+                }
+                return@Column
+            }
+            PageCountResult.Failed -> {
+                Text("This drawing could not be opened. Check that its source PDF is available.", Modifier.padding(16.dp))
+                return@Column
+            }
+            is PageCountResult.Loaded -> result.count
         }
         if (page >= count) {
             // A revised PDF with fewer pages: fall back to the last one.
@@ -2114,3 +2139,42 @@ private const val LINE_MAP_DELAY_MS = 400L
 
 
 internal fun Project.drawingRunName(runId: String): String = run(runId)?.name ?: "Run (deleted)"
+
+internal fun DrawingHistory<PlanDrawing>.retainedPhotoHashes(): Set<String> =
+    retainedStates().flatMapTo(linkedSetOf()) { it.referencedPhotoHashes() }
+
+/** Maintains diffed photo GC-protection leases for undo/redo history snapshots. */
+internal class PhotoLeaseTracker(
+    private val protect: (String) -> Unit = StorageMaintenance::protectPhoto,
+    private val unprotect: (String) -> Unit = StorageMaintenance::unprotectPhoto,
+) {
+    private val leased = linkedSetOf<String>()
+
+    /** Immediately acquires leases for any hashes not yet leased without releasing existing leases. */
+    fun protect(hashes: Set<String>) {
+        for (hash in hashes) {
+            if (leased.add(hash)) protect(hash)
+        }
+    }
+
+    /** Acquires leases for new hashes first, then releases leases for hashes no longer in [desired]. */
+    fun update(desired: Set<String>) {
+        protect(desired)
+        val iterator = leased.iterator()
+        while (iterator.hasNext()) {
+            val hash = iterator.next()
+            if (hash !in desired) {
+                iterator.remove()
+                unprotect(hash)
+            }
+        }
+    }
+
+    /** Releases every active lease held by this tracker. */
+    fun releaseAll() {
+        for (hash in leased) {
+            unprotect(hash)
+        }
+        leased.clear()
+    }
+}

@@ -455,41 +455,55 @@ object PlanExports {
                     bottom = region.bottom.coerceIn(0f, page.height.toFloat()),
                 )
                 require(clamped.width > 0f && clamped.height > 0f)
-                var exported = false
-                var lastOom: OutOfMemoryError? = null
-                for (maxPx in floatArrayOf(2048f, 1024f)) {
-                    var bitmap: Bitmap? = null
-                    try {
-                        val detail = min(3f, maxPx / maxOf(clamped.width, clamped.height))
-                        val rendered = Bitmap.createBitmap(
-                            ceil(clamped.width * detail).toInt().coerceAtLeast(1),
-                            ceil(clamped.height * detail).toInt().coerceAtLeast(1),
-                            Bitmap.Config.ARGB_8888,
-                        )
-                        bitmap = rendered
-                        rendered.eraseColor(Color.WHITE)
-                        val map = android.graphics.Matrix().apply {
-                            setTranslate(-clamped.left, -clamped.top)
-                            postScale(rendered.width / clamped.width, rendered.height / clamped.height)
-                        }
-                        page.render(rendered, null, map, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                        val pixels = Canvas(rendered)
-                        pixels.concat(map)
-                        drawAnnotations(pixels, drawing, source.page, format, routeLabel)
-                        writeStampedSheet(rendered, clamped, source, out)
-                        exported = true
-                        break
-                    } catch (oom: OutOfMemoryError) {
-                        lastOom = oom
-                    } finally {
-                        if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
-                    }
-                }
-                if (!exported) {
-                    throw IOException("Not enough memory to export this sheet image.", lastOom)
+                val staged = File.createTempFile("plan-sheet-", ".pdf", context.cacheDir)
+                try {
+                    renderRasterSheet(page, drawing, source, clamped, staged, format, routeLabel)
+                    staged.inputStream().use { it.copyTo(out) }
+                } finally {
+                    staged.delete()
                 }
             }
         }
+    }
+
+    private fun renderRasterSheet(
+        page: PdfRenderer.Page,
+        drawing: PlanDrawing,
+        source: PlanSheetSource,
+        clamped: PlanExportCrop,
+        staged: File,
+        format: (Quantity) -> String,
+        routeLabel: (String) -> String,
+    ) {
+        var lastOom: OutOfMemoryError? = null
+        for (maxPx in floatArrayOf(2048f, 1024f)) {
+            var bitmap: Bitmap? = null
+            try {
+                val detail = min(3f, maxPx / maxOf(clamped.width, clamped.height))
+                val rendered = Bitmap.createBitmap(
+                    ceil(clamped.width * detail).toInt().coerceAtLeast(1),
+                    ceil(clamped.height * detail).toInt().coerceAtLeast(1),
+                    Bitmap.Config.ARGB_8888,
+                )
+                bitmap = rendered
+                rendered.eraseColor(Color.WHITE)
+                val map = android.graphics.Matrix().apply {
+                    setTranslate(-clamped.left, -clamped.top)
+                    postScale(rendered.width / clamped.width, rendered.height / clamped.height)
+                }
+                page.render(rendered, null, map, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                val pixels = Canvas(rendered)
+                pixels.concat(map)
+                drawAnnotations(pixels, drawing, source.page, format, routeLabel)
+                staged.outputStream().use { writeStampedSheet(rendered, clamped, source, it) }
+                return
+            } catch (oom: OutOfMemoryError) {
+                lastOom = oom
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+            }
+        }
+        throw IOException("Not enough memory to export this sheet image.", lastOom)
     }
 
     internal fun writeSheetPdf(

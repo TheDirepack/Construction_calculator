@@ -219,10 +219,11 @@ class FootInchHistory private constructor(context: Context) {
                 val mergedMemory = MemoryOps.merge(memoryState.value, doc.memory, replace)
                 val groupsJson = ProjectCodec.json.encodeToString(groupsSerializer, mergedGroups)
                 val memoryJson = ProjectCodec.json.encodeToString(memorySerializer, mergedMemory)
-                prefs.edit(commit = true) {
-                    putString(KEY_GROUPS, groupsJson)
-                    putString(KEY_MEMORY, memoryJson)
-                }
+                val saved = prefs.edit()
+                    .putString(KEY_GROUPS, groupsJson)
+                    .putString(KEY_MEMORY, memoryJson)
+                    .commit()
+                if (!saved) throw java.io.IOException("Could not save foot and inch data.")
                 groupState.value = mergedGroups
                 memoryState.value = mergedMemory
             }

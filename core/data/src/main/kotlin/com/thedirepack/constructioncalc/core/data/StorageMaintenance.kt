@@ -21,6 +21,17 @@ object StorageMaintenance {
     private val protectedPdfs = LinkedHashMap<String, Int>()
     private val protectedPhotos = LinkedHashMap<String, Int>()
 
+    // Import results can be queued before a dialog can acquire its own lease.
+    private val importedPdfs = mutableSetOf<String>()
+    private val importedPhotos = mutableSetOf<String>()
+
+    internal fun retainImportedMedia(pdfs: List<String> = emptyList(), photos: List<String> = emptyList()) {
+        synchronized(protectLock) {
+            importedPdfs.addAll(pdfs)
+            importedPhotos.addAll(photos)
+        }
+    }
+
     fun protectPdf(sha256: String) {
         if (!PlanFiles.isValidHash(sha256)) return
         synchronized(protectLock) {
@@ -58,31 +69,20 @@ object StorageMaintenance {
         projects.loaded.first { it }
         return withContext(Dispatchers.IO + NonCancellable) {
             projects.flush()
-            if (projects.saveError.value != null || projects.damaged.value.isNotEmpty() || projects.hasPendingWrites) {
-                return@withContext 0 to 0
-            }
-            val currentProjects = projects.projects.value
-            val pdfHashes = buildSet {
-                currentProjects.forEach { project ->
-                    project.drawings.forEach { add(it.sha256) }
+            projects.withStableProjects(0 to 0) { currentProjects ->
+                val damaged = File(app.filesDir, "projects/damaged")
+                if (damaged.exists() && damaged.list()?.isEmpty() != true) {
+                    return@withStableProjects 0 to 0
                 }
-                addAll(protectedPdfHashes())
-            }
-            val photoHashes = buildSet {
-                currentProjects.forEach { project ->
-                    project.drawings.forEach { drawing ->
-                        addAll(drawing.referencedPhotoHashes())
-                    }
+                synchronized(protectLock) {
+                    val drawings = currentProjects.flatMap { it.drawings }
+                    val pdfHashes = drawings.mapTo(importedPdfs.toMutableSet()) { it.sha256 }
+                    val photoHashes = drawings.flatMapTo(importedPhotos.toMutableSet()) { it.referencedPhotoHashes() }
+                    pdfHashes.addAll(protectedPdfs.keys)
+                    photoHashes.addAll(protectedPhotos.keys)
+                    PlanFiles(app).garbageCollect(pdfHashes) to PlanPhotos(app).garbageCollect(photoHashes)
                 }
-                addAll(protectedPhotoHashes())
             }
-            // Re-check just before deleting in case an edit started while computing the sets.
-            if (projects.saveError.value != null || projects.damaged.value.isNotEmpty() || projects.hasPendingWrites) {
-                return@withContext 0 to 0
-            }
-            val deletedPdfs = PlanFiles(app).garbageCollect(pdfHashes)
-            val deletedPhotos = PlanPhotos(app).garbageCollect(photoHashes)
-            deletedPdfs to deletedPhotos
         }
     }
 
@@ -110,6 +110,8 @@ object StorageMaintenance {
                     entry.delete()
                 name.startsWith("PDFBox") && mtime < processStartMs ->
                     entry.deleteRecursively()
+                entry.isFile && name.startsWith("archive-export-") && name.endsWith(".tmp") && mtime < processStartMs ->
+                    entry.delete()
                 entry.isFile && isStagedExportFile(name) && mtime < exportCutoff ->
                     entry.delete()
             }

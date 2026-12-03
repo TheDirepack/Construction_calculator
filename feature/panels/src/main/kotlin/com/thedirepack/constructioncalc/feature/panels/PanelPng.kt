@@ -11,13 +11,14 @@ import java.io.IOException
 import java.io.OutputStream
 
 /**
- * Print-ready high-DPI PNG renderer for one panel schedule, reusing [PanelPdf]'s exact Letter
- * page layout at 3× scale (1836 × 2376 px, 216 DPI) so it prints crisply for a panel door or
- * job binder.
+ * Print-ready high-DPI PNG renderer for one panel schedule, reusing [PanelPdf]'s Letter page
+ * layout at 3× scale (1836 × 2376 px, 216 DPI) and expanding canvas height dynamically for tall
+ * single-column distribution panels so all circuits, totals, and footers fit without clipping.
+ * Each fallback scale renders and compresses into an isolated buffer via [PanelPngRetry] before
+ * writing to `out`.
  */
 internal object PanelPng {
-    private const val SCALE = 3f
-    private val FALLBACK_SCALES = floatArrayOf(SCALE, 2f, 1.5f, 1f)
+    private val FALLBACK_SCALES = PanelPngRetry.FALLBACK_SCALES
 
     fun write(
         out: OutputStream,
@@ -30,10 +31,20 @@ internal object PanelPng {
         pageCount: Int = 1,
         layout: PanelExportLayout = PanelExportLayout.BRANCH_STANDARD,
     ) {
-        var lastOom: OutOfMemoryError? = null
-        for (scale in FALLBACK_SCALES) {
-            val widthPx = (PanelPdf.PAGE_W * scale).toInt().coerceAtLeast(1)
-            val heightPx = (PanelPdf.PAGE_H * scale).toInt().coerceAtLeast(1)
+        val overflowHint = "all are in the shared text"
+        val distPng = if (layout == PanelExportLayout.DISTRIBUTION_SINGLE) {
+            planDistributionPng(project, design, panel, header, overflowHint)
+        } else {
+            null
+        }
+        val canvasHeightPt = distPng?.canvasHeightPt ?: PanelExportMetrics.PAGE_H.toFloat()
+
+        PanelPngRetry.writeWithFallback(out, FALLBACK_SCALES) { scale, buffer ->
+            val (widthPx, heightPx) = PanelPngRetry.pngDimensionsPx(
+                PanelExportMetrics.PAGE_W.toFloat(),
+                canvasHeightPt,
+                scale,
+            )
             var bitmap: Bitmap? = null
             try {
                 val created = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
@@ -42,30 +53,39 @@ internal object PanelPng {
                 canvas.drawColor(Color.WHITE)
                 canvas.save()
                 canvas.scale(scale, scale)
-                PanelPdf.drawPanel(
-                    canvas,
-                    project,
-                    design,
-                    panel,
-                    header,
-                    date,
-                    pageNumber,
-                    pageCount,
-                    overflowHint = "all are in the shared text",
-                    layout = layout,
-                )
+                if (distPng != null) {
+                    PanelPdf.drawDistributionSingleCanvas(
+                        canvas = canvas,
+                        project = project,
+                        design = design,
+                        panel = panel,
+                        pngLayout = distPng,
+                        header = header,
+                        date = date,
+                        pageNumber = pageNumber,
+                        pageCount = pageCount,
+                    )
+                } else {
+                    PanelPdf.drawPanel(
+                        canvas,
+                        project,
+                        design,
+                        panel,
+                        header,
+                        date,
+                        pageNumber,
+                        pageCount,
+                        overflowHint = overflowHint,
+                        layout = layout,
+                    )
+                }
                 canvas.restore()
-                if (!created.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                if (!created.compress(Bitmap.CompressFormat.PNG, 100, buffer)) {
                     throw IOException("Couldn't encode the panel PNG image.")
                 }
-                out.flush()
-                return
-            } catch (oom: OutOfMemoryError) {
-                lastOom = oom
             } finally {
                 if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
             }
         }
-        throw IOException("Not enough memory to render the panel PNG.", lastOom)
     }
 }

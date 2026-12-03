@@ -14,6 +14,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -44,12 +45,15 @@ class AppFlowTest : AppUiTest() {
         for (key in listOf("Divide", "0", "Equals")) icon(key).activate()
         compose.onNodeWithText("Can't divide by zero").assertIsDisplayed()
         icon("Calculation tape").activate()
-        compose.onNodeWithText("Calculation Tape").assertIsDisplayed()
+        val tapeTitle = compose.onNodeWithText("Calculation Tape")
         // The inline tape under the display shows the same "= 5' 9"": match only the row inside the
         // sheet (a container holding the sheet title but not the toolbar's tape button).
         val tapeSheet = hasAnyDescendant(hasText("Calculation Tape")) and
             !hasAnyDescendant(hasContentDescription("Calculation tape"))
-        compose.onNode(hasText("= 5' 9\"") and hasAnyAncestor(tapeSheet)).assertIsDisplayed()
+        val savedCalculation = compose.onNode(hasText("= 5' 9\"") and hasAnyAncestor(tapeSheet))
+        compose.waitUntil(conditionDescription = "Calculation is visible in the tape sheet", timeoutMillis = 20_000) {
+            tapeTitle.isDisplayed() && savedCalculation.isDisplayed()
+        }
     }
 
     @Test
@@ -205,6 +209,9 @@ abstract class AppUiTest {
         instrumentation.addMonitor(monitor)
         try {
             launchPicker()
+            compose.waitUntil(conditionDescription = "$action picker request", timeoutMillis = 30_000) {
+                monitor.hits > 0
+            }
             compose.waitForIdle()
             assertEquals("Expected one picker request for $action", 1, monitor.hits)
         } finally {

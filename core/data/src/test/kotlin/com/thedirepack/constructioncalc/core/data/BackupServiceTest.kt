@@ -173,6 +173,29 @@ class BackupServiceTest {
         assertEquals(mapOf(restored.id to restored), store.map)
     }
 
+    @Test fun failedSettingsRestorePreservesProjectsDuringReplace() {
+        val store = MemoryProjectStore()
+        val kept = Project.create("Keep Me", now = 100L)
+        store.save(kept)
+        val projects = ProjectRepository(store, CoroutineScope(Dispatchers.Unconfined), clock = { 100L })
+        val settings = object : BackupSettingsPort by FakeSettingsPort() {
+            override fun importSettings(json: JsonObject) {
+                throw IOException("Disk full")
+            }
+        }
+        val service = BackupService(settings, projects, FakeRecentsPort(), emptyMap(), clock = { 100L })
+        val backup = BackupDocument(
+            settings = buildJsonObject { put("theme", "DARK") },
+            projects = listOf(Project.create("Incoming", now = 200L)),
+        )
+
+        assertThrows(IOException::class.java) {
+            runBlocking { service.restore(backup, BackupSections.ALL, ProjectMergeMode.REPLACE) }
+        }
+        assertEquals(mapOf(kept.id to kept), store.map)
+        assertEquals(listOf(kept), projects.projects.value)
+    }
+
     @Test fun toolDataSettingsAndRecentsAreRestoredOnTheIoDispatcher() {
         val io = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "backup-io-test") }
         try {

@@ -114,12 +114,30 @@ private val DetailJumpSaver = listSaver<DetailJumpTarget?, Any>(
 
 @Composable
 private fun DrawingsScreen(host: ToolHost) {
-    val context = LocalContext.current
-    val appContext = remember(context) { context.applicationContext }
-    val files = remember(appContext) { PlanFiles(appContext) }
     val services = LocalAppServices.current
     val loaded by services.projects.loaded.collectAsStateWithLifecycle()
     val projects by services.projects.projects.collectAsStateWithLifecycle()
+    if (!loaded) {
+        ToolScaffold(
+            title = "Drawings",
+            host = host,
+            onBack = if (host.target != null) host::back else null,
+            actions = {
+                IconButton(onClick = host::openSettings) {
+                    Icon(painterResource(R.drawable.ic_plan_settings), "Drawing settings")
+                }
+            },
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+        return
+    }
+
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
+    val files = remember(appContext) { PlanFiles(appContext) }
     val appSettings = rememberAppSettings()
     val project = host.target?.projectId?.let { id -> projects.firstOrNull { it.id == id } }
         ?: appSettings.activeTarget(projects)?.project
@@ -363,9 +381,6 @@ private fun DrawingsScreen(host: ToolHost) {
         },
     ) { padding ->
         when {
-            !loaded -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
             project == null -> Column(Modifier.padding(padding).padding(20.dp)) {
                 Text("Choose a project to store your drawings.")
                 TextButton(onClick = { host.openProject(null) }) { Text("Open projects") }

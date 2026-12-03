@@ -43,11 +43,71 @@ import com.thedirepack.constructioncalc.core.data.PlanSymbols
 import com.thedirepack.constructioncalc.core.data.SymbolLibraryMeta
 import com.thedirepack.constructioncalc.core.model.DeviceCatalog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private data class SymbolLibrary(val catalog: DeviceCatalog?, val imported: List<PlanSymbol>, val meta: SymbolLibraryMeta)
+
+internal class SymbolMetaController(
+    private val enqueueUpdate: ((SymbolLibraryMeta) -> SymbolLibraryMeta) -> Deferred<SymbolLibraryMeta>,
+    private val readMeta: suspend () -> SymbolLibraryMeta,
+    private val scope: CoroutineScope,
+    private val onMeta: (SymbolLibraryMeta) -> Unit,
+    private val onProblem: (String?) -> Unit,
+) {
+    private var current = SymbolLibraryMeta()
+    var latestRequestId: Long = 0L
+        private set
+    private var pendingCount = 0
+
+    fun syncLoaded(loaded: SymbolLibraryMeta, requestIdAtStart: Long) {
+        if (pendingCount == 0 && latestRequestId == requestIdAtStart) {
+            current = loaded
+            onMeta(loaded)
+        }
+    }
+
+    fun submit(transform: (SymbolLibraryMeta) -> SymbolLibraryMeta) {
+        val requestId = ++latestRequestId
+        pendingCount++
+        val optimistic = transform(current)
+        current = optimistic
+        onMeta(optimistic)
+        val pending = enqueueUpdate(transform)
+        scope.launch {
+            try {
+                val persisted = pending.await()
+                if (requestId == latestRequestId) {
+                    current = persisted
+                    onMeta(persisted)
+                    onProblem(null)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onProblem(error.message ?: "Couldn't save symbol settings.")
+                if (requestId == latestRequestId) {
+                    val actual = try {
+                        readMeta()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (actual != null && requestId == latestRequestId) {
+                        current = actual
+                        onMeta(actual)
+                    }
+                }
+            } finally {
+                pendingCount--
+            }
+        }
+    }
+}
 
 /**
  * Browse and search every catalog device (and SVGs imported on this device). Used to pick the
@@ -64,25 +124,39 @@ internal fun SymbolDialog(
     val library = remember(context) { PlanSymbols(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var reloadKey by remember { mutableStateOf(0) }
-    val loaded by produceState(SymbolLibrary(null, emptyList(), SymbolLibraryMeta()), context, reloadKey) {
-        value = withContext(Dispatchers.IO) { SymbolLibrary(DeviceCatalog.bundled, library.list(), library.readMeta()) }
+    var meta by remember(library) { mutableStateOf(SymbolLibraryMeta()) }
+    var importProblem by remember(library) { mutableStateOf<String?>(null) }
+    var saveProblem by remember(library) { mutableStateOf<String?>(null) }
+    val metaController = remember(library, scope) {
+        SymbolMetaController(
+            enqueueUpdate = library::enqueueMetaUpdate,
+            readMeta = { withContext(Dispatchers.IO) { library.readMeta() } },
+            scope = scope,
+            onMeta = { meta = it },
+            onProblem = { saveProblem = it },
+        )
     }
-    var meta by remember(loaded) { mutableStateOf(loaded.meta) }
+    val loaded by produceState(SymbolLibrary(null, emptyList(), SymbolLibraryMeta()), library, reloadKey) {
+        val requestIdAtStart = metaController.latestRequestId
+        val next = withContext(Dispatchers.IO) { SymbolLibrary(DeviceCatalog.bundled, library.list(), library.readMeta()) }
+        value = next
+        metaController.syncLoaded(next.meta, requestIdAtStart)
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var filterKey by rememberSaveable { mutableStateOf("All") }
     var creatingSet by remember { mutableStateOf(false) }
     var assigning by remember { mutableStateOf<SymbolChoice?>(null) }
     var importing by remember { mutableStateOf(false) }
-    var problem by remember { mutableStateOf<String?>(null) }
     val catalog = loaded.catalog
 
-    fun saveMeta(updated: SymbolLibraryMeta) {
-        meta = updated
-        scope.launch(Dispatchers.IO) { runCatching { library.writeMeta(updated) } }
+    fun saveMeta(transform: (SymbolLibraryMeta) -> SymbolLibraryMeta) {
+        metaController.submit(transform)
     }
 
     fun choose(choice: SymbolChoice) {
-        saveMeta(meta.copy(recents = (listOf(choice.id) + meta.recents.filterNot { it == choice.id }).take(24)))
+        saveMeta { current ->
+            current.copy(recents = (listOf(choice.id) + current.recents.filterNot { it == choice.id }).take(24))
+        }
         onSelect(choice)
     }
 
@@ -93,12 +167,12 @@ internal fun SymbolDialog(
         scope.launch {
             try {
                 val symbol = library.import(uri)
-                problem = null
+                importProblem = null
                 choose(SymbolChoice.Imported(symbol))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                problem = error.message ?: "Could not import this SVG."
+                importProblem = error.message ?: "Could not import this SVG."
                 reloadKey++
             } finally {
                 importing = false
@@ -144,7 +218,9 @@ internal fun SymbolDialog(
                     }
                     TextButton(onClick = { creatingSet = true }) { Text("+ Set") }
                 }
-                problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                (saveProblem ?: importProblem)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
                 when {
                     catalog == null -> Text("Loading devices…", style = MaterialTheme.typography.bodySmall)
                     visible.isEmpty() -> Text(
@@ -186,7 +262,10 @@ internal fun SymbolDialog(
                             }
                             if (meta.sets.isNotEmpty()) TextButton(onClick = { assigning = choice }) { Text("Set") }
                             IconButton(onClick = {
-                                saveMeta(meta.copy(favorites = if (favorite) meta.favorites - choice.id else meta.favorites + choice.id))
+                                val addFavorite = choice.id !in meta.favorites
+                                saveMeta { current ->
+                                    current.copy(favorites = if (addFavorite) current.favorites + choice.id else current.favorites - choice.id)
+                                }
                             }) {
                                 Icon(
                                     painterResource(if (favorite) R.drawable.ic_plan_star else R.drawable.ic_plan_star_outline),
@@ -217,7 +296,7 @@ internal fun SymbolDialog(
             onConfirm = { name ->
                 val clean = name.trim()
                 if (clean.isNotBlank() && filters.none { it.label.equals(clean, ignoreCase = true) && it !is SymbolFilter.UserSet }) {
-                    saveMeta(meta.copy(sets = meta.sets + (clean to meta.sets[clean].orEmpty())))
+                    saveMeta { current -> current.copy(sets = current.sets + (clean to current.sets[clean].orEmpty())) }
                     filterKey = clean
                 }
                 creatingSet = false
@@ -231,17 +310,27 @@ internal fun SymbolDialog(
             title = { Text("Sets for “${target.name}”") },
             text = {
                 Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                    saveProblem?.let {
+                        Text(
+                            it,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(bottom = 6.dp),
+                        )
+                    }
                     meta.sets.keys.sorted().forEach { setName ->
                         val member = target.id in meta.sets[setName].orEmpty()
                         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(checked = member, onCheckedChange = { checked ->
-                                val existing = meta.sets[setName].orEmpty()
-                                val updated = if (checked) (existing + target.id).distinct() else existing.filterNot { it == target.id }
-                                saveMeta(meta.copy(sets = meta.sets + (setName to updated)))
+                                saveMeta { current ->
+                                    val existing = current.sets[setName] ?: return@saveMeta current
+                                    val updated = if (checked) (existing + target.id).distinct() else existing.filterNot { it == target.id }
+                                    current.copy(sets = current.sets + (setName to updated))
+                                }
                             })
                             Text(setName, Modifier.weight(1f))
                             TextButton(onClick = {
-                                saveMeta(meta.copy(sets = meta.sets - setName))
+                                saveMeta { current -> current.copy(sets = current.sets - setName) }
                                 if (filterKey == setName) filterKey = "All"
                             }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
                         }

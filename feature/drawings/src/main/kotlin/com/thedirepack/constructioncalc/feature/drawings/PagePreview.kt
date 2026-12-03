@@ -37,8 +37,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Thumbnails rendered for a PDF, shared by every grid showing that file in this session. */
@@ -147,31 +145,39 @@ internal fun PdfImportPreviewDialog(
     onImport: (openPage: Int) -> Unit,
     onCancel: () -> Unit,
 ) {
-    val pageCount by produceState<Int?>(null, file) {
-        value = try {
-            withContext(Dispatchers.IO) { pdfPageCount(file) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            0
-        }
+    var retryKey by remember(file) { mutableStateOf(0) }
+    val pageCountResult by produceState<PageCountResult?>(null, file, retryKey) {
+        value = null
+        value = probePdfPageCount(file)
     }
+    val loadedCount = (pageCountResult as? PageCountResult.Loaded)?.count
     AlertDialog(
         onDismissRequest = onCancel,
         title = { Text("Import $name?", maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                when (val count = pageCount) {
+                when (val result = pageCountResult) {
                     null -> Text("Reading pages…")
-                    0 -> Text("This PDF can't be opened.", color = MaterialTheme.colorScheme.error)
-                    else -> {
+                    PageCountResult.OutOfMemory -> Text(
+                        "Not enough memory to preview this PDF. Close other apps and try again.",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    PageCountResult.Failed -> Text("This PDF can't be opened.", color = MaterialTheme.colorScheme.error)
+                    is PageCountResult.Loaded -> {
+                        val count = result.count
                         Text(if (count == 1) "1 page. Tap a page to import and open it." else "$count pages. Tap a page to import and open it.", style = MaterialTheme.typography.bodySmall)
                         PageThumbnailGrid(file, count, current = null, labels = emptyMap(), onOpen = onImport)
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onImport(0) }, enabled = (pageCount ?: 0) > 0) { Text("Import") } },
+        confirmButton = {
+            if (pageCountResult == PageCountResult.OutOfMemory) {
+                TextButton(onClick = { retryKey++ }) { Text("Try again") }
+            } else {
+                TextButton(onClick = { onImport(0) }, enabled = (loadedCount ?: 0) > 0) { Text("Import") }
+            }
+        },
         dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
     )
 }
