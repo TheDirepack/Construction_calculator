@@ -5,6 +5,16 @@ labels plan symbols (receptacles first) so the Drawings tool can offer them
 as takeoff candidates. Everything here runs on the remote GPU machine. The
 app side comes later, as an exported LiteRT model.
 
+SSL training interleaves views of planned source crops across physical batches
+instead of placing all reused views consecutively. Crop-bank seeds and view
+counts are unchanged, but BatchNorm sees more independent crop sites. Paper-
+relative bounded ink and edge losses prioritize strokes without assigning most
+of a tile's loss to a stray pixel; mirrored blueprint lettering is no longer
+created. These are representation-objective changes, so use a fresh `SSL_OUT`
+(or warm-start through `SSL_INIT_WEIGHTS`), not an optimizer resume from the
+old objective. Rendering throughput and downstream detection quality need
+measurement on the GPU server.
+
 ## Machine
 
 | | |

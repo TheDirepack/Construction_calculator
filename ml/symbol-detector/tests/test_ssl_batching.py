@@ -245,6 +245,18 @@ def test_ssl_tensor_statistics_match_float_statistics_and_updates():
     assert all(torch.equal(a, b) for a, b in zip(model.parameters(), reference.parameters()))
 
 
+@pytest.mark.parametrize("count,reuse,physical", [(8190,4,14),(28,4,2),(8192,4,4),(24,3,4),(14,4,1)])
+def test_ssl_batch_interleaving_preserves_all_indices_and_diversifies_views(count,reuse,physical):
+    from scripts_pretrain_ssl import interleaved_crop_indices
+    order = interleaved_crop_indices(count,reuse,physical)
+    assert sorted(order) == list(range(count))
+    # If there are enough planned bursts to make a full physical batch,
+    # no batch should contain two views of one burst.
+    if (count + reuse - 1) // reuse >= physical:
+        for i in range(0,count,physical):
+            assert len({index//reuse for index in order[i:i+physical]}) == physical
+
+
 def test_ssl_checkpoint_monitor_does_not_substitute_training_for_failed_validation():
     from scripts_pretrain_ssl import ssl_checkpoint_monitor
     assert ssl_checkpoint_monitor(.1, .2, has_validation=True) == .2
