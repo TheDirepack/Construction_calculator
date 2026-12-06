@@ -45,6 +45,8 @@ DEFAULT_PHASE2_LOSS_CFG = {
     'hard_neg_mining': 1.0,
     'hard_neg_topk': 32.0,
     'hard_neg_base_weight': 1.0,
+    # Optional focal-style weighting of ordinary verified far negatives only.
+    'easy_neg_gamma': 0.0,
     'hard_neg_tile_cap': 2.0,
 }
 

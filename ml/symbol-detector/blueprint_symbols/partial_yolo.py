@@ -7,6 +7,7 @@ functions/classes inserted on model instances cannot be pickled reliably.
 from __future__ import annotations
 
 from pathlib import Path
+import math
 
 import torch
 import torch.nn as nn
@@ -69,6 +70,7 @@ class PositiveAwareBCE(nn.Module):
         hard_neg_topk: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_topk'],
         hard_neg_base_weight: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_base_weight'],
         hard_neg_tile_cap: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
+        easy_neg_gamma: float = DEFAULT_PHASE2_LOSS_CFG['easy_neg_gamma'],
     ):
         super().__init__()
         self.real_blank_neg_weight = float(real_blank_neg_weight)
@@ -84,6 +86,10 @@ class PositiveAwareBCE(nn.Module):
         self.hard_neg_topk = int(round(float(hard_neg_topk)))
         self.hard_neg_base_weight = float(hard_neg_base_weight)
         self.hard_neg_tile_cap = float(hard_neg_tile_cap)
+        self.easy_neg_gamma = float(easy_neg_gamma)
+        self.positive_class_weights = None
+        if not math.isfinite(self.easy_neg_gamma) or self.easy_neg_gamma < 0:
+            raise ValueError('easy_neg_gamma must be finite and nonnegative')
         if self.hard_neg_mining and self.hard_neg_topk < 1:
             raise ValueError('hard_neg_topk must be >= 1 when hard_neg_mining is enabled')
         if self.hard_neg_base_weight < 0:
@@ -167,6 +173,12 @@ class PositiveAwareBCE(nn.Module):
         if self.hard_neg_mining:
             weights = self._apply_hard_negatives(
                 logits, weights, role, neg_allowed, near_anchor, fp_factor, half_fp_factor)
+        if self.positive_class_weights is not None:
+            # Upstream cls_pw also weights negatives, which would amplify
+            # rare-class background gradients. Keep the verified negative
+            # and wrong-class penalties unchanged, boost only assigned positives.
+            class_weights = self.positive_class_weights.to(device=weights.device, dtype=weights.dtype)
+            weights = torch.where(pos_mask, weights * class_weights, weights)
         return base_loss * weights
 
     def _apply_hard_negatives(self, logits, weights, role, neg_allowed, near_anchor,
@@ -185,6 +197,13 @@ class PositiveAwareBCE(nn.Module):
         far_bg = hard_role & neg_allowed & (~near_anchor)
         weights = torch.where(far_bg, weights.new_tensor(self.hard_neg_base_weight), weights)
         hard = hard_negative_mask(logits, far_bg, self.hard_neg_topk)
+        if self.easy_neg_gamma > 0:
+            # Focal-inspired detached modulation, restricted to non-mined
+            # far-background entries. Do not change the soft positive target,
+            # wrong-class loss, near-GT loss, or the hard-negative gradient.
+            prob = torch.sigmoid(logits.detach().float())
+            easy_factor = prob.pow(self.easy_neg_gamma).to(logits.dtype)
+            weights = torch.where(far_bg & ~hard, weights * easy_factor, weights)
         is_syn = (role == ROLE_SYNTHETIC_COMPLETE)[:, None, None]
         modulation = torch.where(is_syn, half_fp_factor, fp_factor)
         hard_f = hard.to(dtype=logits.dtype)
@@ -231,6 +250,12 @@ class PartialDetectionLoss(v8DetectionLoss):
         raw_cfg = getattr(model, 'phase2_loss_cfg', None) or {}
         loss_kwargs = {k: float(raw_cfg[k]) for k in DEFAULT_PHASE2_LOSS_CFG if k in raw_cfg}
         self.bce = PositiveAwareBCE(**loss_kwargs)
+        if self.class_weights is not None:
+            # Reuse Ultralytics' train-label counts and normalized inverse
+            # frequency weights. A bounded boost avoids suppressing common
+            # classes or extreme changes in the gradient for very rare ones.
+            self.bce.positive_class_weights = self.class_weights.detach().clamp(1.0, 3.0)
+            self.class_weights = None
 
     def _compute_near_gt_mask(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> torch.Tensor:
         pred_scores = preds['scores']

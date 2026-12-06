@@ -387,3 +387,99 @@ def test_scratch_and_ssl_training_plan_same_recipe(tmp_path):
                 "dfl", "scale", "box", "cls", "warmup_epochs"):
         assert scratch[key] == ssl[key]
     assert scratch["planned_effective_batch"] == 60
+
+
+def test_focal_background_preserves_hard_negatives_and_positive_gradients():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import ROLE_REAL_BLANK, ROLE_REAL_COMPLETE, ROLE_PARTIAL
+    logits = torch.full((3, 5, 2), -5.0, dtype=torch.float64)
+    logits[0, 0, :] = 4.
+    logits[1, 0, :] = 3.
+    logits[1, 1, :] = 2.
+    logits[1, 2, :] = 4.
+    scores = torch.zeros_like(logits)
+    scores[1, 0, 0] = .6  # TAL soft targets must be preserved
+    scores[2, 0, 1] = .8
+    coverage = torch.tensor([[True, True], [True, True], [False, False]])
+    roles = torch.tensor([ROLE_REAL_BLANK, ROLE_REAL_COMPLETE, ROLE_PARTIAL])
+    near = torch.zeros((3, 5), dtype=torch.bool)
+    near[1, 0:2] = True
+    gradients = []
+    for gamma in (0., 1.):
+        bce, _ = _bce(torch, hard_neg_topk=1, easy_neg_gamma=gamma)
+        x = logits.clone().requires_grad_(True)
+        loss, _ = _weights(torch, bce, x, scores, coverage, roles, near)
+        loss.sum().backward()
+        gradients.append(x.grad)
+    ordinary, focal = gradients
+    assert torch.equal(ordinary[0, 0], focal[0, 0])
+    assert torch.equal(ordinary[1, :3], focal[1, :3])
+    assert torch.equal(ordinary[2], focal[2])
+    assert torch.all(focal[0, 1:].abs() < ordinary[0, 1:].abs() * .01)
+    assert torch.all(focal[1, 3:].abs() < ordinary[1, 3:].abs() * .01)
+    assert not focal[2, 1:].any()
+
+
+def test_native_class_weights_only_boost_assigned_positives():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import ROLE_PARTIAL, ROLE_REAL_COMPLETE, ROLE_REAL_BLANK
+    x = torch.zeros((3, 2, 2), dtype=torch.float64, requires_grad=True)
+    scores = torch.zeros_like(x)
+    scores[0, 0, 1] = .7
+    scores[1, 0, 0] = .8
+    coverage = torch.tensor([[False, False], [True, True], [True, True]])
+    roles = torch.tensor([ROLE_PARTIAL, ROLE_REAL_COMPLETE, ROLE_REAL_BLANK])
+    bce, _ = _bce(torch, hard_neg_topk=1)
+    ordinary, _ = _weights(torch, bce, x, scores, coverage, roles)
+    ordinary_grad = torch.autograd.grad(ordinary.sum(), x)[0]
+    bce.positive_class_weights = torch.tensor([[[1., 3.]]])
+    balanced, _ = _weights(torch, bce, x, scores, coverage, roles)
+    balanced_grad = torch.autograd.grad(balanced.sum(), x)[0]
+    assert balanced_grad[0, 0, 1].item() == pytest.approx(3 * ordinary_grad[0, 0, 1].item())
+    same = torch.ones_like(x, dtype=torch.bool)
+    same[0, 0, 1] = False
+    assert torch.equal(balanced_grad[same], ordinary_grad[same])
+
+
+def test_class_weight_power_plan(tmp_path):
+    data = tmp_path / "data.yaml"
+    data.write_text("names:\n  0: receptacle.duplex\n")
+    assert plan(data)["cls_pw"] == 0.
+    assert plan(data, class_weight_power=.5)["cls_pw"] == .5
+    for invalid in (-.1, 1.1, float("nan")):
+        with pytest.raises(ValueError, match="class weight power"):
+            plan(data, class_weight_power=invalid)
+
+
+def test_both_yolo26_heads_use_native_class_weights_once():
+    torch = pytest.importorskip("torch")
+    ultralytics = pytest.importorskip("ultralytics")
+    if ultralytics.__version__ != "8.4.216":
+        pytest.skip("criterion pinned to ultralytics==8.4.216")
+    from ultralytics.cfg import get_cfg
+    from blueprint_symbols.partial_yolo import PartialDetectionModel
+
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(min(previous_threads, 2))
+    try:
+        model = PartialDetectionModel("yolo26n-p2.yaml", nc=3, verbose=False)
+        model.args = get_cfg()
+        # Simulate the frequency weights installed by BaseTrainer.set_class_weights.
+        model.class_weights = torch.tensor([0.25, 5.0, 1.25])
+        criterion = model.init_criterion()
+        for loss in (criterion.one2many, criterion.one2one):
+            assert loss.class_weights is None  # no second upstream multiplier
+            assert torch.equal(loss.bce.positive_class_weights.flatten(),
+                               torch.tensor([1., 3., 1.25]))
+            # Validation (no role) remains ordinary fully supervised BCE.
+            loss.bce.verified_class_mask = torch.ones((1, 3), dtype=torch.bool)
+            logits = torch.zeros((1, 2, 3))
+            scores = torch.zeros_like(logits)
+            scores[0, 0, 1] = 1.0
+            assert torch.equal(loss.bce(logits, scores),
+                               torch.nn.functional.binary_cross_entropy_with_logits(
+                                   logits, scores, reduction="none"))
+    finally:
+        torch.set_num_threads(previous_threads)

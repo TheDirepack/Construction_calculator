@@ -30,13 +30,16 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
          real_patience: int = 8,
          init_weights: Path | None = None, seed: int = 2026,
          nominal_batch: int = 64, lr_final_factor: float = 0.01, warmup_epochs: float = 3.0,
-         box_gain: float = 7.5, cls_gain: float = 0.5, distance_gain: float = 1.5) -> dict:
+         box_gain: float = 7.5, cls_gain: float = 0.5, distance_gain: float = 1.5,
+         class_weight_power: float = 0.0) -> dict:
     if not data.is_file():
         raise FileNotFoundError(f'Prepared blueprint dataset YAML not found: {data}')
     if batch < 1 or epochs < 1 or workers < 0 or imgsz < 128 or imgsz % 32:
         raise ValueError('invalid training dimensions/settings')
     if seed < 0 or nominal_batch < 1 or not 0 < lr_final_factor <= 1 or warmup_epochs < 0:
         raise ValueError('invalid seed, nominal batch, or LR schedule')
+    if not math.isfinite(class_weight_power) or not 0 <= class_weight_power <= 1:
+        raise ValueError('class weight power must be in [0, 1]')
     if not all(math.isfinite(v) and v > 0 for v in (box_gain, cls_gain, distance_gain)):
         raise ValueError('detection loss gains must be finite and positive')
     if optimizer not in ('auto', 'AdamW', 'MuSGD', 'SGD'):
@@ -69,7 +72,7 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
         'patience': 40, 'cos_lr': True, 'seed': seed,
         'nbs': nominal_batch, 'lrf': lr_final_factor, 'warmup_epochs': warmup_epochs,
         'planned_effective_batch': batch * max(round(nominal_batch / batch), 1),
-        'box': box_gain, 'cls': cls_gain, 'dfl': distance_gain,
+        'box': box_gain, 'cls': cls_gain, 'dfl': distance_gain, 'cls_pw': class_weight_power,
         'notes': [
             'Only annotations converted from blueprint/CAD sources are accepted as input.',
             ('Random-initialized detector; no COCO, Objects365, or general YOLO weights.'
@@ -244,6 +247,8 @@ def main():
     parser.add_argument('--warmup-epochs', type=float, default=3.0)
     parser.add_argument('--box-gain', type=float, default=7.5, help='Native YOLO box IoU loss gain')
     parser.add_argument('--cls-gain', type=float, default=.5, help='Native YOLO classification loss gain')
+    parser.add_argument('--class-weight-power', type=float, default=0.0,
+                        help='Native inverse-frequency class weights; role-aware trainer boosts only positives, capped at 3x')
     parser.add_argument('--distance-gain', type=float, default=1.5, help='Native YOLO dfl gain (L1 box distances on YOLO26)')
     parser.add_argument('--fliplr', type=float, default=0.0)
     parser.add_argument('--flipud', type=float, default=0.0)
@@ -281,6 +286,8 @@ def main():
     parser.add_argument('--hard-neg-base-weight', type=float,
                         default=DEFAULT_PHASE2_LOSS_CFG['hard_neg_base_weight'],
                         help='weight on all other verified far-background entries (1 = ordinary YOLO)')
+    parser.add_argument('--easy-neg-gamma', type=float, default=DEFAULT_PHASE2_LOSS_CFG['easy_neg_gamma'],
+                        help='Focal-style attenuation of non-mined verified far background (0 disables)')
     parser.add_argument('--hard-neg-tile-cap', type=float, default=DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
                         help='per-tile cap on mean hard-negative modulation (<=0 disables)')
     parser.add_argument('--run', action='store_true', help='Explicitly start training on your machine')
@@ -299,6 +306,7 @@ def main():
         'hard_neg_topk': args.hard_neg_topk,
         'hard_neg_base_weight': args.hard_neg_base_weight,
         'hard_neg_tile_cap': args.hard_neg_tile_cap,
+        'easy_neg_gamma': args.easy_neg_gamma,
     }
     eval_manifest = args.real_eval_manifest
     if eval_manifest is None and args.real_eval_every > 0:
@@ -317,7 +325,8 @@ def main():
                   real_patience=args.real_patience,
                   init_weights=args.weights, seed=args.seed, nominal_batch=args.nominal_batch,
                   lr_final_factor=args.lr_final_factor, warmup_epochs=args.warmup_epochs,
-                  box_gain=args.box_gain, cls_gain=args.cls_gain, distance_gain=args.distance_gain)
+                  box_gain=args.box_gain, cls_gain=args.cls_gain, distance_gain=args.distance_gain,
+                  class_weight_power=args.class_weight_power)
     # Standard YOLO loss incorrectly calls missing real-device labels
     # background. Activate the actual per-class loss when sidecar says partial.
     supervision = read_supervision(args.data_yaml)
@@ -328,6 +337,10 @@ def main():
         config['partial_training_images'] = sum(
             len(v) < len(supervision['class_ids'])
             for v in supervision['samples'].values())
+    if not math.isfinite(args.easy_neg_gamma) or args.easy_neg_gamma < 0:
+        parser.error('--easy-neg-gamma must be finite and nonnegative')
+    if args.easy_neg_gamma > 0 and (not uses_role_aware_loss(supervision) or args.hard_neg_mining <= .5):
+        parser.error('--easy-neg-gamma requires role-aware hard-negative mining')
     print(json.dumps(config, indent=2))
     if not args.run:
         print('PLAN ONLY. No training or model downloads performed.')
@@ -391,7 +404,7 @@ def main():
         'epochs', 'imgsz', 'batch', 'optimizer', 'lr0', 'amp', 'device', 'workers',
         'cache', 'mosaic', 'mixup', 'close_mosaic', 'hsv_h', 'hsv_s', 'hsv_v',
         'fliplr', 'flipud', 'degrees', 'translate', 'scale', 'shear',
-        'perspective', 'patience', 'cos_lr', 'seed', 'pretrained', 'nbs', 'lrf', 'warmup_epochs', 'box', 'cls', 'dfl')}
+        'perspective', 'patience', 'cos_lr', 'seed', 'pretrained', 'nbs', 'lrf', 'warmup_epochs', 'box', 'cls', 'dfl', 'cls_pw')}
     if args.project:
         keywords['project'] = str(args.project.resolve())
     if args.name:

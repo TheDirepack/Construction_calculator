@@ -304,6 +304,8 @@ fi
 # Optional loss overrides for controlled comparisons; omitted values retain
 # the Python trainer's tested defaults.
 for pair in \
+  PHASE2_CLASS_WEIGHT_POWER:class-weight-power \
+  PHASE2_EASY_NEG_GAMMA:easy-neg-gamma \
   PHASE2_BOX_GAIN:box-gain \
   PHASE2_CLS_GAIN:cls-gain \
   PHASE2_DISTANCE_GAIN:distance-gain \
