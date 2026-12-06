@@ -504,3 +504,83 @@ def test_hot_class_cap_cannot_be_diluted_by_cold_classes():
     extra = (weights - cfg["hard_neg_base_weight"]).clamp_min(0.)
     assert extra[0, :, 0].sum().item() == pytest.approx(4 * 2 * cfg["real_blank_neg_weight"])
     assert extra[0, :, 1].sum().item() < extra[0, :, 0].sum().item()
+
+
+def test_far_background_gradient_is_independent_of_other_tile_target_mass():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import ROLE_REAL_BLANK, ROLE_PARTIAL
+    logits = torch.full((2, 8, 2), -.5, dtype=torch.float64)
+    coverage = torch.tensor([[True, True], [False, False]])
+    roles = torch.tensor([ROLE_REAL_BLANK, ROLE_PARTIAL])
+    near = torch.zeros((2, 8), dtype=torch.bool)
+    near[1] = True
+    reference = None
+    for count in (0, 1, 4, 8):
+        scores = torch.zeros_like(logits)
+        scores[1, :count, 0] = .8
+        grads = []
+        for normalize in (0., 1.):
+            x = logits.clone().requires_grad_(True)
+            bce, _ = _bce(torch, hard_neg_topk=2, far_neg_normalize=normalize)
+            bce.verified_class_mask = coverage
+            bce.sample_role = roles
+            bce.near_gt_mask = near
+            # Same normalization and batch multiplier as the pinned YOLO loss.
+            value = bce(x, scores).sum() / scores.sum().clamp_min(1.) * x.shape[0]
+            grads.append(torch.autograd.grad(value, x)[0])
+        raw, balanced = grads
+        if reference is None:
+            reference = balanced[0].clone()
+        assert torch.allclose(balanced[0], reference)
+        assert torch.allclose(balanced[1], raw[1])
+        assert not balanced[1, count:].any()
+
+
+def test_cold_mined_class_bonus_vanishes_with_confidence():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import ROLE_REAL_BLANK
+    logits = torch.tensor([[[-12., 4.], [-12., 4.], [-12., 4.]]], dtype=torch.float64)
+    scores = torch.zeros_like(logits)
+    bce, cfg = _bce(torch, hard_neg_topk=3, hard_neg_bonus_gamma=1.,
+                    hard_neg_tile_cap=0.)
+    _, weights = _weights(torch, bce, logits, scores, torch.ones((1, 2), dtype=torch.bool),
+                          torch.tensor([ROLE_REAL_BLANK]))
+    base = cfg["hard_neg_base_weight"]
+    assert (weights[0, :, 0] - base).max().item() < .001
+    assert (weights[0, :, 1] - base).min().item() > 5.
+
+
+def test_actual_dual_head_normalized_loss_masks_unverified_background():
+    torch = pytest.importorskip("torch")
+    ultralytics = pytest.importorskip("ultralytics")
+    if ultralytics.__version__ != "8.4.216":
+        pytest.skip("criterion pinned to ultralytics==8.4.216")
+    from ultralytics.cfg import get_cfg
+    from blueprint_symbols.partial_yolo import PartialDetectionModel, ROLE_PARTIAL, ROLE_REAL_COMPLETE
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(min(previous_threads, 2))
+    try:
+        model = PartialDetectionModel("yolo26n-p2.yaml", nc=2, verbose=False).train()
+        model.args = get_cfg()
+        model.phase2_loss_cfg = {"far_neg_normalize": 1., "hard_neg_bonus_gamma": 1.}
+        criterion = model.init_criterion()
+        images = torch.rand((2, 3, 128, 128))
+        preds = model(images)
+        for name in ("one2many", "one2one"):
+            preds[name]["scores"].retain_grad()
+        batch = {"img": images, "batch_idx": torch.tensor([1]),
+                 "cls": torch.tensor([[0.]]), "bboxes": torch.tensor([[.5,.5,.25,.25]]),
+                 "verified_class_mask": torch.tensor([[False,False],[True,True]]),
+                 "sample_role": torch.tensor([ROLE_PARTIAL, ROLE_REAL_COMPLETE])}
+        loss, _ = criterion(preds, batch)
+        assert torch.isfinite(loss).all()
+        loss.sum().backward()
+        for name in ("one2many", "one2one"):
+            grad = preds[name]["scores"].grad
+            assert grad is not None and torch.isfinite(grad).all()
+            assert not grad[0].any()
+            assert grad[1].abs().sum() > 0
+    finally:
+        torch.set_num_threads(previous_threads)

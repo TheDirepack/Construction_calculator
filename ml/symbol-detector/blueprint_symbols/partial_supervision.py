@@ -47,6 +47,10 @@ DEFAULT_PHASE2_LOSS_CFG = {
     'hard_neg_base_weight': 1.0,
     # Optional focal-style weighting of ordinary verified far negatives only.
     'easy_neg_gamma': 0.0,
+    # Independent far-background reduction and confidence-gated mining bonus.
+    # The server launcher enables them; raw criterion defaults retain legacy behavior.
+    'far_neg_normalize': 0.0,
+    'hard_neg_bonus_gamma': 0.0,
     'hard_neg_tile_cap': 2.0,
 }
 
