@@ -351,8 +351,6 @@ def main():
         parser.error('--hard-neg-bonus-gamma must be finite and nonnegative')
     if (args.far_neg_normalize or args.hard_neg_bonus_gamma) and not uses_role_aware_loss(supervision):
         parser.error('far-background normalization and hard-negative bonus require role-aware supervision')
-    if args.hard_neg_bonus_gamma > 0 and args.hard_neg_mining <= .5:
-        parser.error('--hard-neg-bonus-gamma requires hard-negative mining')
     if not math.isfinite(args.easy_neg_gamma) or args.easy_neg_gamma < 0:
         parser.error('--easy-neg-gamma must be finite and nonnegative')
     if args.easy_neg_gamma > 0 and (not uses_role_aware_loss(supervision) or args.hard_neg_mining <= .5):

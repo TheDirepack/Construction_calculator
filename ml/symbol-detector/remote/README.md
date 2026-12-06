@@ -478,8 +478,8 @@ Training comparisons (hypotheses, not measured improvements):
   normalization. `PHASE2_HARD_NEG_BONUS_GAMMA=1` gates only the mined extra
   weight by detached confidence, so cold top-k entries do not receive a fixed
   bonus. The ordinary BCE floor and verified masks remain. Set both to 0 to
-  compare against the previous loss; if disabling hard-negative mining also
-  set bonus gamma to 0. Downstream precision/recall still needs GPU validation.
+  compare against the previous loss. The bonus setting has no effect when
+  hard-negative mining is disabled. Downstream precision/recall still needs GPU validation.
 - If recall is poor while blank-page FPs are low, test a lower
   `PHASE2_HARD_NEG_BASE_WEIGHT` (e.g. 0.25) without changing hard-negative
   boosts or partial-label masks. If FPs increase, reject the setting.
