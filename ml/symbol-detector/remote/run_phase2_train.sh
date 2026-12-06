@@ -214,26 +214,6 @@ if [[ ! -f "$WORK/prepared/yolo/data.yaml" ]]; then
     echo "Incomplete previous export exists at $WORK/prepared; inspect/move it manually, never delete it implicitly." >&2
     exit 2
   fi
-  HAS_REAL_EVAL=$("$PY" - "$LABELS" "$DATA" <<'PY'
-import sys
-from pathlib import Path
-from annotator import label_store
-from blueprint_symbols.label_schema import read_page
-
-pages = label_store.labeled_pages(Path(sys.argv[1]), data_root=Path(sys.argv[2]))
-complete = [p for p in pages["evaluation"]
-            if read_page(p).get("annotation_completeness_verified") is True
-            or read_page(p).get("verified_no_symbols") is True]
-print(1 if complete else 0)
-PY
-)
-  if [[ "$HAS_REAL_EVAL" == "1" ]]; then
-    VAL_FRAC="${PHASE2_VAL_FRACTION:-0.14}"
-    TEST_FRAC="${PHASE2_TEST_FRACTION:-0.14}"
-  else
-    VAL_FRAC="${PHASE2_VAL_FRACTION:-0.04}"
-    TEST_FRAC="${PHASE2_TEST_FRACTION:-0.04}"
-  fi
   "$PY" scripts_prepare_training_data.py \
     --label-store "$LABELS" --data-root "$DATA" \
     --annotations "${ANNOTATIONS[@]}" \
@@ -244,8 +224,8 @@ PY
     --real-complete-tiles-per-page "$PHASE2_REAL_COMPLETE_TILES" \
     --real-blank-negative-fraction "${PHASE2_REAL_BLANK_NEG_FRACTION:-0.85}" \
     --real-complete-negative-fraction "${PHASE2_REAL_COMPLETE_NEG_FRACTION:-0.85}" \
-    --val-fraction "$VAL_FRAC" \
-    --test-fraction "$TEST_FRAC" \
+    --val-fraction "${PHASE2_VAL_FRACTION:-0.14}" \
+    --test-fraction "${PHASE2_TEST_FRACTION:-0.14}" \
     --eval-scales 1 \
     --eval-overlap 192 \
     --seed "$PHASE2_SEED" \

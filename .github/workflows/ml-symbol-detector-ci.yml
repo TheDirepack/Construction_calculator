@@ -5,6 +5,11 @@ on:
     paths:
       - 'ml/symbol-detector/**'
       - '.github/workflows/ml-symbol-detector-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'ml/symbol-detector/**'
+      - '.github/workflows/ml-symbol-detector-ci.yml'
   workflow_dispatch:
 
 permissions:

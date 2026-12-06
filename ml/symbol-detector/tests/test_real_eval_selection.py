@@ -416,3 +416,24 @@ def test_promotion_requires_independent_real_reports(tmp_path, monkeypatch):
                     {"cross_document": {"evaluated": True, "truth_symbols": 0}}):
         with pytest.raises(ValueError, match="model promotion requires"):
             validate_promotion_metadata(real_eval_metadata({**m, **changes}))
+
+
+def test_training_page_fallback_cannot_save_real_checkpoint(tmp_path, monkeypatch):
+    mf_path, mf = _manifest(tmp_path / "data")
+    mf["real_holdout"] = []
+    mf_path.write_text(json.dumps(mf))
+    # Good detections on training pages are still not independent validation.
+    _fake_detector(monkeypatch, _table(tmp_path / "data", mf), [_det(REC, 0.95, GT_BOX)])
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: False)
+    fake_torch.save = lambda *_: pytest.fail("diagnostic checkpoint was promoted")
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    cb = rpe.build_real_eval_callback(manifest_path=mf_path, every_epochs=1)
+    trainer = SimpleNamespace(epoch=0, epochs=2, save_dir=tmp_path / "run",
+                              model=_FakeModel(), ema=None, data={"names": NAMES},
+                              args=SimpleNamespace(model="yolo26n-p2.yaml"))
+    cb(trainer)
+    assert trainer.real_eval_metrics["page_pool"] == "training_pages_fallback"
+    assert not trainer.real_eval_metrics["eligible"]
+    assert trainer.real_eval_metrics["recommended_confidence"] is None
+    assert not (trainer.save_dir / "weights" / "best_real.pt").exists()
