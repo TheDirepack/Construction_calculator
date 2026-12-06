@@ -208,6 +208,20 @@ def test_overfit_one_batch_yolo26n_p2_phase2_convergence() -> None:
         assert float(pred_np[0][4:].max()) < 0.99, (
             f"class head saturated at {float(pred_np[0][4:].max()):.6f}"
         )
+        # The best symbol-tile detection must land on the labelled symbol, not
+        # merely exist: the box head has to fit the mixed batch too.
+        best0 = max((d for d in dets0 if d[1] == 0), key=lambda d: d[2], default=None)
+        assert best0 is not None, "no class-0 detection decoded on the symbol tile"
+        gt = (52.0, 52.0, 76.0, 76.0)
+        ix0, iy0 = max(best0[0][0], gt[0]), max(best0[0][1], gt[1])
+        ix1, iy1 = min(best0[0][2], gt[2]), min(best0[0][3], gt[3])
+        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+        area = ((best0[0][2] - best0[0][0]) * (best0[0][3] - best0[0][1])
+                + (gt[2] - gt[0]) * (gt[3] - gt[1]) - inter)
+        iou = inter / area if area > 0 else 0.0
+        assert iou >= 0.5, (
+            f"best symbol-tile detection {best0[0]} misses the labelled symbol {gt} (IoU {iou:.3f})"
+        )
         for dets in (dets0, dets1):
             for box, cls_id, score in dets:
                 assert np.isfinite(box).all()
