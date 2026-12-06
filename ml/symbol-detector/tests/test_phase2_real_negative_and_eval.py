@@ -389,3 +389,31 @@ def test_real_page_eval_torch_and_callback(tmp_path):
         meta = read_blueprint_weights(best_real)
         assert meta["names"] == names
         assert meta["real_eval"]["eligible"] is True
+
+
+def test_complete_dataset_uses_role_aware_trainer(tmp_path):
+    torch = pytest.importorskip("torch")
+    ultralytics = pytest.importorskip("ultralytics")
+    if ultralytics.__version__ != "8.4.216":
+        pytest.skip("criterion pinned to ultralytics==8.4.216")
+    from blueprint_symbols.partial_supervision import read_supervision, uses_role_aware_loss, build_masked_detection_trainer
+    from blueprint_symbols.partial_yolo import PartialDetectionModel
+    for folder in ("images/train", "labels/train"):
+        (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / "images/train/blank.png").touch()
+    (tmp_path / "labels/train/blank.txt").touch()
+    data = tmp_path / "data.yaml"
+    data.write_text("names:\n  0: receptacle.duplex\n")
+    (tmp_path / "phase2_supervision.json").write_text(json.dumps({
+        "format_version": 1, "class_ids": {"receptacle.duplex": 0},
+        "samples": {"blank": [0]}, "sample_roles": {"blank": "real_blank"}}))
+    sup = read_supervision(data)
+    assert not sup["has_partial"] and uses_role_aware_loss(sup)
+    trainer_type = build_masked_detection_trainer(data, loss_cfg=DEFAULT_PHASE2_LOSS_CFG)
+    trainer = trainer_type.__new__(trainer_type)
+    trainer.args = SimpleNamespace(cls_remap=False)
+    trainer.data = {"nc": 1, "channels": 3}
+    assert isinstance(trainer.get_model(cfg="yolo26n-p2.yaml", weights=None, verbose=False),
+                      PartialDetectionModel)
+    assert not uses_role_aware_loss({"has_partial": False})
+    assert not uses_role_aware_loss(None)

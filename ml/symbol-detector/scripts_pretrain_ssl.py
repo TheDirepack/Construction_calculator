@@ -723,7 +723,8 @@ def accumulated_training_update(
             raise FloatingPointError("nonfinite SSL pretraining loss")
         scaler.scale(loss * (n / effective_batch)).backward()
         for key in running:
-            running[key] += float(stats[key]) * n
+            value = stats[key]
+            running[key] += (value.detach() if isinstance(value, torch.Tensor) else float(value)) * n
         total += n
     if total != effective_batch:
         raise ValueError(
@@ -733,8 +734,15 @@ def accumulated_training_update(
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
     scaler.step(optimizer)
     scaler.update()
-    result = {key: value / effective_batch for key, value in running.items()}
-    result["grad_norm"] = float(grad_norm.detach().item())
+    if any(isinstance(value, torch.Tensor) for value in running.values()):
+        # One scalar-vector transfer instead of three CUDA synchronizations
+        # per physical microbatch, plus a separate gradient-norm transfer.
+        values = torch.stack([torch.as_tensor(v, device=device) / effective_batch
+                              for v in running.values()] + [grad_norm.detach()]).cpu().tolist()
+        result = dict(zip((*running.keys(), "grad_norm"), values))
+    else:
+        result = {key: value / effective_batch for key, value in running.items()}
+        result["grad_norm"] = float(grad_norm.detach().item())
     result["samples"] = float(total)
     return result
 
@@ -774,6 +782,44 @@ def validate_pretrain_settings(args: argparse.Namespace) -> None:
         raise ValueError("symbol_chaos_strength must be in [0,2]")
     if not math.isfinite(page_strength) or not 0 <= page_strength <= 2:
         raise ValueError("page_chaos_strength must be in [0,2]")
+
+
+def install_ssl_initialization(model: torch.nn.Module, payload: dict) -> str:
+    """Load complete SSL or exact backbone weights, including older periodic saves."""
+    from blueprint_symbols.ssl_transfer import ARCHITECTURE, KIND, install_ssl_backbone
+
+    if not isinstance(payload, dict):
+        raise ValueError("SSL initialization must be a checkpoint mapping")
+    if "model" in payload:
+        source = payload["model"]
+        current = model.state_dict()
+        if not isinstance(source, dict) or set(source) != set(current):
+            raise ValueError("SSL full-model key mismatch")
+        for key, value in source.items():
+            target = current[key]
+            if (not isinstance(value, torch.Tensor) or value.shape != target.shape
+                    or value.dtype != target.dtype or not torch.isfinite(value).all()):
+                raise ValueError(f"SSL full-model invalid tensor: {key}")
+        model.load_state_dict(source, strict=True)
+        return "full SSL model"
+    if payload.get("architecture", ARCHITECTURE) != ARCHITECTURE or payload.get("kind", KIND) != KIND:
+        raise ValueError("SSL initialization architecture/kind mismatch")
+    # Legacy periodic checkpoints contain the exact backbone map but no metadata.
+    # Reuse the Phase 2 verified transfer, leaving the Detect head untouched.
+    install_ssl_backbone(model.det_model, {
+        "detect_layer_index": payload.get("detect_layer_index", model.detect_idx),
+        "backbone_neck_state_dict": payload.get("backbone_neck_state_dict", payload),
+    })
+    return "backbone+neck"
+
+
+def build_ssl_optimizer(model: torch.nn.Module, name: str, *, lr: float) -> torch.optim.Optimizer:
+    if name == "MuSGD":
+        return build_musgd_optimizer(model, lr=lr)
+    if name == "SGD":
+        return torch.optim.SGD((p for p in model.parameters() if p.requires_grad),
+                               lr=lr, momentum=0.937, nesterov=True, weight_decay=5e-4)
+    raise ValueError(f"unknown SSL optimizer: {name}")
 
 
 def train(args: argparse.Namespace) -> None:
@@ -819,6 +865,10 @@ def train(args: argparse.Namespace) -> None:
         if not torch.cuda.is_available():
             raise SystemExit("CUDA GPU unavailable; refusing CPU pretraining")
 
+    if not args.run and (existing_checkpoint.exists() or prior_fingerprint_file.exists()):
+        print('PLAN ONLY. Existing run files left untouched.', flush=True)
+        print(json.dumps(audit, indent=2), flush=True)
+        return
     (out_dir / 'pretrain_audit.json').write_text(json.dumps(audit, indent=2))
     (out_dir / 'train_manifest.json').write_text(json.dumps(train_manifest))
     (out_dir / 'val_manifest.json').write_text(json.dumps(val_manifest))
@@ -900,19 +950,13 @@ def train(args: argparse.Namespace) -> None:
     # random head weights; only backbone, neck and SSL decoder are trained.
     model.det_model.model[model.detect_idx].requires_grad_(False)
     if args.init_weights and args.init_weights.is_file() and not (args.resume and (out_dir / 'last_pretrain.pt').is_file()):
-        init_ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
-        if 'model' in init_ckpt:
-            missing, unexpected = model.load_state_dict(init_ckpt['model'], strict=False)
-            print(f'Warm-started full SSL model from {args.init_weights} (missing={len(missing)}, unexpected={len(unexpected)})', flush=True)
-        else:
-            sd = init_ckpt.get('backbone_neck_state_dict', init_ckpt)
-            missing, unexpected = model.det_model.load_state_dict(sd, strict=False)
-            print(f'Warm-started backbone+neck from {args.init_weights} (loaded={len(sd)}, missing={len(missing)}, unexpected={len(unexpected)})', flush=True)
-    criterion = BlueprintSSLLoss().to(device)
-    if args.optimizer == 'MuSGD':
-        optimizer = build_musgd_optimizer(model, lr=args.lr)
-    else:
-        optimizer = torch.optim.SGD(model.parameters(), lr=args.lr, momentum=0.937, nesterov=True, weight_decay=5e-4)
+        # Verify on CPU before installing into the GPU training model.
+        init_ckpt = torch.load(args.init_weights, map_location="cpu", weights_only=True)
+        loaded = install_ssl_initialization(model, init_ckpt)
+        print(f'Warm-started {loaded} from {args.init_weights}', flush=True)
+        del init_ckpt
+    criterion = BlueprintSSLLoss(tensor_stats=True).to(device)
+    optimizer = build_ssl_optimizer(model, args.optimizer, lr=args.lr)
 
     warmup_epochs = min(3, max(1, args.epochs // 15))
 
@@ -944,7 +988,7 @@ def train(args: argparse.Namespace) -> None:
         if 'torch_rng_state' in ckpt:
             torch.set_rng_state(ckpt['torch_rng_state'].cpu())
         if 'cuda_rng_state_all' in ckpt:
-            torch.cuda.set_rng_state_all(ckpt['cuda_rng_state_all'])
+            torch.cuda.set_rng_state_all([state.cpu() for state in ckpt['cuda_rng_state_all']])
         print(f'Resumed from epoch {start_epoch} (best_val={best_val:.5f})', flush=True)
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -1027,7 +1071,7 @@ def train(args: argparse.Namespace) -> None:
                     ve += vstats['edge'] * count
                     vitems += count
             if vitems:
-                val_loss, val_l1, val_edge = vl / vitems, vl1 / vitems, ve / vitems
+                val_loss, val_l1, val_edge = torch.stack((vl, vl1, ve)).div(vitems).cpu().tolist()
 
         dt = time.time() - t0
         monitor = val_loss if math.isfinite(val_loss) else (tr_loss / max(1, steps))

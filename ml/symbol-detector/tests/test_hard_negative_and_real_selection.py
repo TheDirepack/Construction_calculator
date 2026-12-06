@@ -293,3 +293,67 @@ def test_ineligible_real_score_cannot_displace_eligible_best(tmp_path):
     callbacks["on_fit_epoch_end"](trainer)
     assert callbacks["state"]["best_score"] == 0.2
     assert trainer.best.read_text() == "epoch1"
+
+
+def test_improving_ineligible_recall_resets_patience_without_promotion(tmp_path):
+    trainer = _fake_trainer(tmp_path)
+    cbs = build_real_selection_callbacks(patience=2)
+    cbs["on_train_start"](trainer)
+    for epoch, score in enumerate([-1.99, -1.98, -1.97, -1.96]):
+        trainer.epoch = epoch
+        trainer.save_model()
+        trainer.real_eval_metrics = {"real_score": score, "epoch": epoch + 1,
+                                     "eligible": False, "page_pool": "real_holdout",
+                                     "val_test_independent": True}
+        cbs["on_fit_epoch_end"](trainer)
+        assert cbs["state"]["best_score"] is None
+        assert cbs["state"]["since_best"] == 0
+        assert not trainer.stop
+    _run_epoch(trainer, cbs, 4, score=0.15)
+    assert cbs["state"]["best_score"] == 0.15
+
+
+def test_hard_negative_half_precision_reduction_does_not_overflow():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import ROLE_REAL_BLANK
+    bce, _ = _bce(torch, hard_neg_topk=128.0)
+    logits = torch.full((1, 128, 180), 3.0, dtype=torch.float16)
+    scores = torch.zeros_like(logits)
+    loss, weights = _weights(torch, bce, logits, scores, torch.ones((1, 180), dtype=torch.bool),
+                             torch.tensor([ROLE_REAL_BLANK]))
+    assert torch.isfinite(loss).all()
+    # 23,040 hard entries at mean modulation capped to 2: weight 1 + 10*2.
+    assert weights.float().mean().item() == pytest.approx(21.0, abs=0.15)
+
+
+def test_training_schedule_options_are_recorded(tmp_path):
+    data = tmp_path / "data.yaml"
+    data.write_text("names:\n  0: receptacle.duplex\n")
+    cfg = plan(data, seed=42, nominal_batch=24, lr_final_factor=.05, warmup_epochs=.5)
+    assert (cfg["seed"], cfg["nbs"], cfg["lrf"], cfg["warmup_epochs"]) == (42, 24, .05, .5)
+    with pytest.raises(ValueError, match="invalid seed"):
+        plan(data, nominal_batch=0)
+
+
+def test_chunked_near_gt_mask_matches_dense_reference():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import near_gt_anchors
+
+    gen = torch.Generator().manual_seed(7)
+    anchors = torch.rand((513, 2), generator=gen) * 512
+    origins = torch.rand((3, 47, 2), generator=gen) * 450
+    boxes = torch.cat((origins, origins + torch.rand((3, 47, 2), generator=gen) * 60), dim=-1)
+    boxes[0, 0:5] = 0
+    boxes[1, 30:] = 0
+    size = (boxes[..., 2:] - boxes[..., :2]).clamp(min=0)
+    margin = (size.max(dim=-1).values * .25).clamp(min=12)
+    lo = boxes[..., :2] - margin[..., None]
+    hi = boxes[..., 2:] + margin[..., None]
+    dense = ((anchors[None, None] >= lo[:, :, None]).all(dim=-1)
+             & (anchors[None, None] <= hi[:, :, None]).all(dim=-1)
+             & (size > 0).all(dim=-1).unsqueeze(-1)).any(dim=1)
+    for chunk in (1, 16, 100):
+        assert torch.equal(near_gt_anchors(anchors, boxes, chunk_size=chunk), dense)
+    assert not near_gt_anchors(anchors, boxes[:, :0]).any()

@@ -27,11 +27,14 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
          real_eval_blank_pages: int = 24,
          real_eval_complete_pages: int = 24,
          real_patience: int = 8,
-         init_weights: Path | None = None) -> dict:
+         init_weights: Path | None = None, seed: int = 2026,
+         nominal_batch: int = 64, lr_final_factor: float = 0.01, warmup_epochs: float = 3.0) -> dict:
     if not data.is_file():
         raise FileNotFoundError(f'Prepared blueprint dataset YAML not found: {data}')
     if batch < 1 or epochs < 1 or workers < 0 or imgsz < 128 or imgsz % 32:
         raise ValueError('invalid training dimensions/settings')
+    if seed < 0 or nominal_batch < 1 or not 0 < lr_final_factor <= 1 or warmup_epochs < 0:
+        raise ValueError('invalid seed, nominal batch, or LR schedule')
     if optimizer not in ('auto', 'AdamW', 'MuSGD', 'SGD'):
         raise ValueError('invalid optimizer')
     if real_patience < 0:
@@ -59,7 +62,8 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
         'fliplr': fliplr, 'flipud': flipud,
         'degrees': 0.0, 'translate': translate,
         'scale': scale, 'shear': 0.0, 'perspective': 0.0,
-        'patience': 40, 'cos_lr': True, 'seed': 2026,
+        'patience': 40, 'cos_lr': True, 'seed': seed,
+        'nbs': nominal_batch, 'lrf': lr_final_factor, 'warmup_epochs': warmup_epochs,
         'notes': [
             'Only annotations converted from blueprint/CAD sources are accepted as input.',
             ('Random-initialized detector; no COCO, Objects365, or general YOLO weights.'
@@ -135,7 +139,7 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
         raise ValueError('patience must be >= 0')
     state = {
         'best_score': None, 'best_epoch': None, 'evals': 0, 'since_best': 0,
-        'last_metrics': None, 'done': False, 'history': [],
+        'last_metrics': None, 'done': False, 'history': [], 'best_diagnostic_score': None,
     }
 
     def on_train_start(trainer) -> None:
@@ -158,7 +162,7 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
         if save_dir is None:
             return
         out = Path(save_dir) / 'real_selection.json'
-        payload = {k: state[k] for k in ('best_score', 'best_epoch', 'evals', 'since_best', 'history')}
+        payload = {k: state[k] for k in ('best_score', 'best_epoch', 'evals', 'since_best', 'history', 'best_diagnostic_score')}
         payload['patience_evals'] = patience
         payload['stopped_by_real_patience'] = state.get('stopped', False)
         tmp = out.with_name(f'.{out.name}.{os.getpid()}.tmp')
@@ -189,9 +193,18 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
                         os.replace(tmp, best)
                     else:
                         print(f'[RealSelection] WARNING: {last} missing; best.pt not updated', flush=True)
+            elif (state['best_score'] is None and metrics.get('eligible') is False
+                  and metrics.get('page_pool') == 'real_holdout'
+                  and metrics.get('val_test_independent') is True
+                  and (state['best_diagnostic_score'] is None or score > state['best_diagnostic_score'])):
+                # Before the first eligible model, improving recall is progress.
+                # Reset patience without promoting an ineligible checkpoint.
+                state['best_diagnostic_score'] = score
+                state['since_best'] = 0
             else:
                 state['since_best'] += 1
-            state['history'].append({'epoch': epoch, 'real_score': score, 'improved': improved})
+            state['history'].append({'epoch': epoch, 'real_score': score, 'improved': improved,
+                                     'eligible': metrics.get('eligible', True)})
             stop = patience > 0 and state['since_best'] >= patience
             if stop:
                 state['stopped'] = True
@@ -209,7 +222,7 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
 
 
 def main():
-    from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG, read_supervision
+    from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG, read_supervision, uses_role_aware_loss
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('data_yaml', type=Path)
@@ -219,6 +232,10 @@ def main():
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--optimizer', choices=('auto', 'AdamW', 'MuSGD', 'SGD'), default='MuSGD')
     parser.add_argument('--lr0', type=float, default=None, help='Initial learning rate (important for AdamW, e.g. 0.0008)')
+    parser.add_argument('--seed', type=int, default=2026, help='Training RNG seed; independent of exported dataset seed')
+    parser.add_argument('--nominal-batch', type=int, default=64, help='Ultralytics nominal batch for gradient accumulation and weight decay')
+    parser.add_argument('--lr-final-factor', type=float, default=.01, help='Final LR multiplier for cosine schedule')
+    parser.add_argument('--warmup-epochs', type=float, default=3.0)
     parser.add_argument('--fliplr', type=float, default=0.0)
     parser.add_argument('--flipud', type=float, default=0.0)
     parser.add_argument('--scale', type=float, default=0.0)
@@ -289,13 +306,15 @@ def main():
                   real_eval_blank_pages=args.real_eval_blank_pages,
                   real_eval_complete_pages=args.real_eval_complete_pages,
                   real_patience=args.real_patience,
-                  init_weights=args.weights)
+                  init_weights=args.weights, seed=args.seed, nominal_batch=args.nominal_batch,
+                  lr_final_factor=args.lr_final_factor, warmup_epochs=args.warmup_epochs)
     # Standard YOLO loss incorrectly calls missing real-device labels
     # background. Activate the actual per-class loss when sidecar says partial.
     supervision = read_supervision(args.data_yaml)
     if supervision is not None:
         config['supervision'] = ('masked_partial_real_labels'
-                                 if supervision['has_partial'] else 'complete_labels')
+                                 if supervision['has_partial'] else
+                                 'role_weighted_complete_labels' if uses_role_aware_loss(supervision) else 'complete_labels')
         config['partial_training_images'] = sum(
             len(v) < len(supervision['class_ids'])
             for v in supervision['samples'].values())
@@ -315,7 +334,7 @@ def main():
         parser.error('Install Ultralytics on your own training machine')
     model = YOLO(config['architecture'])
     ssl_trainer = None
-    if supervision is not None and supervision['has_partial']:
+    if uses_role_aware_loss(supervision):
         from blueprint_symbols.partial_supervision import build_masked_detection_trainer
         ssl_trainer = build_masked_detection_trainer(args.data_yaml, args.weights, loss_cfg=loss_cfg)
     elif args.weights:
@@ -362,7 +381,7 @@ def main():
         'epochs', 'imgsz', 'batch', 'optimizer', 'lr0', 'amp', 'device', 'workers',
         'cache', 'mosaic', 'mixup', 'close_mosaic', 'hsv_h', 'hsv_s', 'hsv_v',
         'fliplr', 'flipud', 'degrees', 'translate', 'scale', 'shear',
-        'perspective', 'patience', 'cos_lr', 'seed', 'pretrained')}
+        'perspective', 'patience', 'cos_lr', 'seed', 'pretrained', 'nbs', 'lrf', 'warmup_epochs')}
     if args.project:
         keywords['project'] = str(args.project.resolve())
     if args.name:

@@ -23,6 +23,7 @@ their numbers describe the chosen checkpoint and are not looked at every epoch.
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from datetime import datetime, timezone
 import json
 import math
@@ -345,11 +346,13 @@ class _PageMatcher:
             return self.conf >= th
         return self.conf >= float(threshold)
 
-    def score(self, keep: np.ndarray) -> dict:
+    def score(self, keep: np.ndarray, *, detail: bool = False) -> dict:
         idx = [int(i) for i in np.flatnonzero(keep)]
         free = np.ones(self.n_gt, dtype=bool)
         matched: set[int] = set()
         tp_exact = tp_wrong = 0
+        exact_classes = Counter()
+        confusion = Counter()
         if self.n_gt:
             for exact in (True, False):
                 for di in idx:
@@ -365,8 +368,12 @@ class _PageMatcher:
                     matched.add(di)
                     if exact:
                         tp_exact += 1
+                        if detail:
+                            exact_classes[self.cls[di]] += 1
                     else:
                         tp_wrong += 1
+                        if detail:
+                            confusion[(str(self.gt_cls[gi]), self.cls[di])] += 1
         fp_near = fp_off = 0
         for di in idx:
             if di in matched:
@@ -375,7 +382,7 @@ class _PageMatcher:
                 fp_near += 1
             else:
                 fp_off += 1
-        return {
+        result = {
             "gt_total": self.n_gt,
             "detections": len(idx),
             "tp_exact_class": tp_exact,
@@ -384,6 +391,12 @@ class _PageMatcher:
             "fp_off_label": fp_off,
             "fn_missed": self.n_gt - tp_exact - tp_wrong,
         }
+        if detail:
+            result["gt_by_class"] = dict(Counter(map(str, self.gt_cls)))
+            result["predicted_by_class"] = dict(Counter(self.cls[i] for i in idx))
+            result["exact_by_class"] = dict(exact_classes)
+            result["confusion"] = [(truth, pred, n) for (truth, pred), n in sorted(confusion.items())]
+        return result
 
 
 def score_complete_page(
@@ -579,8 +592,9 @@ def _score_point(records: list[dict], threshold: float, class_cutoffs: dict[str,
         pages_with_fp += int(n > 0)
         for i in np.flatnonzero(keep):
             by_class[rec["cls"][int(i)]] = by_class.get(rec["cls"][int(i)], 0) + 1
-    agg = _aggregate_complete_scores([r["matcher"].score(r["matcher"].keep(threshold, class_cutoffs))
-                                      for r in comp])
+    page_scores = [r["matcher"].score(r["matcher"].keep(threshold, class_cutoffs), detail=detail)
+                   for r in comp]
+    agg = _aggregate_complete_scores(page_scores)
     n_blank = len(blank)
     b2 = FP_SCORE_BETA * FP_SCORE_BETA
     fp_labelled = agg["detections"] - agg["tp_exact_class"]
@@ -623,6 +637,26 @@ def _score_point(records: list[dict], threshold: float, class_cutoffs: dict[str,
             fn_missed=agg["fn_missed"],
         )
         point["uncertainty"] = _uncertainty(point, documents=len({r["document_id"] for r in records}))
+        truth, predicted, exact, confusion = Counter(), Counter(by_class), Counter(), Counter()
+        for row in page_scores:
+            truth.update(row["gt_by_class"])
+            predicted.update(row["predicted_by_class"])
+            exact.update(row["exact_by_class"])
+            for actual, detected, count in row["confusion"]:
+                confusion[(actual, detected)] += count
+        point["per_class"] = {
+            c: {"truth": truth[c], "predicted": predicted[c], "tp": exact[c],
+                "fp": predicted[c] - exact[c], "fn": truth[c] - exact[c],
+                "blank_fp": by_class.get(c, 0),
+                "precision": round(exact[c] / predicted[c], 5) if predicted[c] else None,
+                "recall": round(exact[c] / truth[c], 5) if truth[c] else None}
+            for c in sorted(set(truth) | set(predicted) | set(class_cutoffs or {}))
+        }
+        point["confusion"] = [{"truth": a, "predicted": b, "count": n}
+                              for (a, b), n in sorted(confusion.items(), key=lambda x: (-x[1], x[0]))]
+        supported = [p["recall"] for p in point["per_class"].values() if p["recall"] is not None]
+        point["macro_recall"] = round(sum(supported) / len(supported), 5) if supported else None
+        point["disabled_classes"] = sorted(c for c, cutoff in (class_cutoffs or {}).items() if cutoff > 1.0)
     return point
 
 
@@ -934,6 +968,23 @@ def _norm_names(names) -> dict[int, str]:
     return {int(k): str(v) for k, v in names.items()}
 
 
+def checkpoint_selection_score(choice: dict, per_class: dict) -> tuple[float, str, int]:
+    """Rank the actual best operating point, not just a single global cutoff.
+
+    The existing per-class search enforces the same minimum recall and zero
+    blank false detections with a confidence margin. A difficult class must
+    not force every other class to use its high cutoff. Keep the global
+    point and its diagnostics separate for compatibility.
+    """
+    score = float(choice["real_score"])
+    point = per_class.get("point")
+    if choice["eligible"] and point is not None and point["blank_fp"] == 0:
+        calibrated = float(point["fp_score"])
+        if calibrated > score:
+            return calibrated, "per_class", 2
+    return score, "global", int(choice["tier"])
+
+
 def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: int = 512,
                        overlap: int = 192, batch_size: int = 8, device=None,
                        margin: float = DEFAULT_BLANK_MARGIN,
@@ -949,6 +1000,7 @@ def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: i
                           overlap=overlap, batch_size=batch_size, device=device)
     choice = choose_operating_point(records, margin=margin, min_recall=min_recall)
     per_class = per_class_cutoffs(records, margin=margin, min_recall=min_recall)
+    real_score, score_source, score_tier = checkpoint_selection_score(choice, per_class)
     chosen = choice["chosen"]
     threshold = chosen["threshold"] if choice["eligible"] else None
     class_ok = choice["eligible"] and per_class["base"] is not None
@@ -1004,7 +1056,10 @@ def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: i
         "test": {"role": "test", "used_for_selection": False, "evaluated": False},
         "cross_document": {"role": "cross_document", "used_for_selection": False, "evaluated": False},
         "stress": None,
-        "real_score": choice["real_score"],
+        "global_real_score": choice["real_score"],
+        "checkpoint_score_source": score_source,
+        "checkpoint_selection_tier": score_tier,
+        "real_score": real_score,
     }
     state = {"records": {"selection": records}, "names": norm_names, "class_set": class_set,
              "threshold": chosen["threshold"], "class_base": per_class["base"],
@@ -1250,7 +1305,7 @@ def build_real_eval_callback(
                 f" | CROSS-DOC {_fmt_set(metrics.get('cross_document'))}"
                 + (f" | STRESS worst blankFP@chosen={stress.get('worst_blank_fp_at_chosen')} ({stress.get('worst_variant')})"
                    if stress else "")
-                + f" score={metrics['real_score']:.4f}{' *BEST_REAL*' if improved else ''}"
+                + f" score={metrics['real_score']:.4f} ({metrics['checkpoint_score_source']}){' *BEST_REAL*' if improved else ''}"
                 + (f" [not saved: {metrics['ineligible_reason']}]" if not metrics["eligible"] else ""),
                 flush=True,
             )

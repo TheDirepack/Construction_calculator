@@ -220,3 +220,26 @@ def test_default_pretraining_batch14_uses_full_optimizer_steps():
         argparse.Namespace(batch=14)
     )) == (2, 7)
     assert 8190 % 14 == 0
+
+
+def test_ssl_tensor_statistics_match_float_statistics_and_updates():
+    from blueprint_symbols.ssl_pretrain import BlueprintSSLLoss
+
+    torch.manual_seed(21)
+    x = torch.rand(4, 3, 16, 16)
+    y = torch.rand(4, 3, 16, 16)
+    mask = torch.zeros(4, 1, 16, 16)
+    model = torch.nn.Sequential(torch.nn.Conv2d(3, 3, 1), torch.nn.Sigmoid())
+    reference = deepcopy(model)
+    reports = []
+    for net, tensor_stats in ((model, True), (reference, False)):
+        opt = torch.optim.SGD(net.parameters(), lr=.001)
+        criterion = BlueprintSSLLoss(tensor_stats=tensor_stats)
+        report = accumulated_training_update(
+            net, criterion, opt, torch.amp.GradScaler("cpu", enabled=False),
+            [(x[:2], y[:2], mask[:2]), (x[2:], y[2:], mask[2:])],
+            device=torch.device("cpu"), effective_batch=4)
+        reports.append(report)
+    for k in reports[0]:
+        assert reports[0][k] == pytest.approx(reports[1][k], abs=1e-6)
+    assert all(torch.equal(a, b) for a, b in zip(model.parameters(), reference.parameters()))

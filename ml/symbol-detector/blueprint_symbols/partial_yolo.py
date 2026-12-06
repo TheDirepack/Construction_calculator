@@ -191,13 +191,36 @@ class PositiveAwareBCE(nn.Module):
         if self.hard_neg_tile_cap > 0:
             # Per-tile normalization: a tile's mean hard modulation may be at
             # most hard_neg_tile_cap; hotter tiles are scaled down as a whole.
-            n_hard = hard_f.sum(dim=(1, 2))
-            mod_sum = (modulation * hard_f).sum(dim=(1, 2))
-            scale = (self.hard_neg_tile_cap * n_hard / mod_sum.clamp(min=1e-6)).clamp(max=1.0)
+            # Many catalog classes or hot anchors can overflow half-precision
+            # reductions even when every individual weight is finite.
+            reduce_dtype = torch.float32 if logits.dtype in (torch.float16, torch.bfloat16) else logits.dtype
+            n_hard = hard_f.sum(dim=(1, 2), dtype=reduce_dtype)
+            mod_sum = (modulation * hard_f).sum(dim=(1, 2), dtype=reduce_dtype)
+            scale = (self.hard_neg_tile_cap * n_hard / mod_sum.clamp(min=1e-6)).clamp(max=1.0).to(logits.dtype)
         else:
             scale = torch.ones_like(role_w)
         extra = (role_w * scale)[:, None, None] * modulation * hard_f
         return weights + extra
+
+
+def near_gt_anchors(anchor_xy: torch.Tensor, boxes: torch.Tensor, *, chunk_size: int = 16) -> torch.Tensor:
+    """Compute the exact near-GT anchor mask without a large B x M x A temporary."""
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    result = torch.zeros((boxes.shape[0], anchor_xy.shape[0]), dtype=torch.bool,
+                         device=boxes.device)
+    ax = anchor_xy[:, 0].view(1, 1, -1)
+    ay = anchor_xy[:, 1].view(1, 1, -1)
+    for gt in boxes.split(chunk_size, dim=1):
+        bw = (gt[..., 2] - gt[..., 0]).clamp(min=0.0)
+        bh = (gt[..., 3] - gt[..., 1]).clamp(min=0.0)
+        valid = (bw > 0) & (bh > 0)
+        margin = torch.maximum(0.25 * torch.maximum(bw, bh), torch.full_like(bw, 12.0))
+        gx0, gy0 = (gt[..., 0] - margin).unsqueeze(-1), (gt[..., 1] - margin).unsqueeze(-1)
+        gx1, gy1 = (gt[..., 2] + margin).unsqueeze(-1), (gt[..., 3] + margin).unsqueeze(-1)
+        inside = valid.unsqueeze(-1) & (ax >= gx0) & (ax <= gx1) & (ay >= gy0) & (ay <= gy1)
+        result |= inside.any(dim=1)
+    return result
 
 
 class PartialDetectionLoss(v8DetectionLoss):
@@ -224,18 +247,7 @@ class PartialDetectionLoss(v8DetectionLoss):
         _, gt_bboxes = targets.split((1, 4), 2)  # (B, M, 4) xyxy pixels
         if gt_bboxes.shape[1] == 0:
             return torch.zeros((batch_size, num_anchors), dtype=torch.bool, device=self.device)
-        bw = (gt_bboxes[..., 2] - gt_bboxes[..., 0]).clamp(min=0.0)
-        bh = (gt_bboxes[..., 3] - gt_bboxes[..., 1]).clamp(min=0.0)
-        valid = (bw > 0) & (bh > 0)
-        margin = torch.maximum(0.25 * torch.maximum(bw, bh), torch.full_like(bw, 12.0))
-        gx0 = (gt_bboxes[..., 0] - margin).unsqueeze(-1)
-        gy0 = (gt_bboxes[..., 1] - margin).unsqueeze(-1)
-        gx1 = (gt_bboxes[..., 2] + margin).unsqueeze(-1)
-        gy1 = (gt_bboxes[..., 3] + margin).unsqueeze(-1)
-        ax = anchor_xy[:, 0].view(1, 1, -1)
-        ay = anchor_xy[:, 1].view(1, 1, -1)
-        inside = valid.unsqueeze(-1) & (ax >= gx0) & (ax <= gx1) & (ay >= gy0) & (ay <= gy1)
-        return inside.any(dim=1)
+        return near_gt_anchors(anchor_xy, gt_bboxes)
 
     def loss(self, preds, batch):
         coverage = batch.get('verified_class_mask')

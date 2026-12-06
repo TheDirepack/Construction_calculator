@@ -1094,7 +1094,8 @@ class BlueprintSSLLoss(nn.Module):
     a stable fraction regardless of how sparse the drawing is.
     """
 
-    def __init__(self, mask_weight: float = 2.5, ink_weight: float = 2.0, edge_weight: float = 0.5) -> None:
+    def __init__(self, mask_weight: float = 2.5, ink_weight: float = 2.0, edge_weight: float = 0.5,
+                 *, tensor_stats: bool = False) -> None:
         super().__init__()
         if mask_weight < 0 or ink_weight <= 0 or edge_weight < 0:
             raise ValueError("SSL loss weights must be nonnegative (ink_weight > 0)")
@@ -1102,6 +1103,7 @@ class BlueprintSSLLoss(nn.Module):
         # Ratio between mean ink error and mean paper error (2 = 2:1).
         self.ink_weight = float(ink_weight)
         self.edge_weight = float(edge_weight)
+        self.tensor_stats = bool(tensor_stats)
         kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]).view(1, 1, 3, 3)
         ky = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]]).view(1, 1, 3, 3)
         self.register_buffer('kx', kx)
@@ -1118,7 +1120,7 @@ class BlueprintSSLLoss(nn.Module):
         pred: torch.Tensor,
         target: torch.Tensor,
         mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
         # Weight masked regions without allowing empty paper to drown out
         # the few real symbol strokes. Keep channel-sum error to preserve the
         # previous L1 scale relative to the Sobel edge term.
@@ -1146,12 +1148,11 @@ class BlueprintSSLLoss(nn.Module):
         edge_l1 = ((px - tx).abs() + (py - ty).abs()).mean()
 
         loss = weighted_l1 + self.edge_weight * edge_l1
-        stats = {
-            'loss': float(loss.detach().item()),
-            'l1': float(weighted_l1.detach().item()),
-            'edge': float(edge_l1.detach().item()),
-        }
-        return loss, stats
+        metrics = (loss.detach(), weighted_l1.detach(), edge_l1.detach())
+        # The training loop aggregates on device until the optimizer update.
+        # Keep the original float reporting API for callers outside training.
+        values = metrics if self.tensor_stats else torch.stack(metrics).cpu().tolist()
+        return loss, dict(zip(('loss', 'l1', 'edge'), values))
 
 
 def group_is_holdout(group_id: str, val_fraction: float = 0.10, seed: str = 'bps-ssl-v1') -> bool:
