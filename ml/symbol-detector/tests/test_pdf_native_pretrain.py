@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 fitz = pytest.importorskip("fitz")
+pytest.importorskip("torch")
 
 from blueprint_symbols.pdf_crop import PdfCropSampler
 from blueprint_symbols.ssl_pretrain import (BlueprintSSLDataset, group_is_holdout,

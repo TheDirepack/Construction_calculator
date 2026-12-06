@@ -32,7 +32,8 @@ def predict_split(model, manifest: dict, *, split: str, scales: tuple[float,...]
         record=load_training_page(source)
         if record.get('project_family_id') not in manifest['split_groups'][split]:
             raise ValueError(f'group does not match held-out partition: {source}')
-        if not set(manifest['class_ids']).issubset(set(record.get('exhaustive_families',[]))):
+        is_verified_blank=record.get('verified_no_symbols') is True and not record.get('instances')
+        if not is_verified_blank and not set(manifest['class_ids']).issubset(set(record.get('exhaustive_families',[]))):
             raise ValueError(f'held-out source missing complete target class annotations: {source}')
         image_path=(source.parent/record['image_path']).resolve()
         image=cv2.imread(str(image_path),cv2.IMREAD_COLOR)

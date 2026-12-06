@@ -532,6 +532,7 @@ class BlueprintSSLDataset(Dataset):
         deterministic_eval: bool = False,
         crop_reuse_views: int = 4,
         crop_bank_size: int = 32,
+        batch_interleave: int = 1,
         fresh_crop_probability: float = 0.20,
         neca_dir: str | Path | None = None,
         max_symbols: int = 16,
@@ -553,6 +554,7 @@ class BlueprintSSLDataset(Dataset):
         extra_glyphs: list | None = None,
         library_symbol_share: float = 0.5,
         page_hash_cache: str | Path | None = None,
+        claim_page_ownership: bool = True,
     ) -> None:
         super().__init__()
         self.size = int(size)
@@ -571,6 +573,13 @@ class BlueprintSSLDataset(Dataset):
             raise ValueError("fresh_crop_probability must be in [0,1]")
         self.crop_reuse_views = int(crop_reuse_views)
         self.crop_bank_size = int(crop_bank_size)
+        # Views of one source burst are emitted `batch_interleave` items
+        # apart, so a physical batch of that many samples is composed of that
+        # many *distinct* source crops (BatchNorm statistics) instead of
+        # `batch_interleave` views of a single drawing.
+        if not 1 <= batch_interleave <= 4096:
+            raise ValueError("invalid batch interleave")
+        self.batch_interleave = int(batch_interleave)
         self.fresh_crop_probability = float(fresh_crop_probability)
         if not 0 <= symbol_augment_probability <= 1 or not 0 <= clean_fraction <= 1 or not 0 <= labeled_focus_probability <= 1:
             raise ValueError("invalid SSL sampling probabilities")
@@ -596,6 +605,7 @@ class BlueprintSSLDataset(Dataset):
             raise ValueError("include_pre_page_preview requires return_metadata")
         # Exact duplicate PDF pages train once (page_hash_cache.PageHashCache).
         self._page_hashes = None
+        self._claim_page_ownership = bool(claim_page_ownership)
         if page_hash_cache is not None:
             from .page_hash_cache import PageHashCache
             self._page_hashes = PageHashCache(page_hash_cache)
@@ -650,9 +660,10 @@ class BlueprintSSLDataset(Dataset):
         self._pdf_sampler = None
         self._source_burst = self.crop_reuse_views
         self._source_plan: np.ndarray | None = None
+        self._view_plan: np.ndarray | None = None
         self.set_epoch(0)
 
-    def _build_source_plan(self, epoch: int) -> np.ndarray:
+    def _build_source_plan(self, epoch: int) -> tuple[np.ndarray, np.ndarray]:
         """Arrange consecutive *views* of a shared base crop.
 
         Each burst uses one source page and crop-bank slot. PDF views keep
@@ -661,6 +672,13 @@ class BlueprintSSLDataset(Dataset):
         remain independent; raster scans use exact replayed source pixels.
         Small stable per-page banks get revisited across epochs; an optional
         fresh-site fraction prevents limited-bank spatial overfitting.
+
+        Emission order: bursts are handled in blocks of ``batch_interleave``
+        and, inside a block, all views of one burst are emitted before the
+        next burst of the block. A physical batch of ``batch_interleave``
+        samples therefore spans ``batch_interleave`` distinct source crops,
+        which is what BatchNorm statistics need, while the views of one burst
+        stay close together for the worker-local raster/crop caches.
         """
         rng = np.random.default_rng(
             np.random.SeedSequence([self.seed, epoch, 0x5A2CE])
@@ -668,10 +686,13 @@ class BlueprintSSLDataset(Dataset):
         count = self.items_per_epoch
         # columns: bucket, project group, page/image, crop slot
         plan = np.zeros((count, 4), dtype=np.int32)
+        # Which view of its source burst each item is (PDF DPI scale index).
+        view_plan = np.zeros((count,), dtype=np.int32)
         cursors: dict[tuple[int, int], int] = {}
         permutations: dict[tuple[int, int], np.ndarray] = {}
         page_visits: dict[tuple[int, int, int], int] = {}
-        for offset in range(0, count, self._source_burst):
+        bursts: list[tuple[int, int, int, int]] = []
+        for burst in range((count + self._source_burst - 1) // self._source_burst):
             b = int(rng.choice(len(self.bucket_names), p=self.bucket_probs))
             name = self.bucket_names[b]
             g = int(rng.choice(len(self.bucket_groups[name]),
@@ -693,15 +714,29 @@ class BlueprintSSLDataset(Dataset):
             page_visits[visit_key] = visit + 1
             if rng.random() < self.fresh_crop_probability:
                 # Fresh view is a new location outside the stable bank.
-                slot = -1 - offset
+                slot = -1 - burst
             else:
                 page_id = f"{self.seed}/{b}/{g}/{idx}"
                 start = int.from_bytes(
                     hashlib.sha256(page_id.encode()).digest()[:4], "big"
                 ) % self.crop_bank_size
                 slot = (start + epoch + visit) % self.crop_bank_size
-            plan[offset:min(count, offset + self._source_burst)] = (b, g, idx, slot)
-        return plan
+            bursts.append((b, g, idx, slot))
+
+        interleave = self.batch_interleave
+        # Emission positions are strictly increasing and dense from zero, so
+        # the final (possibly partial) burst block simply loses its overflow.
+        for block_start in range(0, len(bursts), interleave):
+            block = bursts[block_start:block_start + interleave]
+            for view in range(self._source_burst):
+                for slot_index, (b, g, idx, slot) in enumerate(block):
+                    position = (block_start * self._source_burst
+                                + view * len(block) + slot_index)
+                    if position >= count:
+                        break
+                    plan[position] = (b, g, idx, slot)
+                    view_plan[position] = view
+        return plan, view_plan
 
     def _base_crop_seed(self, source: str, page: int, slot: int,
                         epoch: int) -> int:
@@ -714,7 +749,7 @@ class BlueprintSSLDataset(Dataset):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
-        self._source_plan = self._build_source_plan(
+        self._source_plan, self._view_plan = self._build_source_plan(
             0 if self.deterministic_eval else self.epoch
         )
 
@@ -746,7 +781,10 @@ class BlueprintSSLDataset(Dataset):
             if not (isinstance(entry, dict) and "pdf_page_index" in entry):
                 return entry, skipped
             try:
-                duplicate = self._page_hashes.is_duplicate(entry["source_pdf"], entry["pdf_page_index"])
+                duplicate = self._page_hashes.is_duplicate(
+                    entry["source_pdf"], entry["pdf_page_index"],
+                    claim=self._claim_page_ownership,
+                )
             except Exception:           # unreadable page or busy cache: never block training
                 duplicate = False
             if not duplicate:
@@ -763,6 +801,9 @@ class BlueprintSSLDataset(Dataset):
         path = ""
         b_idx = 0
         crop_slot = -1 - index
+        view = index % self.crop_reuse_views
+        if self._view_plan is not None:
+            view = int(self._view_plan[index])
         duplicates_skipped = 0
         for attempt in range(8):
             if attempt == 0 and self._source_plan is not None:
@@ -804,7 +845,7 @@ class BlueprintSSLDataset(Dataset):
                         entry, self.size, crop_rng, crop_seed=crop_seed,
                         crop_slot=crop_slot if crop_slot >= 0 else None,
                         bank_size=self.crop_bank_size if crop_slot >= 0 else None,
-                        dpi_variant=index % self.crop_reuse_views,
+                        dpi_variant=view,
                         dpi_variants=self.crop_reuse_views,
                         dpi_epoch=ep,
                     )
@@ -1095,11 +1136,20 @@ class BlueprintSSLLoss(nn.Module):
     """
 
     def __init__(self, mask_weight: float = 2.5, ink_weight: float = 2.0, edge_weight: float = 0.5,
-                 *, tensor_stats: bool = False) -> None:
+                 *, min_ink_fraction: float = 5e-4, tensor_stats: bool = False) -> None:
         super().__init__()
         if mask_weight < 0 or ink_weight <= 0 or edge_weight < 0:
             raise ValueError("SSL loss weights must be nonnegative (ink_weight > 0)")
+        if not 0.0 <= min_ink_fraction <= 0.25:
+            raise ValueError("min_ink_fraction must be in [0, 0.25]")
         self.mask_weight = float(mask_weight)
+        # A handful of stray dark pixels (specks, sensor noise, a dust fleck on
+        # a scanned blank margin) must not be able to claim the ink_weight
+        # share of an entire crop. Below this fraction of the crop the ink
+        # denominator is floored, so such a crop is reconstructed as paper.
+        # Real blueprint crops carry >= 1.5% ink (see sample_random_crop), so
+        # this floor never touches a drawing, only near-empty margins.
+        self.min_ink_fraction = float(min_ink_fraction)
         # Ratio between mean ink error and mean paper error (2 = 2:1).
         self.ink_weight = float(ink_weight)
         self.edge_weight = float(edge_weight)
@@ -1134,7 +1184,10 @@ class BlueprintSSLLoss(nn.Module):
         axes = (1, 2, 3)
         ink_den = ink_mass.sum(dim=axes)
         paper_den = paper_mass.sum(dim=axes)
-        ink_l1 = (pixel_l1 * ink_mass).sum(dim=axes) / ink_den.clamp_min(1.0)
+        # Floor the ink denominator so ultra-sparse ink (a few stray pixels)
+        # cannot capture the whole ink share of the crop loss.
+        ink_floor = max(1.0, self.min_ink_fraction * float(np.prod(ink.shape[2:])))
+        ink_l1 = (pixel_l1 * ink_mass).sum(dim=axes) / ink_den.clamp_min(ink_floor)
         paper_l1 = (pixel_l1 * paper_mass).sum(dim=axes) / paper_den.clamp_min(1.0)
         ink_share = self.ink_weight / (1.0 + self.ink_weight)
         balanced_l1 = ink_share * ink_l1 + (1.0 - ink_share) * paper_l1

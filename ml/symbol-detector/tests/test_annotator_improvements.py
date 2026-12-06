@@ -9,6 +9,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+pytest.importorskip("PIL")
 from PIL import Image
 
 from annotator.model import Instance, RotatedBox, Sheet

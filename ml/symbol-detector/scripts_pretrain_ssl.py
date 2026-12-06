@@ -29,7 +29,7 @@ import time
 from contextlib import nullcontext
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import torch
@@ -112,6 +112,27 @@ def assert_ssl_partition_isolation(train_manifest: dict, val_manifest: dict) -> 
             "SSL train/validation source isolation violation: "
             f"groups={sorted(group_overlap)[:8]}, paths={sorted(path_overlap)[:8]}"
         )
+
+
+def _normalize_bucket_weights(buckets: dict[str, dict[str, Any]]) -> dict[str, float]:
+    """Scale bucket weights to sum to 1 and report the resulting shares.
+
+    Bucket weights are declared as *shares* of the epoch ("real_pdf_pages:
+    0.62" means 62% of samples). Left unnormalized, adding one more bucket
+    silently re-scales every other bucket's share (0.62 of a 1.61-weight mix
+    is 38% of the samples, not 62%), so the declared number stops describing
+    the data the model actually sees. Normalizing here keeps the manifest
+    self-describing and keeps ``BlueprintSSLDataset``'s own normalization a
+    no-op.
+    """
+    if not buckets:
+        return {}
+    total = sum(float(info.get("weight", 1.0)) for info in buckets.values())
+    if not math.isfinite(total) or total <= 0:
+        raise ValueError("SSL bucket weights must sum to a positive finite value")
+    for info in buckets.values():
+        info["weight"] = float(info.get("weight", 1.0)) / total
+    return {name: float(info["weight"]) for name, info in buckets.items()}
 
 
 def build_pretrain_manifests(
@@ -482,6 +503,8 @@ def build_pretrain_manifests(
     audit['excluded_counts'] = dict(audit['excluded_counts'])
     audit['included_counts'] = dict(audit['included_counts'])
     audit['val_monitor_counts'] = dict(audit['val_monitor_counts'])
+    audit['train_bucket_probabilities'] = _normalize_bucket_weights(train_buckets)
+    audit['val_bucket_probabilities'] = _normalize_bucket_weights(val_buckets)
     audit['total_train_images'] = sum(audit['included_counts'].values())
     audit['total_train_groups'] = sum(len(b['groups']) for b in train_buckets.values())
     audit['total_val_monitor_images'] = sum(audit['val_monitor_counts'].values())
@@ -574,7 +597,7 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     # optimizer state must not be resumed across objective revisions.
     conf["ssl_objective"] = "ink-paper-balanced-v2"
     conf["training_step_policy"] = "effective_batch_gradient_accumulation_v1"
-    conf["source_sampling_policy"] = "replayed_spatial_crop_bank_cycling_v3"
+    conf["source_sampling_policy"] = "replayed_spatial_crop_bank_cycling_v4_interleaved_bursts"
     conf["native_pdf_rendering"] = "random_100_to_400_per_view_per_epoch_fixed_source_anchor_v6"
     conf["neca_composition_policy"] = "standalone_figure_variants_v2"
     conf["synthetic_placement_policy"] = "contextual_class_mount_odds_v1"
@@ -830,6 +853,84 @@ def ssl_checkpoint_monitor(train_loss: float, val_loss: float, *, has_validation
     return value if math.isfinite(value) else float('inf')
 
 
+def build_ssl_lr_lambda(epochs: int, warmup_epochs: int | None = None) -> tuple[Callable[[int], float], int]:
+    """Linear warmup into a cosine decay, as a ``LambdaLR`` factory.
+
+    ``lr_lambda(0)`` is the factor applied to the *first* epoch's optimizer
+    steps (LambdaLR seeds epoch 0 at construction), so warmup really starts at
+    ``1 / warmup_epochs`` of the peak instead of jumping straight to it.
+    """
+    if epochs < 1:
+        raise ValueError("epochs must be >= 1")
+    if warmup_epochs is None:
+        warmup_epochs = min(3, max(1, epochs // 15))
+    warmup_epochs = int(warmup_epochs)
+    if not 1 <= warmup_epochs <= epochs:
+        raise ValueError("warmup epochs must fit inside the schedule")
+
+    def lr_lambda(ep: int) -> float:
+        if ep < warmup_epochs:
+            return float(ep + 1) / float(warmup_epochs)
+        prog = (ep - warmup_epochs) / max(1, epochs - warmup_epochs)
+        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    return lr_lambda, warmup_epochs
+
+
+def build_ssl_dataloaders(train_ds, val_ds, args: argparse.Namespace, microbatch: int):
+    """Build the SSL train/val loaders.
+
+    ``shuffle=False`` is deliberate: the dataset preplans the epoch's source
+    *bursts*, and shuffling here would scatter each burst's views across the
+    whole epoch. Batch diversity comes from ``batch_interleave`` on the
+    dataset instead, which spreads one burst's views across the epoch while
+    keeping every physical batch made of distinct source crops.
+    ``persistent_workers`` keeps the worker-local raster/crop caches alive
+    across epochs instead of re-reading every source image each epoch.
+    """
+    workers = int(getattr(args, "workers", 0))
+    persistent = workers > 0
+    common = {
+        "batch_size": microbatch,
+        "shuffle": False,
+        "pin_memory": bool(getattr(args, "pin_memory", True)),
+        "worker_init_fn": _worker_init,
+        "persistent_workers": persistent,
+    }
+    train_loader = DataLoader(train_ds, num_workers=workers, drop_last=True, **common)
+    val_loader = (
+        DataLoader(val_ds, num_workers=min(2, workers), drop_last=False, **common)
+        if val_ds is not None else None
+    )
+    return train_loader, val_loader
+
+
+def evaluate_ssl_model(model, criterion, loader, *, device: torch.device) -> dict[str, float]:
+    """Read-only validation pass: no gradients, no weight updates, no BN drift."""
+    model.eval()
+    totals = {"loss": 0.0, "l1": 0.0, "edge": 0.0}
+    items = 0
+    context = torch.inference_mode()
+    with context:
+        for deg, clean, mask in loader:
+            deg, clean, mask = batch_to_device(deg, clean, mask, device,
+                                               non_blocking=device.type == "cuda")
+            autocast = (torch.amp.autocast("cuda", dtype=torch.float16)
+                        if device.type == "cuda" else nullcontext())
+            with autocast:
+                pred = model(deg)
+                _, stats = criterion(pred, clean, mask)
+            count = int(deg.shape[0])
+            for key in totals:
+                value = stats[key]
+                totals[key] += (value.detach() if isinstance(value, torch.Tensor)
+                                else float(value)) * count
+            items += count
+    if not items:
+        return {"loss": float("nan"), "l1": float("nan"), "edge": float("nan")}
+    return {key: value / items for key, value in totals.items()}
+
+
 def train(args: argparse.Namespace) -> None:
     validate_pretrain_settings(args)
     out_dir: Path = args.out.resolve()
@@ -928,30 +1029,29 @@ def train(args: argparse.Namespace) -> None:
         'library_symbol_share': getattr(args, 'library_symbol_share', 0.5),
         'page_hash_cache': page_hash_cache,
     }
-    train_ds = BlueprintSSLDataset(
-        train_manifest, size=args.imgsz, items_per_epoch=args.items_per_epoch,
-        seed=args.seed, uint8_output=True,
-        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **data_opts,
-    )
-    val_ds = BlueprintSSLDataset(
-        val_manifest, size=args.imgsz, items_per_epoch=args.val_items,
-        seed=args.seed + 9999, deterministic_eval=True, uint8_output=True,
-        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **data_opts,
-    ) if val_manifest['buckets'] else None
-
     microbatch, accumulate = resolve_batch_plan(
         args.batch, configured_microbatch(args)
     )
-    train_loader = DataLoader(
-        # Epoch-specific randomized source pairs are preplanned inside the
-        # dataset. Shuffling here would destroy consecutive PDF cache hits.
-        train_ds, batch_size=microbatch, shuffle=False, num_workers=args.workers,
-        pin_memory=True, drop_last=True, worker_init_fn=_worker_init,
+    # Views of one source burst are spread `microbatch` items apart so every
+    # physical batch is composed of `microbatch` distinct source crops: a
+    # contiguous 4-view burst would leave BatchNorm statistics computed over
+    # near-identical images (an effective batch of one drawing).
+    train_opts = {**data_opts, 'batch_interleave': microbatch}
+    train_ds = BlueprintSSLDataset(
+        train_manifest, size=args.imgsz, items_per_epoch=args.items_per_epoch,
+        seed=args.seed, uint8_output=True,
+        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **train_opts,
     )
-    val_loader = DataLoader(
-        val_ds, batch_size=microbatch, shuffle=False, num_workers=min(2, args.workers),
-        pin_memory=True, drop_last=False, worker_init_fn=_worker_init,
-    ) if val_ds is not None else None
+    # The validation monitor is read-only: it must never claim a page's
+    # fingerprint as a training owner in the shared cache.
+    val_ds = BlueprintSSLDataset(
+        val_manifest, size=args.imgsz, items_per_epoch=args.val_items,
+        seed=args.seed + 9999, deterministic_eval=True, uint8_output=True,
+        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache',
+        batch_interleave=microbatch, claim_page_ownership=False, **data_opts,
+    ) if val_manifest['buckets'] else None
+
+    train_loader, val_loader = build_ssl_dataloaders(train_ds, val_ds, args, microbatch)
 
     model = Yolo26P2SSLModel('yolo26n-p2.yaml', imgsz=args.imgsz).to(device)
     # Detect is never called during SSL reconstruction. Do not optimize its
@@ -966,14 +1066,7 @@ def train(args: argparse.Namespace) -> None:
     criterion = BlueprintSSLLoss(tensor_stats=True).to(device)
     optimizer = build_ssl_optimizer(model, args.optimizer, lr=args.lr)
 
-    warmup_epochs = min(3, max(1, args.epochs // 15))
-
-    def lr_lambda(ep: int) -> float:
-        if ep < warmup_epochs:
-            return float(ep + 1) / float(warmup_epochs)
-        prog = (ep - warmup_epochs) / max(1, args.epochs - warmup_epochs)
-        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
-
+    lr_lambda, warmup_epochs = build_ssl_lr_lambda(args.epochs)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     scaler = torch.amp.GradScaler('cuda')
 
@@ -1065,22 +1158,8 @@ def train(args: argparse.Namespace) -> None:
         # Read-only validation monitor (no gradients, no weight updates)
         val_loss = val_l1 = val_edge = float('nan')
         if val_loader is not None:
-            model.eval()
-            vl = vl1 = ve = 0.0
-            vitems = 0
-            with torch.inference_mode():
-                for deg, clean, mask in val_loader:
-                    deg, clean, mask = batch_to_device(deg, clean, mask, device)
-                    with torch.amp.autocast('cuda', dtype=torch.float16):
-                        pred = model(deg)
-                        _, vstats = criterion(pred, clean, mask)
-                    count = int(deg.shape[0])
-                    vl += vstats['loss'] * count
-                    vl1 += vstats['l1'] * count
-                    ve += vstats['edge'] * count
-                    vitems += count
-            if vitems:
-                val_loss, val_l1, val_edge = torch.stack((vl, vl1, ve)).div(vitems).cpu().tolist()
+            val_stats = evaluate_ssl_model(model, criterion, val_loader, device=device)
+            val_loss, val_l1, val_edge = val_stats['loss'], val_stats['l1'], val_stats['edge']
 
         dt = time.time() - t0
         monitor = ssl_checkpoint_monitor(tr_loss / max(1, steps), val_loss,

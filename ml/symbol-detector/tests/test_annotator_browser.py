@@ -17,6 +17,7 @@ import pytest
 
 fitz = pytest.importorskip("fitz")
 playwright = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("PIL")
 
 from annotator import document_labels  # noqa: E402
 from annotator.web import LabelingSession, make_handler

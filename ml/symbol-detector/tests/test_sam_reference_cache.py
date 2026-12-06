@@ -4,7 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from blueprint_symbols.reference_quality import reference_quality_reason
 from blueprint_symbols.neca_prompt_catalog import SamNecaPrompt, load_neca_sam_prompts
@@ -27,6 +28,7 @@ def test_reference_quality_rejects_blank_and_filled():
 
 
 def test_reference_render_cache_reuses_svg_without_rendering(tmp_path):
+    pytest.importorskip("cairosvg")
     svg = tmp_path / 'symbol.svg'
     svg.write_text(
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'

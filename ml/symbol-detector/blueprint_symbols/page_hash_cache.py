@@ -14,6 +14,7 @@ One SQLite file, shared by all DataLoader workers, runs and scripts.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from collections import OrderedDict
@@ -26,6 +27,7 @@ class PageHashCache:
     def __init__(self, path: str | Path):
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._pid = os.getpid()
         self._local = threading.local()
         self._docs: OrderedDict[str, object] = OrderedDict()
         with self._db() as db:
@@ -35,22 +37,34 @@ class PageHashCache:
             db.execute("CREATE TABLE IF NOT EXISTS owners (hash TEXT PRIMARY KEY, pdf TEXT, "
                        "page INTEGER, role TEXT)")
 
-    # Connections cannot cross fork(); each worker process opens its own.
+    # Connections cannot cross fork() or spawn(); each worker process opens its own.
     def __getstate__(self):
         return {"path": self.path}
 
     def __setstate__(self, state):
         self.__init__(state["path"])
 
+    def _ensure_process_local(self) -> int:
+        """Discard inherited SQLite/PyMuPDF handles after fork() without closing parent fds."""
+        pid = os.getpid()
+        if pid != self._pid:
+            self._local = threading.local()
+            self._docs = OrderedDict()
+            self._pid = pid
+        return pid
+
     def _db(self) -> sqlite3.Connection:
-        db = getattr(self._local, "db", None)
-        if db is None:
+        pid = self._ensure_process_local()
+        entry = getattr(self._local, "db", None)
+        if entry is None or entry[0] != pid:
             db = sqlite3.connect(self.path, timeout=60, isolation_level=None)
-            self._local.db = db
-        return db
+            self._local.db = (pid, db)
+            return db
+        return entry[1]
 
     def _doc(self, pdf: str):
         import pymupdf
+        self._ensure_process_local()
         doc = self._docs.get(pdf)
         if doc is None:
             doc = pymupdf.open(pdf)
@@ -83,26 +97,35 @@ class PageHashCache:
         db = self._db()
         for pdf in pdfs:
             try:
-                count = pymupdf.open(pdf).page_count
+                with pymupdf.open(pdf) as doc:
+                    count = doc.page_count
             except Exception:
                 continue
+            resolved = str(Path(pdf).resolve())
             for page in range(count):
                 try:
                     digest = self.page_hash(pdf, page)
                 except Exception:
                     continue
                 db.execute("INSERT OR REPLACE INTO owners VALUES (?, ?, ?, ?)",
-                           (digest, str(Path(pdf).resolve()), page, EVALUATION))
+                           (digest, resolved, page, EVALUATION))
                 claimed += 1
         return claimed
 
-    def is_duplicate(self, pdf: str | Path, page: int) -> bool:
+    def is_duplicate(self, pdf: str | Path, page: int, *, claim: bool = True) -> bool:
         """Whether another page (any PDF) already owns this page's content,
-        or an evaluation page has the same content."""
+        or an evaluation page has the same content.
+
+        ``claim=False`` answers without registering this page as the owner of
+        its content: read-only consumers (a validation monitor, an offline
+        audit) must not silently take ownership of a drawing away from the
+        training set that will actually see it.
+        """
         pdf = str(Path(pdf).resolve())
         digest = self.page_hash(pdf, page)
         db = self._db()
-        db.execute("INSERT OR IGNORE INTO owners VALUES (?, ?, ?, 'train')", (digest, pdf, int(page)))
+        if claim:
+            db.execute("INSERT OR IGNORE INTO owners VALUES (?, ?, ?, 'train')", (digest, pdf, int(page)))
         owner_pdf, owner_page, role = db.execute(
             "SELECT pdf, page, role FROM owners WHERE hash=?", (digest,)).fetchone()
         if role == EVALUATION:

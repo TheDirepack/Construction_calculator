@@ -3,3 +3,4 @@
 ezdxf
 cairosvg
 pymupdf
+Pillow

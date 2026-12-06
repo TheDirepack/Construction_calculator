@@ -10,6 +10,7 @@ from http.server import ThreadingHTTPServer
 import pytest
 
 fitz = pytest.importorskip("fitz")
+pytest.importorskip("PIL")
 from annotator import document_labels  # noqa: E402
 from annotator import agent_api
 from annotator.web import LabelingError, LabelingSession, RevisionConflict, make_handler

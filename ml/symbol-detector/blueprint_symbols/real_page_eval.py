@@ -1206,16 +1206,41 @@ def build_real_eval_callback(
     if margin < 0 or not 0 <= min_recall <= 1 or stress_every < 0 or report_every < 0:
         raise ValueError("margin >= 0, 0 <= min_recall <= 1, stress_every >= 0, report_every >= 0")
     manifest_path = Path(manifest_path).resolve()
-    state = {"best_score": None, "evaluations": 0, "selected": None}
+    state = {"best_score": None, "evaluations": 0, "selected": None, "done": False, "seen_epochs": set()}
 
     def on_fit_epoch_end(trainer) -> None:
         import torch
 
+        if state["done"]:
+            return
         epoch_0 = int(getattr(trainer, "epoch", 0))
         total_epochs = int(getattr(trainer, "epochs", 0) or 0)
+        stopped = bool(getattr(trainer, "stop", False))
+        if epoch_0 in state["seen_epochs"]:
+            if stopped:
+                state["done"] = True
+            return
         is_first = epoch_0 == 0
         is_periodic = ((epoch_0 + 1) % every_epochs) == 0
         is_last = total_epochs > 0 and (epoch_0 + 1) >= total_epochs
+        if stopped:
+            # Ultralytics final_eval() re-fires on_fit_epoch_end after early stop
+            # or after the final epoch. On a normal final epoch, Ultralytics may
+            # set trainer.stop=True before callbacks run; still run that final
+            # epoch unless real selection already stopped training earlier.
+            if not (total_epochs > 0 and epoch_0 == total_epochs - 1):
+                state["done"] = True
+                return
+            save_dir_attr = getattr(trainer, "save_dir", None)
+            if save_dir_attr is not None:
+                sel_path = Path(save_dir_attr) / "real_selection.json"
+                if sel_path.is_file():
+                    try:
+                        if json.loads(sel_path.read_text(encoding="utf-8")).get("stopped_by_real_patience"):
+                            state["done"] = True
+                            return
+                    except (OSError, ValueError):
+                        pass
         if not (is_first or is_periodic or is_last):
             return
 
@@ -1287,6 +1312,10 @@ def build_real_eval_callback(
                 tmp_pt = best_real_path.with_name(f".{best_real_path.name}.{os.getpid()}.tmp")
                 torch.save(ckpt, tmp_pt)
                 os.replace(tmp_pt, best_real_path)
+
+            state["seen_epochs"].add(epoch_0)
+            if is_last or stopped:
+                state["done"] = True
 
             c50 = metrics["complete_050"]
             stress = metrics.get("stress") or {}

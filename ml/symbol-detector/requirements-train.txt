@@ -3,3 +3,7 @@
 torch
 # Pin the training API used for YOLO26n-P2 SSL backbone transfer.
 ultralytics==8.4.216
+# ONNX export / dynamic-batch parity checks (scripts_export_onnx_detector.py,
+# tests marked `onnx`). Not needed for training itself.
+onnx
+onnxruntime

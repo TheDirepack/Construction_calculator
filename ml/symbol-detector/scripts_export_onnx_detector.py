@@ -4,6 +4,35 @@ Runs strictly on CPU so training jobs on the GPU are undisturbed, checks
 blueprint-only provenance via ``ssl_transfer.read_blueprint_weights``, exports
 an ONNX graph alongside a metadata sidecar (``<output>.json``), and verifies
 numerical parity against PyTorch using ``onnxruntime`` on CPU.
+
+## Export contract for this architecture (``yolo26n-p2.yaml``)
+
+The stock ``yolo26-p2.yaml`` sets ``end2end: True``, but Ultralytics only runs
+the NMS-free one-to-one head when a caller explicitly selects it
+(``model.end2end = args.nms is False``); a freshly built or trained
+``YOLO26n-P2`` evaluates (``detect.end2end is False``) through the ordinary
+one-to-many head, so that is the head this project trains, evaluates on real
+pages (``real_page_eval.predict_full_page_torch``) and deploys
+(``page_detector.LocalPageDetector``). The exported graph therefore carries
+``output_layout: "xywh_cls_probs"``:
+
+* ``output0`` has shape ``(batch, 4 + nc, num_anchors)`` with the anchor order
+  of ``make_anchors`` at the model's four strides (P2/4, P3/8, P4/16, P5/32),
+* rows ``0:4`` are already decoded to PIXEL ``cx, cy, w, h`` (anchor
+  +/- DFL offsets scaled by stride) - no DFL or stride decode is left to the
+  caller, and no NMS is baked in,
+* rows ``4:`` are per-anchor SIGMOID class probabilities; NMS, the max-class
+  selection and ``conf`` filtering happen in post-processing
+  (``page_detector.decode_onnx_tile_outputs``, which matches
+  ``ultralytics.utils.nms.non_max_suppression`` box-for-box).
+
+The batch axis is dynamic. Exports are verified at batch sizes above 1 (not
+only the single image used to trace), because a graph that silently collapses
+the batch axis passes a one-image check and fails in deployment.
+
+Parity is scale-aware: the box rows are pixel coordinates, so a single
+absolute tolerance is meaningless (a 6e-3 px error at 512 px is fine, the same
+error on a probability row is not). See ``PARITY_LIMITS``.
 """
 from __future__ import annotations
 
@@ -16,6 +45,25 @@ from pathlib import Path
 
 import numpy as np
 
+# Output layout written to the sidecar and read back by page_detector.
+LAYOUT_XYWH_CLS_PROBS = "xywh_cls_probs"            # (4 + nc, anchors) pixel xywh + sigmoid probs
+LAYOUT_END2END = "end2end_xyxy_score_cls"           # (max_det, 6) xyxy, score, cls (NMS-free)
+
+# Scale-aware parity limits (see the module docstring). ``ratio`` is
+# |pt - onnx| / (atol + rtol * |pt|) evaluated elementwise.
+PARITY_LIMITS = {
+    "box_atol_px": 5e-3,
+    "box_rtol": 5e-5,
+    "cls_atol": 2e-3,
+    "cls_rtol": 0.0,
+    "decoded_box_px": 1e-2,
+    "decoded_score": 1e-3,
+    "max_ratio": 1.0,
+}
+# Batch sizes the export is verified at (1 is the traced batch; >1 proves the
+# dynamic batch axis really is per-image independent).
+PARITY_BATCHES = (1, 2, 4)
+
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -25,7 +73,34 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _deterministic_test_tensor(imgsz: int, verify_image: Path | None = None) -> np.ndarray:
+def _pad_crop(img: np.ndarray, imgsz: int, y0: int, x0: int) -> np.ndarray:
+    crop = img[y0:y0 + imgsz, x0:x0 + imgsz]
+    if crop.shape[0] != imgsz or crop.shape[1] != imgsz:
+        pad = np.full((imgsz, imgsz, 3), 255, dtype=np.uint8)
+        pad[:crop.shape[0], :crop.shape[1]] = crop
+        crop = pad
+    return crop
+
+
+def _synthetic_tile(imgsz: int, seed: int) -> np.ndarray:
+    """A deterministic, non-blank BGR tile: the parity probe with no real image."""
+    import cv2
+
+    img = np.full((imgsz, imgsz, 3), 248, dtype=np.uint8)
+    step = max(16, imgsz // 4)
+    for pos in range(step // 2, imgsz, step):
+        cv2.line(img, (pos, 4), (pos, imgsz - 4), (30, 30, 30), 2)
+        cv2.line(img, (4, pos), (imgsz - 4, pos), (30, 30, 30), 2)
+    rng = np.random.default_rng(seed)
+    for _ in range(3):
+        cx = int(rng.integers(18, max(19, imgsz - 18)))
+        cy = int(rng.integers(18, max(19, imgsz - 18)))
+        cv2.circle(img, (cx, cy), int(rng.integers(6, 12)), (0, 0, 0), 2)
+    return img
+
+
+def _parity_tiles(imgsz: int, verify_image: Path | None, count: int) -> list[np.ndarray]:
+    """``count`` deterministic, distinct ``imgsz`` square BGR tiles for the parity probe."""
     if verify_image is not None:
         import cv2
 
@@ -33,22 +108,28 @@ def _deterministic_test_tensor(imgsz: int, verify_image: Path | None = None) -> 
         if img is None:
             raise FileNotFoundError(f"Could not read --verify-image: {verify_image}")
         h, w = img.shape[:2]
-        y0 = max(0, (h - imgsz) // 2)
-        x0 = max(0, (w - imgsz) // 2)
-        crop = img[y0:y0 + imgsz, x0:x0 + imgsz]
-        if crop.shape[0] != imgsz or crop.shape[1] != imgsz:
-            pad = np.full((imgsz, imgsz, 3), 255, dtype=np.uint8)
-            pad[:crop.shape[0], :crop.shape[1]] = crop
-            crop = pad
-        return crop[:, :, ::-1].astype(np.float32).transpose(2, 0, 1)[None] / 255.0
+        tiles: list[np.ndarray] = []
+        shift = max(1, imgsz // 2)
+        for i in range(count):
+            y0 = min((i // 2) * shift, max(0, h - imgsz)) if h > imgsz else max(0, (h - imgsz) // 2)
+            x0 = min((i % 2) * shift, max(0, w - imgsz)) if w > imgsz else max(0, (w - imgsz) // 2)
+            tiles.append(_pad_crop(img, imgsz, y0, x0))
+        if any(not np.array_equal(t, tiles[0]) for t in tiles[1:]):
+            return tiles[:count]
+    return [_synthetic_tile(imgsz, seed=1000 + i) for i in range(count)]
 
-    yy, xx = np.meshgrid(
-        np.linspace(0.0, 1.0, imgsz, dtype=np.float32),
-        np.linspace(0.0, 1.0, imgsz, dtype=np.float32),
-        indexing="ij",
+
+def _to_tensor(tiles: list[np.ndarray]) -> np.ndarray:
+    """BGR tiles -> the model's NCHW float32 RGB input in [0, 1]."""
+    return np.ascontiguousarray(
+        np.stack([t[:, :, ::-1].astype(np.float32).transpose(2, 0, 1) / 255.0 for t in tiles],
+                 axis=0),
+        dtype=np.float32,
     )
-    arr = np.stack([xx, yy, 0.5 * (xx + yy)], axis=0)[None]
-    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def _deterministic_test_tensor(imgsz: int, verify_image: Path | None = None) -> np.ndarray:
+    return _to_tensor(_parity_tiles(imgsz, verify_image, 1))
 
 
 def _cutoff(raw) -> float | None:
@@ -144,7 +225,16 @@ def real_eval_metadata(real_eval: dict | None) -> dict:
 
 
 def validate_promotion_metadata(meta: dict) -> None:
-    """Guard the latest-model pointer; diagnostic ONNX exports remain available."""
+    """Guard the latest-model pointer; diagnostic ONNX exports remain available.
+
+    Two independent gates: the checkpoint must have earned promotion on the
+    held-out real pages, and an ONNX sidecar (when one is present) must be an
+    honest export of THIS architecture - verified at a dynamic batch above 1,
+    scale-aware parity within tolerance, and the decoding deployment performs
+    returning the same detections as PyTorch. A sidecar that says it runs the
+    NMS-free head this project never trains, or that was only parity-checked
+    on the single traced image, is not a promotable artifact.
+    """
     summary = meta.get("real_eval_summary") or {}
     if (summary.get("eligible") is not True
             or summary.get("page_pool") != "real_holdout"
@@ -156,6 +246,139 @@ def validate_promotion_metadata(meta: dict) -> None:
         if report.get("evaluated") is not True or not report.get("truth_symbols"):
             raise ValueError(f"model promotion requires positive real {name} evaluation")
 
+    # --- export contract (only checked when the metadata carries it) ---
+    end2end = meta.get("end2end")
+    layout = meta.get("output_layout")
+    if "output_layout" in meta:
+        if (layout == LAYOUT_END2END) != (end2end is True):
+            raise ValueError(
+                f"inconsistent export metadata: end2end={end2end!r} with layout={layout!r}"
+            )
+        if meta.get("kind") == "blueprint_only_detector_onnx_yolo26n_p2" and end2end is True:
+            raise ValueError(
+                "this project trains, evaluates and deploys the one-to-many head; an "
+                f"{LAYOUT_END2END} export is not a promotable artifact"
+            )
+        if layout not in (LAYOUT_XYWH_CLS_PROBS, LAYOUT_END2END):
+            raise ValueError(f"unknown output_layout={layout!r}")
+    if "parity_max_abs_diff" in meta:
+        if not np.isfinite(float(meta["parity_max_abs_diff"])):
+            raise ValueError("non-finite ONNX parity difference")
+        tolerance = meta.get("parity_tolerance") or PARITY_LIMITS
+        if float(meta["parity_box_max_abs_diff"]) > tolerance["box_atol_px"] + \
+                tolerance["box_rtol"] * float(meta.get("imgsz") or 0) * 2.0:
+            raise ValueError("ONNX box parity difference exceeds the documented tolerance")
+        if float(meta["parity_cls_max_abs_diff"]) > tolerance["cls_atol"]:
+            raise ValueError("ONNX class-probability parity difference exceeds tolerance")
+    if "parity_batches" in meta:
+        batches = meta.get("parity_batches") or []
+        if not any(int(b) > 1 for b in batches):
+            raise ValueError("ONNX export was not parity-verified at a dynamic batch above 1")
+    if meta.get("parity_detections_match") is False:
+        raise ValueError("ONNX export decodes to different detections than PyTorch")
+
+
+def _worst_ratio(diff: np.ndarray, values: np.ndarray, atol: float, rtol: float) -> float:
+    """Largest |diff| / (atol + rtol * |values|); 1.0 is the pass/fail boundary."""
+    if diff.size == 0:
+        return 0.0
+    scale = atol + rtol * np.abs(values)
+    return float((diff / np.maximum(scale, np.finfo(np.float64).tiny)).max())
+
+
+def _match_detections(
+    a: list[tuple[tuple[float, float, float, float], int, float]],
+    b: list[tuple[tuple[float, float, float, float], int, float]],
+    *,
+    box_px: float,
+    score: float,
+) -> bool:
+    """Whether two decoded detection lists are the same multiset.
+
+    Compared per detection, not per row: near-tied neighbouring anchors with
+    numerically identical boxes can swap order between FP32 runtimes (the same
+    happens inside Ultralytics' own NMS), and the order carries no meaning.
+    Every detection of each list must still be present in the other with the
+    same class, a box within ``box_px`` and a score within ``score``.
+    """
+    if len(a) != len(b):
+        return False
+    remaining = list(b)
+    for det in a:
+        box, cls_id, sc = det
+        best = None
+        best_key = None
+        for i, other in enumerate(remaining):
+            if other[1] != cls_id:
+                continue
+            dist = float(np.abs(np.asarray(other[0]) - np.asarray(box)).max())
+            key = (dist, abs(other[2] - sc))
+            if best_key is None or key < best_key:
+                best, best_key = i, key
+        if best is None or best_key[0] > box_px or best_key[1] > score:
+            return False
+        remaining.pop(best)
+    return not remaining
+
+
+def _parity_report(
+    pt_out: np.ndarray,
+    ort_out: np.ndarray,
+    *,
+    layout: str,
+    confidence: float,
+    limits: dict | None = None,
+) -> dict:
+    """Scale-aware PyTorch-vs-ONNX comparison plus a decoded-detection check.
+
+    For the raw layout rows 0:4 are pixel xywh and rows 4: are probabilities,
+    so each part is judged against its own tolerance. The decoded-detection
+    comparison is what deployment actually depends on: the same tiles must
+    produce the same boxes and classes through ``decode_onnx_tile_outputs``.
+    """
+    limits = dict(PARITY_LIMITS if limits is None else limits)
+    from blueprint_symbols.page_detector import decode_onnx_tile_outputs
+
+    if pt_out.shape != ort_out.shape:
+        raise RuntimeError(f"ONNX output shape {ort_out.shape} != PyTorch {pt_out.shape}")
+    if not np.isfinite(ort_out).all() or not np.isfinite(pt_out).all():
+        raise RuntimeError("non-finite outputs in the parity check")
+    diff = np.abs(pt_out.astype(np.float64) - ort_out.astype(np.float64))
+    cls_start = 0 if layout == LAYOUT_XYWH_CLS_PROBS else None
+    if cls_start is not None:
+        box_ratio = _worst_ratio(diff[:, :4], pt_out[:, :4],
+                                 limits["box_atol_px"], limits["box_rtol"])
+        cls_ratio = _worst_ratio(diff[:, 4:], pt_out[:, 4:],
+                                 limits["cls_atol"], limits["cls_rtol"])
+        box_abs = float(diff[:, :4].max())
+        cls_abs = float(diff[:, 4:].max())
+    else:                                   # end-to-end: xyxy pixels, score, class per row
+        box_ratio = _worst_ratio(diff, pt_out, limits["box_atol_px"], limits["box_rtol"])
+        cls_ratio = box_ratio
+        box_abs = float(diff.max())
+        cls_abs = 0.0
+    worst = max(box_ratio, cls_ratio)
+
+    probe_confidence = float(confidence)
+    ort_dets = decode_onnx_tile_outputs(ort_out[0], confidence=probe_confidence,
+                                        output_layout=layout)
+    pt_dets = decode_onnx_tile_outputs(pt_out[0], confidence=probe_confidence,
+                                       output_layout=layout)
+    detections_match = _match_detections(ort_dets, pt_dets,
+                                        box_px=limits["decoded_box_px"],
+                                        score=limits["decoded_score"])
+    return {
+        "box_max_abs_diff": box_abs,
+        "cls_max_abs_diff": cls_abs,
+        "box_ratio": box_ratio,
+        "cls_ratio": cls_ratio,
+        "worst_ratio": worst,
+        "max_abs_diff": float(diff.max()),
+        "probe_confidence": probe_confidence,
+        "probe_detection_count": len(ort_dets),
+        "detections_match": bool(detections_match),
+    }
+
 
 def export_onnx_detector(
     weights: Path,
@@ -164,7 +387,8 @@ def export_onnx_detector(
     imgsz: int = 512,
     opset: int = 17,
     verify_image: Path | None = None,
-    max_parity_diff: float = 1e-3,
+    parity_batches: tuple[int, ...] = PARITY_BATCHES,
+    parity_confidence: float = 0.05,
 ) -> dict:
     import onnxruntime as ort
     import torch
@@ -186,12 +410,15 @@ def export_onnx_detector(
     out_onnx.parent.mkdir(parents=True, exist_ok=True)
     out_meta = Path(f"{out_onnx}.json")
     pt_sha = _sha256(weights)
+    names = {str(k): str(v) for k, v in payload["names"].items()}
+    num_classes = len(names)
 
     yolo = YOLO(str(weights))
     model = yolo.model.float().eval().cpu()
     model.fuse()
     detect = model.model[-1]
     end2end = bool(getattr(detect, "end2end", False) or getattr(model, "end2end", False))
+    layout = LAYOUT_END2END if end2end else LAYOUT_XYWH_CLS_PROBS
     detect.export = True
 
     class _SingleOutputWrapper(torch.nn.Module):
@@ -205,6 +432,12 @@ def export_onnx_detector(
 
     wrapper = _SingleOutputWrapper(model).eval().cpu()
     dummy = torch.zeros(1, 3, imgsz, imgsz, dtype=torch.float32)
+
+    batches = tuple(sorted({max(1, int(b)) for b in parity_batches}))
+    if batches[0] != 1 or any(b < 2 for b in batches[1:]):
+        raise ValueError("parity batches must start at 1 and then contain sizes above 1")
+    max_batch = batches[-1]
+    probe_tiles = _parity_tiles(imgsz, verify_image, max_batch)
 
     tmp_onnx = out_onnx.with_name(f".{out_onnx.name}.{os.getpid()}.tmp")
     try:
@@ -221,17 +454,55 @@ def export_onnx_detector(
             )
 
         sess = ort.InferenceSession(str(tmp_onnx), providers=["CPUExecutionProvider"])
-        test_np = _deterministic_test_tensor(imgsz, verify_image=verify_image)
+        tiles_tensor = _to_tensor(probe_tiles)
         with torch.no_grad():
-            pt_out = wrapper(torch.from_numpy(test_np)).cpu().numpy()
-        ort_out = sess.run(["output0"], {"images": test_np})[0]
-        if pt_out.shape != ort_out.shape:
-            raise RuntimeError(f"ONNX output shape {ort_out.shape} != PyTorch {pt_out.shape}")
-        max_diff = float(np.abs(pt_out - ort_out).max())
-        if not np.isfinite(max_diff) or max_diff >= max_parity_diff:
-            raise RuntimeError(
-                f"ONNX parity check failed: max_abs_diff={max_diff:.6g} >= {max_parity_diff}"
-            )
+            pt_single = [wrapper(torch.from_numpy(tiles_tensor[i:i + 1])).cpu().numpy()
+                         for i in range(max_batch)]
+        ort_single = [sess.run(["output0"], {"images": tiles_tensor[i:i + 1]})[0]
+                      for i in range(max_batch)]
+
+        ort_out = ort_single[0]
+        for bs in batches:
+            chunk = np.ascontiguousarray(tiles_tensor[:bs], dtype=np.float32)
+            with torch.no_grad():
+                pt_batch = wrapper(torch.from_numpy(chunk)).cpu().numpy()
+            ort_batch = sess.run(["output0"], {"images": chunk})[0]
+            if pt_batch.shape != ort_batch.shape:
+                raise RuntimeError(
+                    f"ONNX batch {bs} output shape {ort_batch.shape} != PyTorch {pt_batch.shape}"
+                )
+            if bs >= 2:
+                # A dynamic batch axis must deliver per-image results, not one
+                # broadcast image: every element of a batch differs, and each
+                # equals the same image run alone.
+                for i in range(bs):
+                    if np.array_equal(ort_batch[i], ort_batch[(i + 1) % bs]):
+                        raise RuntimeError(
+                            f"ONNX batch {bs} repeats image {i}: the dynamic batch axis is inert"
+                        )
+                    invariance = _worst_ratio(
+                        np.abs(ort_batch[i] - ort_single[i]), ort_single[i],
+                        PARITY_LIMITS["box_atol_px"], PARITY_LIMITS["box_rtol"])
+                    if invariance >= PARITY_LIMITS["max_ratio"]:
+                        raise RuntimeError(
+                            f"ONNX batch {bs} image {i} differs from its single-image run: "
+                            f"worst ratio {invariance:.4g} >= 1"
+                        )
+            report = _parity_report(pt_batch, ort_batch, layout=layout,
+                                    confidence=parity_confidence)
+            if report["worst_ratio"] >= PARITY_LIMITS["max_ratio"]:
+                raise RuntimeError(
+                    f"ONNX parity check failed at batch {bs}: box abs "
+                    f"{report['box_max_abs_diff']:.4g} px (ratio {report['box_ratio']:.4g}), "
+                    f"cls abs {report['cls_max_abs_diff']:.4g} (ratio {report['cls_ratio']:.4g}); "
+                    f"decoded detections match: {report['detections_match']}"
+                )
+            if not report["detections_match"]:
+                raise RuntimeError(
+                    f"ONNX batch {bs} decodes to different detections than PyTorch at "
+                    f"confidence {report['probe_confidence']}"
+                )
+            parity = report
 
         os.replace(tmp_onnx, out_onnx)
     except Exception:
@@ -249,9 +520,11 @@ def export_onnx_detector(
         "imgsz": imgsz,
         "stride": [int(v) for v in model.stride],
         "end2end": end2end,
-        "output_layout": "end2end_xyxy_score_cls" if end2end else "xywh_cls_probs",
+        "output_layout": layout,
         "output_shape": list(ort_out.shape),
-        "names": {str(k): str(v) for k, v in payload["names"].items()},
+        "classes": num_classes,
+        "num_anchors": int(ort_out.shape[2]) if ort_out.ndim == 3 else None,
+        "names": names,
         "source_checkpoint": str(weights),
         "source_pt_sha256": pt_sha,
         "onnx_sha256": _sha256(out_onnx),
@@ -259,7 +532,14 @@ def export_onnx_detector(
         "epoch": (int(epoch_0idx) + 1) if isinstance(epoch_0idx, int) else None,
         "best_fitness": payload.get("best_fitness"),
         **eval_meta,
-        "parity_max_abs_diff": max_diff,
+        "parity_batches": [int(b) for b in batches],
+        "parity_probe_confidence": parity["probe_confidence"],
+        "parity_probe_detections": parity["probe_detection_count"],
+        "parity_detections_match": parity["detections_match"],
+        "parity_box_max_abs_diff": parity["box_max_abs_diff"],
+        "parity_cls_max_abs_diff": parity["cls_max_abs_diff"],
+        "parity_max_abs_diff": parity["max_abs_diff"],
+        "parity_tolerance": {k: v for k, v in PARITY_LIMITS.items()},
     }
     tmp_meta = out_meta.with_name(f".{out_meta.name}.{os.getpid()}.tmp")
     tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
@@ -267,14 +547,22 @@ def export_onnx_detector(
     return {
         "onnx": str(out_onnx),
         "metadata": str(out_meta),
-        "classes": len(payload["names"]),
+        "classes": num_classes,
         "epoch": meta["epoch"],
         "best_fitness": meta["best_fitness"],
-        "output_layout": meta["output_layout"],
+        "end2end": end2end,
+        "output_layout": layout,
         "output_shape": meta["output_shape"],
+        "names": names,
         "recommended_confidence": meta["recommended_confidence"],
         "recommended_confidence_source": meta["recommended_confidence_source"],
-        "parity_max_abs_diff": max_diff,
+        "parity_batches": meta["parity_batches"],
+        "parity_probe_confidence": parity["probe_confidence"],
+        "parity_probe_detections": parity["probe_detection_count"],
+        "parity_detections_match": parity["detections_match"],
+        "parity_box_max_abs_diff": parity["box_max_abs_diff"],
+        "parity_cls_max_abs_diff": parity["cls_max_abs_diff"],
+        "parity_max_abs_diff": parity["max_abs_diff"],
     }
 
 
