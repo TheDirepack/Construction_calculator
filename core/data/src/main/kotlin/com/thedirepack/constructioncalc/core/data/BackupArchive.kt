@@ -14,13 +14,14 @@ internal object BackupArchive {
     val zip = PdfZip("backup.json", "backup", maxTotalBytes = 1024L * 1024 * 1024, maxPdfs = 500, requireAllPdfs = false)
 
     fun write(out: OutputStream, backup: BackupDocument, fileForHash: (String) -> File) =
-        write(out, backup, fileForHash) { File("") }
+        write(out, backup, fileForHash, photoFileForHash = { File("") })
 
     fun write(
         out: OutputStream,
         backup: BackupDocument,
         fileForHash: (String) -> File,
         photoFileForHash: (String) -> File,
+        verifySourceHashes: Boolean = false,
     ) {
         val pdfs = hashes(backup).distinct().associateWith(fileForHash).filterValues { it.isFile }
         val photos = photoHashes(backup).distinct().associateWith(photoFileForHash).filterValues { it.isFile }
@@ -36,6 +37,8 @@ internal object BackupArchive {
             photoHashes = photos.keys,
             photoFileForHash = photos::getValue,
             requireAllMedia = true,
+            verifySourceHashes = verifySourceHashes,
+            createdAt = backup.exportedAt ?: System.currentTimeMillis(),
         )
     }
 

@@ -1,7 +1,12 @@
 package com.thedirepack.constructioncalc.core.data
 
 import android.content.Context
-import androidx.core.content.edit
+import android.content.SharedPreferences
+import com.thedirepack.constructioncalc.core.electrical.code.Code
+import com.thedirepack.constructioncalc.core.electrical.code.CodeEdition
+import com.thedirepack.constructioncalc.core.electrical.code.CodeProfile
+import com.thedirepack.constructioncalc.core.electrical.code.CodeRegions
+import com.thedirepack.constructioncalc.core.measure.FractionRounding
 import com.thedirepack.constructioncalc.core.measure.Precision
 import com.thedirepack.constructioncalc.core.measure.FeetInchStyle
 import com.thedirepack.constructioncalc.core.measure.MetricDisplay
@@ -68,17 +73,38 @@ data class AppSettings(
     val metricDisplay: MetricDisplay = MetricDisplay.AUTO,
     /** Metric only: what lengths are rounded to. */
     val metricResolution: MetricResolution = MetricResolution.MILLIMETER,
-    /** Imperial only: `10' 4"` or drawing-style `10'-4"`. */
+    /** Imperial only: `10' 4"`, drawing-style `10'-4"`, or architectural `10-04-03`. */
     val feetInchStyle: FeetInchStyle = FeetInchStyle.SPACE,
     /** Where "Save to project" goes by default. */
     val activeProjectId: String? = null,
     val activeRunId: String? = null,
     val company: CompanyProfile = CompanyProfile(),
+    /**
+     * Selected NEC edition name (`CodeEdition.NEC_2023.name`). An edition without data in the app
+     * can be selected; results then say they use NEC 2023 values.
+     */
+    val codeEdition: String = CodeEdition.NEC_2023.name,
+    /** Selected jurisdiction id (`CodeRegions.STANDARD_ID`, etc.). */
+    val codeRegion: String = CodeRegions.STANDARD_ID,
+    /** How fractional inches round to the configured [precision] step. */
+    val fractionRounding: FractionRounding = FractionRounding.NEAREST,
+    /** The trade the app opens for. */
+    val primaryTrade: Trade = Trade.DEFAULT,
+    /** False until the first-launch quick setup is finished or skipped. */
+    val setupDone: Boolean = false,
 )
 
-class SettingsRepository(private val context: Context) {
-    private val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
-    private val state = MutableStateFlow(load())
+class SettingsRepository internal constructor(
+    private val prefs: SharedPreferences,
+    private val modulePrefs: (String) -> SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE),
+        modulePrefs = { toolId -> context.getSharedPreferences("module_$toolId", Context.MODE_PRIVATE) },
+    )
+
+    private val stateLock = Any()
+    private val state = MutableStateFlow(load().also(::syncCodeProfile))
     val settings: StateFlow<AppSettings> = state.asStateFlow()
 
     fun setThemeMode(mode: ThemeMode) = save { it.copy(themeMode = mode) }
@@ -88,12 +114,14 @@ class SettingsRepository(private val context: Context) {
     fun setCompany(company: CompanyProfile) = save { it.copy(company = company) }
 
     /** A tool's own settings store, e.g. `module("foot-inch")`. */
-    fun module(toolId: String): ModuleSettings = synchronized(modules) {
+    fun module(toolId: String): ModuleSettings = module(toolId, commitRegistration = false)
+
+    private fun module(toolId: String, commitRegistration: Boolean): ModuleSettings = synchronized(modules) {
         require(isValidToolId(toolId)) { "Invalid tool id." }
         modules.getOrPut(toolId) {
             val known = prefs.getStringSet(KEY_MODULES, emptySet()).orEmpty()
-            if (toolId !in known) prefs.edit { putStringSet(KEY_MODULES, known + toolId) }
-            ModuleSettings(context.getSharedPreferences("module_$toolId", Context.MODE_PRIVATE))
+            if (toolId !in known) prefs.persistEdit(commit = commitRegistration) { putStringSet(KEY_MODULES, known + toolId) }
+            ModuleSettings(modulePrefs(toolId))
         }
     }
 
@@ -113,6 +141,10 @@ class SettingsRepository(private val context: Context) {
             put(KEY_METRIC_DISPLAY, s.metricDisplay.name)
             put(KEY_METRIC_RESOLUTION, s.metricResolution.name)
             put(KEY_FT_IN_STYLE, s.feetInchStyle.name)
+            put(KEY_FRACTION_ROUNDING, s.fractionRounding.name)
+            put(KEY_CODE_EDITION, s.codeEdition)
+            put(KEY_CODE_REGION, s.codeRegion)
+            put(KEY_TRADE, s.primaryTrade.name)
             s.activeProjectId?.let { put(KEY_PROJECT, it) }
             s.activeRunId?.let { put(KEY_RUN, it) }
             put(KEY_CO_NAME, s.company.name)
@@ -125,7 +157,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     /** Applies settings from a backup. Missing or unknown values keep their current setting. */
-    fun importSettings(json: JsonObject) = save { current ->
+    fun importSettings(json: JsonObject, commit: Boolean = false) = save(commit = commit) { current ->
         fun str(key: String) = json[key]?.jsonPrimitive?.contentOrNull
         current.copy(
             themeMode = str(KEY_THEME)?.let { n -> ThemeMode.entries.firstOrNull { it.name == n } } ?: current.themeMode,
@@ -136,6 +168,10 @@ class SettingsRepository(private val context: Context) {
             metricDisplay = str(KEY_METRIC_DISPLAY)?.let { n -> MetricDisplay.entries.firstOrNull { it.name == n } } ?: current.metricDisplay,
             metricResolution = str(KEY_METRIC_RESOLUTION)?.let { n -> MetricResolution.entries.firstOrNull { it.name == n } } ?: current.metricResolution,
             feetInchStyle = str(KEY_FT_IN_STYLE)?.let { n -> FeetInchStyle.entries.firstOrNull { it.name == n } } ?: current.feetInchStyle,
+            fractionRounding = str(KEY_FRACTION_ROUNDING)?.let { n -> FractionRounding.entries.firstOrNull { it.name == n } } ?: current.fractionRounding,
+            codeEdition = str(KEY_CODE_EDITION)?.let(CodeEdition::parse)?.name ?: current.codeEdition,
+            codeRegion = str(KEY_CODE_REGION)?.let { id -> CodeRegions.find(id)?.id } ?: current.codeRegion,
+            primaryTrade = Trade.parse(str(KEY_TRADE)) ?: current.primaryTrade,
             activeProjectId = str(KEY_PROJECT) ?: current.activeProjectId,
             activeRunId = str(KEY_RUN) ?: current.activeRunId,
             company = CompanyProfile(
@@ -155,15 +191,15 @@ class SettingsRepository(private val context: Context) {
             .associateWith { module(it).exportJson() }
             .filterValues { it.isNotEmpty() }
 
-    fun importToolSettings(values: Map<String, JsonObject>, replace: Boolean) {
+    fun importToolSettings(values: Map<String, JsonObject>, replace: Boolean, commit: Boolean = false) {
         if (replace) {
             val known = prefs.getStringSet(KEY_MODULES, emptySet()).orEmpty().filter(::isValidToolId)
             known.filterNot { it in values }.forEach { toolId ->
-                module(toolId).importJson(JsonObject(emptyMap()), replace = true)
+                module(toolId, commitRegistration = commit).importJson(JsonObject(emptyMap()), replace = true, commit = commit)
             }
         }
         values.forEach { (toolId, json) ->
-            if (isValidToolId(toolId)) module(toolId).importJson(json, replace)
+            if (isValidToolId(toolId)) module(toolId, commitRegistration = commit).importJson(json, replace, commit = commit)
         }
     }
 
@@ -179,13 +215,27 @@ class SettingsRepository(private val context: Context) {
 
     fun setFeetInchStyle(style: FeetInchStyle) = save { it.copy(feetInchStyle = style) }
 
+    fun setFractionRounding(rounding: FractionRounding) = save { it.copy(fractionRounding = rounding) }
+
+    fun setCodeEdition(edition: String) = save { it.copy(codeEdition = parseCodeEdition(edition).name) }
+
+    /** Picks a jurisdiction and its adopted base edition (the edition can be changed afterwards). */
+    fun setCodeRegion(regionId: String) = save {
+        val region = CodeRegions.getOrDefault(regionId)
+        it.copy(codeRegion = region.id, codeEdition = region.baseEdition.name)
+    }
+
+    fun setPrimaryTrade(trade: Trade) = save { if (trade.isAvailable) it.copy(primaryTrade = trade) else it }
+
+    /** Marks the first-launch quick setup finished (or skipped); `false` shows it again. */
+    fun setSetupDone(done: Boolean) = save { it.copy(setupDone = done) }
+
     fun setActiveTarget(projectId: String?, runId: String?) =
         save { it.copy(activeProjectId = projectId, activeRunId = runId) }
 
-    private fun save(change: (AppSettings) -> AppSettings) {
-        state.update(change)
-        val s = state.value
-        prefs.edit {
+    private fun save(commit: Boolean = false, change: (AppSettings) -> AppSettings) = synchronized(stateLock) {
+        val s = change(state.value)
+        prefs.persistEdit(commit = commit) {
             putString(KEY_THEME, s.themeMode.name)
             putBoolean(KEY_ANIMATIONS, s.animations)
             putInt(KEY_PRECISION, s.precision.denominator)
@@ -194,6 +244,11 @@ class SettingsRepository(private val context: Context) {
             putString(KEY_METRIC_DISPLAY, s.metricDisplay.name)
             putString(KEY_METRIC_RESOLUTION, s.metricResolution.name)
             putString(KEY_FT_IN_STYLE, s.feetInchStyle.name)
+            putString(KEY_FRACTION_ROUNDING, s.fractionRounding.name)
+            putString(KEY_CODE_EDITION, s.codeEdition)
+            putString(KEY_CODE_REGION, s.codeRegion)
+            putString(KEY_TRADE, s.primaryTrade.name)
+            putBoolean(KEY_SETUP_DONE, s.setupDone)
             putString(KEY_PROJECT, s.activeProjectId)
             putString(KEY_RUN, s.activeRunId)
             putString(KEY_CO_NAME, s.company.name)
@@ -203,6 +258,8 @@ class SettingsRepository(private val context: Context) {
             putString(KEY_CO_EMAIL, s.company.email)
             putString(KEY_CO_ADDRESS, s.company.address)
         }
+        state.value = s
+        syncCodeProfile(s)
     }
 
     private fun load() = AppSettings(
@@ -219,6 +276,12 @@ class SettingsRepository(private val context: Context) {
         metricResolution = prefs.getString(KEY_METRIC_RESOLUTION, null)?.let { n -> MetricResolution.entries.firstOrNull { it.name == n } }
             ?: MetricResolution.MILLIMETER,
         feetInchStyle = prefs.getString(KEY_FT_IN_STYLE, null)?.let { n -> FeetInchStyle.entries.firstOrNull { it.name == n } } ?: FeetInchStyle.SPACE,
+        fractionRounding = prefs.getString(KEY_FRACTION_ROUNDING, null)?.let { n -> FractionRounding.entries.firstOrNull { it.name == n } }
+            ?: FractionRounding.NEAREST,
+        codeEdition = parseCodeEdition(prefs.getString(KEY_CODE_EDITION, null)).name,
+        codeRegion = prefs.getString(KEY_CODE_REGION, null)?.let { CodeRegions.getOrDefault(it).id } ?: CodeRegions.STANDARD_ID,
+        primaryTrade = Trade.parse(prefs.getString(KEY_TRADE, null)) ?: Trade.DEFAULT,
+        setupDone = prefs.getBoolean(KEY_SETUP_DONE, false),
         activeProjectId = prefs.getString(KEY_PROJECT, null),
         activeRunId = prefs.getString(KEY_RUN, null),
         company = CompanyProfile(
@@ -231,10 +294,23 @@ class SettingsRepository(private val context: Context) {
         ),
     )
 
+    private fun syncCodeProfile(s: AppSettings) {
+        Code.setGlobalProfile(
+            CodeProfile(
+                edition = parseCodeEdition(s.codeEdition),
+                regionId = CodeRegions.getOrDefault(s.codeRegion).id,
+            ),
+        )
+    }
+
+    private fun parseCodeEdition(raw: String?): CodeEdition = CodeEdition.parse(raw) ?: CodeEdition.NEC_2023
+
     internal companion object {
         fun validateBackup(settings: JsonObject?, toolSettings: Map<String, JsonObject>) {
             val appKeys = listOf(
-                KEY_THEME, KEY_ANIMATIONS, KEY_PRECISION, KEY_DISPLAY, KEY_UNITS, KEY_METRIC_DISPLAY, KEY_METRIC_RESOLUTION, KEY_FT_IN_STYLE, KEY_PROJECT, KEY_RUN,
+                KEY_THEME, KEY_ANIMATIONS, KEY_PRECISION, KEY_DISPLAY, KEY_UNITS, KEY_METRIC_DISPLAY, KEY_METRIC_RESOLUTION, KEY_FT_IN_STYLE,
+                KEY_FRACTION_ROUNDING, KEY_CODE_EDITION, KEY_CODE_REGION, KEY_TRADE,
+                KEY_PROJECT, KEY_RUN,
                 KEY_CO_NAME, KEY_CO_PREPARED, KEY_CO_LICENSE, KEY_CO_PHONE, KEY_CO_EMAIL, KEY_CO_ADDRESS,
             )
             val badKey = appKeys.firstOrNull { settings?.get(it)?.let { value -> value !is JsonPrimitive } == true }
@@ -261,6 +337,11 @@ class SettingsRepository(private val context: Context) {
         const val KEY_METRIC_DISPLAY = "metric_display"
         const val KEY_METRIC_RESOLUTION = "metric_resolution"
         const val KEY_FT_IN_STYLE = "feet_inch_style"
+        const val KEY_FRACTION_ROUNDING = "fraction_rounding"
+        const val KEY_CODE_EDITION = "code_edition"
+        const val KEY_CODE_REGION = "code_region"
+        const val KEY_TRADE = "primary_trade"
+        const val KEY_SETUP_DONE = "setup_done"
         const val KEY_PROJECT = "active_project"
         const val KEY_RUN = "active_run"
         const val KEY_MODULES = "module_ids"
@@ -278,14 +359,21 @@ class SettingsRepository(private val context: Context) {
  * in Settings stay in sync.
  */
 class ModuleSettings internal constructor(private val prefs: android.content.SharedPreferences) {
+    private val writeLock = Any()
     private val version = MutableStateFlow(0)
 
     /** Changes whenever any value changes; collect it to re-read values in Compose. */
     val changes: StateFlow<Int> = version.asStateFlow()
 
-    fun getBoolean(key: String, default: Boolean) = prefs.getBoolean(key, default)
-    fun getString(key: String, default: String) = prefs.getString(key, default) ?: default
-    fun getInt(key: String, default: Int) = prefs.getInt(key, default)
+    fun getBoolean(key: String, default: Boolean) = typedPreference(default) { prefs.getBoolean(key, default) }
+    fun getString(key: String, default: String) = typedPreference(default) { prefs.getString(key, default) ?: default }
+    fun getInt(key: String, default: Int) = typedPreference(default) { prefs.getInt(key, default) }
+
+    private inline fun <T> typedPreference(default: T, read: () -> T): T = try {
+        read()
+    } catch (_: ClassCastException) {
+        default
+    }
 
     fun setBoolean(key: String, value: Boolean) = write { putBoolean(key, value) }
     fun setString(key: String, value: String) = write { putString(key, value) }
@@ -311,7 +399,7 @@ class ModuleSettings internal constructor(private val prefs: android.content.Sha
     }
 
     /** Restores [exportJson] output. With [replace], values not in [json] are cleared first. */
-    fun importJson(json: JsonObject, replace: Boolean) = write {
+    fun importJson(json: JsonObject, replace: Boolean, commit: Boolean = false) = write(commit = commit) {
         if (replace) clear()
         json.forEach { (key, entry) ->
             val obj = (entry as? JsonObject) ?: return@forEach
@@ -327,8 +415,20 @@ class ModuleSettings internal constructor(private val prefs: android.content.Sha
         }
     }
 
-    private fun write(block: android.content.SharedPreferences.Editor.() -> Unit) {
-        prefs.edit(action = block)
+    private fun write(commit: Boolean = false, block: android.content.SharedPreferences.Editor.() -> Unit) = synchronized(writeLock) {
+        prefs.persistEdit(commit = commit, action = block)
         version.update { it + 1 }
+    }
+}
+
+internal inline fun android.content.SharedPreferences.persistEdit(
+    commit: Boolean,
+    action: android.content.SharedPreferences.Editor.() -> Unit,
+) {
+    val editor = edit().apply(action)
+    if (commit) {
+        if (!editor.commit()) throw java.io.IOException("Could not save preferences.")
+    } else {
+        editor.apply()
     }
 }

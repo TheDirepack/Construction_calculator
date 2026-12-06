@@ -18,6 +18,8 @@ Every extension is additive; a file without them loads fine.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 import math
 import json
@@ -33,6 +35,8 @@ FAMILY_DISCIPLINES: dict[str, str] = {
     "generator": "electrical", "fire_alarm_device": "electrical", "data_outlet": "electrical",
     "telecom_device": "electrical", "conduit_fitting": "electrical", "grounding_symbol": "electrical",
     "electrical_meter": "electrical", "control_relay": "electrical", "sensor": "electrical",
+    "security_device": "electrical", "cctv_device": "electrical", "audio_visual_device": "electrical",
+    "motor_control": "electrical",
     # mechanical
     "valve": "mechanical", "pump": "mechanical", "pipe_fitting": "mechanical",
     "pipe_connection": "mechanical", "strainer": "mechanical", "pressure_gauge": "mechanical",
@@ -61,64 +65,9 @@ FAMILY_DISCIPLINES: dict[str, str] = {
 # Curated subtypes aligned with blueprint_symbols/neca_prompt_catalog.py and
 # blueprint_symbols/electrical_device_attributes.py. Users can still enter any
 # project-specific custom subtype in the UI.
+# Electrical device families are NOT listed here: their variants come only from
+# electrical_device_catalog.json (the single source of truth for devices).
 FAMILY_VARIANT_SUGGESTIONS: dict[str, list[str]] = {
-    # Electrical
-    "receptacle": [
-        "duplex", "quad", "gfci", "weatherproof", "single", "duplex_gfci", "quad_gfci",
-        "weatherproof_gfci", "afci", "dedicated", "duplex_receptacle_floor",
-        "duplex_receptacle_ceiling", "duplex_receptacle_emergency", "combination_floor_box",
-        "multioutlet_assembly", "special_purpose", "usb_receptacle", "unspecified",
-    ],
-    "switch": [
-        "single_pole", "three_way", "dimmer", "three_way_dimmer", "four_way",
-        "four_way_dimmer", "double_pole", "dimmer_switch", "occupancy_sensor",
-        "vacancy_sensor", "timer", "low_voltage", "key_operated", "pilot_light",
-        "weatherproof", "motor_control", "double_throw", "unspecified",
-    ],
-    "luminaire": [
-        "downlight", "troffer_2x4", "troffer_2x2", "linear", "strip_luminaire", "exit_sign",
-        "emergency_battery_light", "wall_sconce", "wallpack", "pendant", "track_light",
-        "high_bay", "low_bay", "spotlight", "pole_luminaire", "chandelier", "unspecified",
-    ],
-    "fire_alarm_device": [
-        "smoke_detector", "heat_detector", "duct_smoke_detector", "horn_and_strobe",
-        "speaker_and_strobe", "strobe_unit", "horn_unit", "manual_pull_station",
-        "bell_and_strobe", "fire_alarm_control_panel", "annunciator_panel",
-        "beam_smoke_detector", "carbon_monoxide_detector", "tamper_switch",
-        "waterflow_switch", "door_holder", "unspecified",
-    ],
-    "data_outlet": [
-        "data_wall", "telephone_data_wall", "telephone_wall", "data_floor",
-        "telephone_data_floor", "fiber", "coax", "audio_visual", "wap", "unspecified",
-    ],
-    "telecom_device": [
-        "equipment_rack", "equipment_cabinet", "terminal_cabinet", "intercom",
-        "speaker", "camera", "card_reader", "nurse_call", "unspecified",
-    ],
-    "junction_box": [
-        "wall", "ceiling", "floor", "pull_box", "combination_floor_box",
-        "power_pole", "telecom_pole", "unspecified",
-    ],
-    "panelboard": [
-        "lighting_or_power_panel", "distribution_panel", "subpanel", "switchboard",
-        "mcc", "transfer_switch", "unspecified",
-    ],
-    "disconnect": [
-        "non_fused", "fused", "motor_rated", "weatherproof", "magnetic_motor_starter",
-        "vfd_asd", "unspecified",
-    ],
-    "circuit_breaker": ["single_pole", "two_pole", "three_pole", "gfci", "afci", "unspecified"],
-    "transformer": ["dry_type", "pad_mounted", "step_down", "step_up", "unspecified"],
-    "motor": ["single_phase", "three_phase", "fractional_hp", "motor_connection", "unspecified"],
-    "generator": ["standby", "emergency", "transfer_switch", "unspecified"],
-    "sensor": [
-        "occupancy_sensor", "vacancy_sensor", "daylight_sensor", "photocell",
-        "motion_detector", "flow_switch", "pressure_switch", "unspecified",
-    ],
-    "control_relay": ["lighting_relay", "contactor", "shunt_trip", "time_clock", "unspecified"],
-    "electrical_meter": ["kwh_meter", "submeter", "ct_cabinet", "unspecified"],
-    "grounding_symbol": ["ground_rod", "ground_bus", "bonding_jumper", "unspecified"],
-    "conduit_fitting": ["stub_up", "stub_down", "homerun", "flexible_connection", "unspecified"],
     # Mechanical / HVAC / Plumbing / Fire Protection / Architectural
     "diffuser": ["supply", "return", "exhaust", "linear_slot", "transfer", "unspecified"],
     "grille": ["return", "exhaust", "supply", "transfer", "louver", "unspecified"],
@@ -126,17 +75,33 @@ FAMILY_VARIANT_SUGGESTIONS: dict[str, list[str]] = {
     "damper": ["volume", "motorized", "backdraft", "fire_smoke", "unspecified"],
     "fire_damper": ["fire", "smoke", "combination_fire_smoke", "unspecified"],
     "fan": ["exhaust", "supply", "ceiling_fan", "wall_fan", "inline", "unspecified"],
-    "thermostat": ["wall_thermostat", "programmable", "humidistat", "unspecified"],
     "valve": ["gate", "ball", "butterfly", "check", "balancing", "control", "prv", "unspecified"],
     "pump": ["centrifugal", "circulator", "sump", "booster", "condensate", "unspecified"],
     "sprinkler_head": ["pendent", "upright", "sidewall", "concealed", "dry_pendent", "unspecified"],
-    "alarm_device": ["horn_strobe", "bell", "waterflow", "tamper", "pull_station", "unspecified"],
     "fire_protection_device": ["fire_extinguisher", "hose_cabinet", "fdc", "standpipe", "unspecified"],
     "plumbing_fixture": ["water_closet", "lavatory", "sink", "urinal", "shower", "drinking_fountain", "unspecified"],
     "drain": ["floor_drain", "roof_drain", "trench_drain", "cleanout", "unspecified"],
     "door": ["single_swing", "double_swing", "sliding", "revolving", "overhead", "unspecified"],
     "window": ["fixed", "casement", "sliding", "storefront", "unspecified"],
 }
+
+
+@lru_cache(maxsize=1)
+def _cached_electrical_device_catalog() -> dict[str, Any]:
+    catalog_path = Path(__file__).resolve().parent / "electrical_device_catalog.json"
+    if catalog_path.is_file():
+        return json.loads(catalog_path.read_text(encoding="utf-8"))
+    return {
+        "format_version": 1,
+        "summary": {"total_devices": 0, "categories_count": 0},
+        "categories": [],
+        "devices": [],
+    }
+
+
+def load_electrical_device_catalog() -> dict[str, Any]:
+    """Return a copy of the curated electrical device catalog."""
+    return json.loads(json.dumps(_cached_electrical_device_catalog()))
 
 
 def discipline_for(family: str) -> str:
@@ -252,7 +217,7 @@ class Instance:
             "instance_id", "symbol_family", "symbol_variant", "discipline",
             "device_type", "bbox_xyxy", "bbox_rotated", "attributes_from_text",
             "device_attributes", "rotation_degrees", "is_truncated", "is_occluded",
-            "uncertain", "anchors", "snap", "snap_vector",
+            "uncertain", "anchors", "snap", "snap_vector", "bbox_norm",
         }
         extra = {k: v for k, v in d.items() if k not in known}
         if "bbox_rotated" in d and d["bbox_rotated"] is not None:
@@ -303,7 +268,10 @@ class Sheet:
     @classmethod
     def load(cls, path) -> "Sheet":
         from pathlib import Path
-        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Sheet":
         known = {"format_version", "source_id", "source_license", "project_family_id",
                  "document_id", "page_index", "source_type", "image_path",
                  "image_sha256", "image_width", "image_height", "coordinate_system",
@@ -342,7 +310,14 @@ class Sheet:
             "instances": [i.to_dict() for i in self.instances],
         }
         d.update(self.extra)
-        return d
+        from annotator import coordinates
+        return coordinates.with_page_relative_document(d)
+
+    def rescaled(self, width: int, height: int) -> "Sheet":
+        """This sheet on a raster of another size: every box keeps its place
+        on the drawing because positions are stored page-relative."""
+        from annotator import coordinates
+        return Sheet.from_dict(coordinates.rescale_document(self.to_dict(), width, height))
 
     def save(self, path) -> None:
         from pathlib import Path

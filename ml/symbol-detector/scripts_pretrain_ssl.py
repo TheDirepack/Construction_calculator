@@ -1,8 +1,10 @@
 """Build a split-safe blueprint-only SSL pretraining manifest and train YOLO26n-P2.
 
 Strictly excludes all validation and test plans:
-  - CubiCasa5K official: train.txt ONLY (val.txt and test.txt excluded)
-  - FloorPlanCAD full: train-00 / train-01 clean PNGs ONLY (test-00 and coco_vis excluded)
+  - CubiCasa5K official: train.txt ONLY (val.txt and test.txt excluded), every floor
+  - FloorPlanCAD: every clean PNG in 5_datasets/floorplancad_full/extracted (coco_vis
+    excluded; its test archive is not an evaluation set for this detector)
+  - ArchCAD: every PNG in 5_datasets/archcad_400k/extracted/png (training only)
   - Rendered vector layouts: excludes any layout ID in cubicasa5k_hf/{val,test}.jsonl
     or resplan/{val,test}.jsonl
   - Curated page pool (background, reserve, label_queue): excludes quarantined/junk
@@ -41,6 +43,7 @@ def _worker_init(_worker_id: int) -> None:
 from blueprint_symbols.ssl_pretrain import (
     BlueprintSSLDataset,
     BlueprintSSLLoss,
+    batch_to_device,
     Yolo26P2SSLModel,
     group_is_holdout,
 )
@@ -137,14 +140,16 @@ def build_pretrain_manifests(
         except Exception:
             pass
 
-    # The evaluation folder can be populated after a page has already been
-    # rendered into the persistent pool. Match its original source filename
-    # and exclude the entire cached project, including its labeled crops.
-    eval_dir = data_root / '1_blueprints' / 'evaluation'
-    eval_sources = {
-        path.name.casefold() for path in eval_dir.rglob('*')
-        if path.is_file() and path.suffix.lower() in {'.pdf', '.png', '.jpg', '.jpeg', '.tif', '.tiff', '.webp'}
-    } if eval_dir.is_dir() else set()
+    # Training drawings are the PDFs directly in 1_blueprints, evaluation
+    # drawings those in 1_blueprints/evaluation; both read from disk now
+    # (blueprint_sets), no index or held-out manifest. Every PDF page is
+    # rendered on demand at the chosen training scale.
+    from blueprint_symbols.blueprint_sets import BlueprintSets, blueprint_sets, pdf_page_entries
+    try:
+        sets = blueprint_sets(data_root)
+    except FileNotFoundError:            # a data root of other sources only
+        sets = BlueprintSets(root=data_root / '1_blueprints', train={}, evaluation={})
+    eval_sources = set(sets.evaluation)
     locked_eval_groups.update(
         re.sub(r'[^a-zA-Z0-9_-]+', '_', Path(name).stem).strip('_').lower()
         for name in eval_sources
@@ -163,46 +168,26 @@ def build_pretrain_manifests(
                 if Path(source).name.casefold() in eval_sources or '/evaluation/' in source.lower():
                     locked_eval_groups.add(gid)
 
-    from scripts_index_real_pdfs import reserved_sources
-    reserved_file = work_root / "heldout_real_pdfs.json"
-    reserved_paths, reserved_groups = reserved_sources(
-        reserved_file if reserved_file.is_file() else None, data_root.resolve()
-    )
-
-    # Direct PDF page catalog: all eligible pages, no 24 MP intermediates.
-    # Exclude reserved/locked groups *before* either SSL training or validation.
-    pdf_index_file = work_root / "pdf_page_index" / "index.json"
     indexed_pdf_paths: set[str] = set()
     pdf_train: dict[str, list[dict[str, Any]]] = defaultdict(list)
     pdf_val: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    if pdf_index_file.is_file():
-        index = json.loads(pdf_index_file.read_text())
-        if index.get("format_version") != 1:
-            raise ValueError("Unsupported direct PDF page index version")
-        if Path(index.get("data_root", "")).resolve() != data_root.resolve():
-            raise ValueError("PDF index was built against a different data_root")
-        for rel, info in sorted(index.get("documents", {}).items()):
-            gid = str(info.get("project_family_id", "")).strip()
-            source = str((data_root / rel).resolve())
-            if not gid or gid in reserved_groups or source in reserved_paths:
-                continue
-            if gid in locked_eval_groups:
-                continue
-            pages = info.get("pages", [])
-            if not pages:
-                continue
-            # Include the actual source size/mtime in the training fingerprint
-            # so a replaced PDF with unchanged page count cannot silently
-            # change the image distribution during checkpoint resume.
-            pages = [
-                {**item, "pdf_source_signature": info.get("signature")}
-                for item in pages
-            ]
-            # Source PDF is the unit of train/validation isolation. Never split
-            # different pages from the same original PDF across partitions.
-            target = pdf_val if group_is_holdout(gid, val_fraction=pool_val_fraction) else pdf_train
-            target[gid].extend(pages)
-            indexed_pdf_paths.add(source)
+    unreadable_pdfs = 0
+    for pdf in sets.training_pdfs():
+        try:
+            pages = pdf_page_entries(pdf)
+        except Exception:
+            unreadable_pdfs += 1
+            continue
+        if not pages:
+            continue
+        gid = pages[0]['project_family_id']
+        if gid in locked_eval_groups:
+            continue
+        # Source PDF is the unit of train/validation isolation. Never split
+        # different pages from the same original PDF across partitions.
+        target = pdf_val if group_is_holdout(gid, val_fraction=pool_val_fraction) else pdf_train
+        target[gid].extend(pages)
+        indexed_pdf_paths.add(str(pdf.resolve()))
 
     train_buckets: dict[str, dict[str, Any]] = {}
     val_buckets: dict[str, dict[str, Any]] = {}
@@ -211,8 +196,9 @@ def build_pretrain_manifests(
         'included_counts': defaultdict(int),
         'val_monitor_counts': defaultdict(int),
         'locked_eval_groups_count': len(locked_eval_groups),
-        'explicit_reserved_pdf_groups_count': len(reserved_groups),
-        'explicit_reserved_pdf_paths_count': len(reserved_paths),
+        'training_pdfs_in_folder': len(sets.train),
+        'evaluation_pdfs_in_folder': len(sets.evaluation),
+        'unreadable_training_pdfs': unreadable_pdfs,
         'direct_pdf_sources': len(indexed_pdf_paths),
         'direct_pdf_pages_train': sum(len(p) for p in pdf_train.values()),
         'direct_pdf_pages_val_monitor': sum(len(p) for p in pdf_val.values()),
@@ -254,8 +240,14 @@ def build_pretrain_manifests(
             gid = str(doc.get('project_family_id') or jpath.stem)
             src_path = str((doc.get('pool') or {}).get('source_path') or jpath.name)
             source_file = str((data_root / src_path).resolve())
-            if gid in reserved_groups or source_file in reserved_paths:
-                audit['excluded_counts']['explicit_reserved_raster_source'] += 1
+            src_name = Path(src_path).name.casefold()
+            if src_name in sets.evaluation:
+                audit['excluded_counts']['pool_render_of_evaluation_drawing'] += 1
+                continue
+            if src_name in sets.train:
+                # The training PDFs are read page by page above; an old render
+                # of the same PDF (at any former path) would count it twice.
+                audit['excluded_counts']['replaced_by_direct_pdf'] += 1
                 continue
             if source_file in indexed_pdf_paths:
                 # Prefer fresh PDF-native crops, avoid doubling the same page
@@ -321,10 +313,11 @@ def build_pretrain_manifests(
             if rel_id in cc_val_ids or rel_id in cc_test_ids:
                 audit['excluded_counts']['cubicasa_overlap'] += 1
                 continue
-            img = (cc_root / rel_id / 'F1_scaled.png').resolve()
-            if img.is_file():
-                cc_tr_groups[f'cubicasa_{rel_id.replace("/", "_")}'] = [str(img)]
-                audit['included_counts']['cubicasa5k_train'] += 1
+            # Every floor of the plan (F1..F4), one group per plan.
+            floors = sorted(str(p.resolve()) for p in (cc_root / rel_id).glob('F*_scaled.png'))
+            if floors:
+                cc_tr_groups[f'cubicasa_{rel_id.replace("/", "_")}'] = floors
+                audit['included_counts']['cubicasa5k_train'] += len(floors)
         for rel_id in sorted(cc_val_ids):
             img = (cc_root / rel_id / 'F1_scaled.png').resolve()
             if img.is_file():
@@ -337,19 +330,59 @@ def build_pretrain_manifests(
         if cc_va_groups:
             val_buckets['cubicasa5k_val_readonly'] = {'weight': 0.30, 'groups': cc_va_groups}
 
-    # 3. FloorPlanCAD full train PNGs ONLY (never test-00.tar.xz, never coco_vis)
-    if fpcad_train_dir and fpcad_train_dir.is_dir():
+    # 3. FloorPlanCAD: every clean PNG found at runtime in the dataset folder
+    # (train and test archives alike: neither is an evaluation set for this
+    # detector, which is evaluated on 1_blueprints/evaluation only), plus an
+    # older extracted folder if given. Never coco_vis (drawn-on annotations).
+    fp_pngs: dict[str, Path] = {}
+    for folder in (fpcad_train_dir, data_root / '5_datasets' / 'floorplancad_full' / 'extracted'):
+        if folder and folder.is_dir():
+            for png in sorted(folder.glob('*.png')):
+                fp_pngs.setdefault(png.name, png.resolve())
+    if fp_pngs:
         fp_groups: dict[str, list[str]] = defaultdict(list)
-        for png in sorted(fpcad_train_dir.glob('*.png')):
-            drawing = png.stem.split('-')[0]
-            gid = f'floorplancad_{drawing}'
+        for name, png in sorted(fp_pngs.items()):
+            gid = f'floorplancad_{png.stem.split("-")[0]}'
             if gid in locked_eval_groups:
                 audit['excluded_counts']['floorplancad_locked_eval'] += 1
                 continue
-            fp_groups[gid].append(str(png.resolve()))
+            fp_groups[gid].append(str(png))
             audit['included_counts']['floorplancad_train'] += 1
         if fp_groups:
             train_buckets['floorplancad_train'] = {'weight': 0.18, 'groups': dict(fp_groups)}
+
+    # 3b. ArchCAD: 14 m x 14 m slices of architectural CAD plans, read from
+    # the dataset folder at runtime. Training only; one group per slice (the
+    # release gives no drawing ID to group slices by).
+    archcad_dir = data_root / '5_datasets' / 'archcad_400k' / 'extracted' / 'png'
+    if archcad_dir.is_dir():
+        ac_groups = {f'archcad_{png.stem}': [str(png.resolve())]
+                     for png in sorted(archcad_dir.rglob('*.png'))}
+        if ac_groups:
+            train_buckets['archcad_train'] = {'weight': 0.12, 'groups': ac_groups}
+            audit['included_counts']['archcad_train'] = len(ac_groups)
+
+    # 3c. Walls only, proven: ArchCAD and FloorPlanCAD label every line, so
+    # their walls / columns / windows / grid lines are drawn at load time with
+    # everything else left out (blueprint_symbols/vector_walls.py). Symbol-free
+    # buckets get the heaviest mutation (see BlueprintSSLDataset).
+    walls_groups: dict[str, list[dict[str, Any]]] = {}
+    vector_sources = (
+        ('archcad', data_root / '5_datasets' / 'archcad_400k' / 'extracted' / 'json', '*.json'),
+        ('floorplancad', data_root / '5_datasets' / 'floorplancad_full' / 'extracted', '*.svg'),
+    )
+    for fmt, folder, pattern in vector_sources:
+        if not folder.is_dir():
+            continue
+        files = sorted(folder.rglob(pattern) if fmt == 'archcad' else folder.glob(pattern))
+        for f in files:
+            path = str(f.resolve())
+            walls_groups[f'walls_{fmt}_{f.stem}'] = [
+                {'image_path': path, 'vector_walls': path, 'format': fmt}]
+        audit['included_counts'][f'walls_only_{fmt}'] = len(files)
+    if walls_groups:
+        train_buckets['walls_only_cad'] = {'weight': 0.10, 'symbol_free': True,
+                                           'groups': walls_groups}
 
     # 4. Rendered vector layouts: exclude ALL cubicasa5k_hf / resplan val & test IDs
     bl_dir = pool_dir / 'background_layouts'
@@ -377,16 +410,19 @@ def build_pretrain_manifests(
             bl_groups[gid] = [str(img_path)]
             audit['included_counts']['rendered_layouts_train'] += 1
         if bl_groups:
-            train_buckets['rendered_layouts_train'] = {'weight': 0.04, 'groups': bl_groups}
+            # Walls and openings only, drawn by adapters/render_layouts.py.
+            train_buckets['rendered_layouts_train'] = {'weight': 0.06, 'symbol_free': True,
+                                                       'groups': bl_groups}
 
     # 5. Real, verified positive device boxes guide SSL crop selection. This
     # does NOT assert that all symbols have been labeled, and it never turns
     # unannotated regions into supervised detection negatives.
     labeled_tr: dict[str, list[dict[str, Any]]] = defaultdict(list)
     labeled_va: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for jpath in sorted(set(labeled_annotations or [])):
+    from blueprint_symbols.label_schema import expand_page_paths, read_page
+    for jpath in sorted(set(expand_page_paths(labeled_annotations or []))):
         try:
-            doc = json.loads(jpath.read_text())
+            doc = read_page(jpath)
         except (OSError, ValueError):
             audit['excluded_counts']['invalid_labeled_json'] += 1
             continue
@@ -405,7 +441,10 @@ def build_pretrain_manifests(
             continue
         if groups:
             gid = next(iter(groups))
-        if not gid or gid in locked_eval_groups or gid in reserved_groups:
+        if source and sets.role(source) != 'train':
+            audit['excluded_counts']['labeled_not_a_training_drawing'] += 1
+            continue
+        if not gid or gid in locked_eval_groups:
             audit['excluded_counts']['labeled_locked_or_missing_group'] += 1
             continue
         imgpath = (jpath.parent / str(doc.get('image_path', ''))).resolve()
@@ -484,6 +523,25 @@ def neca_source_fingerprint(symbol_dir: Path | None) -> str | None:
     return digest.hexdigest()
 
 
+def load_extra_glyphs(args: argparse.Namespace) -> tuple[list, dict]:
+    """Symbol drawings beyond NECA: crop libraries and verified-label crops."""
+    from blueprint_symbols.symbol_library import library_glyphs
+    glyphs, report = [], {}
+    for root in getattr(args, 'symbol_library', None) or []:
+        got, rep = library_glyphs(root, labeled_only=False)
+        glyphs += got
+        report[str(root)] = rep['counts']
+    stores = getattr(args, 'label_store', None) or []
+    if stores:
+        from annotator import label_store
+        from blueprint_symbols.verified_symbols import verified_symbol_glyphs
+        pages = [p for store in stores for p in label_store.training_pages(store, data_root=args.data_root)]
+        got, rep = verified_symbol_glyphs(pages, allow_complete=True)
+        glyphs += got
+        report['verified_labels'] = rep['counts']
+    return glyphs, report
+
+
 def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Namespace) -> str:
     """Fingerprint the source manifest and training settings for safe resume.
 
@@ -528,6 +586,9 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     conf["clean_sampling_policy"] = "end_to_end_undistorted_crop_v1"
     conf["mask_visibility_policy"] = "known_inserted_symbols_max_60_percent_v1"
     conf["neca_svg_bank_sha256"] = neca_source_fingerprint(args.neca_dir)
+    if getattr(args, 'extra_glyphs_sha256', None):
+        conf["extra_symbol_glyphs_sha256"] = args.extra_glyphs_sha256
+        conf["library_symbol_share"] = args.library_symbol_share
     manifest = {"format": 1, "settings": conf,
                 "train": train_manifest, "validation": val_manifest}
     return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
@@ -651,9 +712,8 @@ def accumulated_training_update(
         n = int(deg.shape[0])
         if n < 1 or total + n > effective_batch:
             raise ValueError("microbatches exceed configured effective batch")
-        deg = deg.to(device, non_blocking=device.type == "cuda")
-        clean = clean.to(device, non_blocking=device.type == "cuda")
-        mask = mask.to(device, non_blocking=device.type == "cuda")
+        deg, clean, mask = batch_to_device(deg, clean, mask, device,
+                                           non_blocking=device.type == "cuda")
         context = (torch.amp.autocast("cuda", dtype=torch.float16)
                    if device.type == "cuda" else nullcontext())
         with context:
@@ -730,6 +790,12 @@ def train(args: argparse.Namespace) -> None:
             Path(f) for pattern in args.labeled_annotations for f in glob.glob(pattern, recursive=True)
         ],
     )
+    extra_glyphs, extra_report = load_extra_glyphs(args)
+    audit['extra_symbol_glyphs'] = {'total': len(extra_glyphs), 'sources': extra_report,
+                                    'library_symbol_share': getattr(args, 'library_symbol_share', 0.5)}
+    if extra_glyphs:
+        from blueprint_symbols.symbol_library import glyph_fingerprint
+        args.extra_glyphs_sha256 = glyph_fingerprint(extra_glyphs)
     identity = run_fingerprint(train_manifest, val_manifest, args)
     prior_fingerprint_file = out_dir / "run_fingerprint.txt"
     existing_checkpoint = out_dir / "last_pretrain.pt"
@@ -766,6 +832,19 @@ def train(args: argparse.Namespace) -> None:
     (out_dir / "run_fingerprint.txt").write_text(identity + "\n")
     print(f'Pretrain run fingerprint: {identity}', flush=True)
 
+    # Exact duplicate PDF pages train once: one shared fingerprint cache,
+    # filled as pages are picked. Evaluation pages claim their fingerprints
+    # first (hashed once, cached), so identical training pages never train.
+    from blueprint_symbols.blueprint_sets import blueprint_sets
+    from blueprint_symbols.page_hash_cache import PageHashCache
+    page_hash_cache = Path(args.work_root) / 'pdf_page_hashes.sqlite'
+    try:
+        claimed = PageHashCache(page_hash_cache).register_evaluation(
+            blueprint_sets(args.data_root).pdfs('evaluation'))
+        print(f'Evaluation page fingerprints claimed: {claimed}', flush=True)
+    except FileNotFoundError:
+        pass
+
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     device = torch.device('cuda:0')
@@ -787,14 +866,19 @@ def train(args: argparse.Namespace) -> None:
         'placement_chaos': args.placement_chaos,
         'page_chaos_probability': args.page_chaos_probability,
         'page_chaos_strength': args.page_chaos_strength,
+        'extra_glyphs': extra_glyphs,
+        'library_symbol_share': getattr(args, 'library_symbol_share', 0.5),
+        'page_hash_cache': page_hash_cache,
     }
     train_ds = BlueprintSSLDataset(
         train_manifest, size=args.imgsz, items_per_epoch=args.items_per_epoch,
-        seed=args.seed, **data_opts,
+        seed=args.seed, uint8_output=True,
+        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **data_opts,
     )
     val_ds = BlueprintSSLDataset(
         val_manifest, size=args.imgsz, items_per_epoch=args.val_items,
-        seed=args.seed + 9999, deterministic_eval=True, **data_opts,
+        seed=args.seed + 9999, deterministic_eval=True, uint8_output=True,
+        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **data_opts,
     ) if val_manifest['buckets'] else None
 
     microbatch, accumulate = resolve_batch_plan(
@@ -933,9 +1017,7 @@ def train(args: argparse.Namespace) -> None:
             vitems = 0
             with torch.inference_mode():
                 for deg, clean, mask in val_loader:
-                    deg = deg.to(device, non_blocking=True)
-                    clean = clean.to(device, non_blocking=True)
-                    mask = mask.to(device, non_blocking=True)
+                    deg, clean, mask = batch_to_device(deg, clean, mask, device)
                     with torch.amp.autocast('cuda', dtype=torch.float16):
                         pred = model(deg)
                         _, vstats = criterion(pred, clean, mask)
@@ -1009,6 +1091,14 @@ def main() -> None:
                    help='Verified positive device JSONs used for device-centered SSL crops')
     p.add_argument('--neca-dir', type=Path, default=None,
                    help='NECA_100_Vector_Library containing symbols.json and all vector SVGs')
+    p.add_argument('--symbol-library', type=Path, action='append', default=[],
+                   help='Crop library (legend_symbol_crops, harvested_symbols) whose non-rejected drawings '
+                        'are composited next to NECA glyphs; repeatable')
+    p.add_argument('--label-store', type=Path, action='append', default=[],
+                   help='Also composite crops of human-verified boxes from this label store '
+                        '(training drawings only: 1_blueprints/*.pdf, never 1_blueprints/evaluation)')
+    p.add_argument('--library-symbol-share', type=float, default=0.5,
+                   help='Probability an inserted symbol comes from the libraries instead of NECA')
     p.add_argument('--max-symbols', type=int, default=16,
                    help='Random number of synthetic symbols per crop: 0..N (inclusive)')
     p.add_argument('--symbol-min-px', type=float, default=12.0)

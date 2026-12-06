@@ -55,4 +55,26 @@ class DrawingHistoryTest {
         for (i in 1..5) history = history.push(i)
         assertEquals(listOf(3, 4, 5), history.undoStack)
     }
+
+    @Test fun retainedStatesTracksUndoAndRedoBranchesUntilClearedOrEvicted() {
+        var history = DrawingHistory<String>(maxEntries = 2)
+        assertEquals(emptyList<String>(), history.retainedStates())
+
+        history = history.push("v0").push("v1").push("v2")
+        assertEquals(listOf("v1", "v2"), history.retainedStates())
+
+        val (_, undone) = history.undo("v3")!!
+        assertEquals(listOf("v1", "v3"), undone.retainedStates())
+
+        val (_, undoneAll) = undone.undo("v2")!!
+        assertEquals(listOf("v3", "v2"), undoneAll.retainedStates())
+
+        val (_, redone) = undoneAll.redo("v1")!!
+        assertEquals(listOf("v1", "v3"), redone.retainedStates())
+
+        val branched = redone.push("v2-branch")
+        assertEquals(listOf("v1", "v2-branch"), branched.retainedStates())
+
+        assertEquals(emptyList<String>(), branched.clear().retainedStates())
+    }
 }

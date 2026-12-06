@@ -15,23 +15,35 @@ import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
+import com.thedirepack.constructioncalc.core.model.PlanCustomSymbol
 import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
+import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
 import com.thedirepack.constructioncalc.core.model.measurePath
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.multipdf.LayerUtility
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.PDResources
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.font.PDFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.interactive.action.PDActionGoTo
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageDestination
 import com.tom_roush.pdfbox.util.Matrix
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
@@ -41,6 +53,9 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+/** Controls whether a single-sheet or viewport-crop export preserves vector PDF content or flattens to a raster snapshot. */
+enum class PlanSheetExportMode { VECTOR, RASTER }
 
 /** Bounds in displayed source-page points, with the origin at the top left. */
 data class PlanExportCrop(val left: Float, val top: Float, val right: Float, val bottom: Float) {
@@ -53,7 +68,53 @@ data class PlanExportCrop(val left: Float, val top: Float, val right: Float, val
     val height: Float get() = bottom - top
 }
 
+/**
+ * Computes the PDF transform matrix that maps unrotated source page coordinates inside
+ * `[cropX, cropX + cropW] × [cropY, cropY + cropH]` to output page coordinates inside the
+ * region placed at `(contentLeft, contentBottom)`.
+ */
+internal fun vectorSheetSourceMatrix(
+    cropX: Float,
+    cropY: Float,
+    cropW: Float,
+    cropH: Float,
+    rotationDegrees: Int,
+    region: PlanExportCrop,
+    contentLeft: Float,
+    contentBottom: Float,
+): Matrix {
+    val rot = ((rotationDegrees % 360) + 360) % 360
+    val displayedH = if (rot == 90 || rot == 270) cropW else cropH
+    val shiftX = contentLeft - region.left
+    val shiftY = contentBottom - (displayedH - region.bottom)
+    return when (rot) {
+        90 -> Matrix(0f, -1f, 1f, 0f, shiftX - cropY, shiftY + cropX + cropW)
+        180 -> Matrix(-1f, 0f, 0f, -1f, shiftX + cropX + cropW, shiftY + cropY + cropH)
+        270 -> Matrix(0f, 1f, -1f, 0f, shiftX + cropY + cropH, shiftY - cropX)
+        else -> Matrix(1f, 0f, 0f, 1f, shiftX - cropX, shiftY - cropY)
+    }
+}
+
 object PlanExports {
+    fun pdfBoxMemory(cacheDir: File, fileLengthBytes: Long = Long.MAX_VALUE): MemoryUsageSetting {
+        val scratchDir = File(cacheDir, "pdfbox-scratch").apply { mkdirs() }
+        return if (fileLengthBytes >= 16L * 1024 * 1024) {
+            MemoryUsageSetting.setupTempFileOnly().setTempDir(scratchDir)
+        } else {
+            MemoryUsageSetting.setupMixed(8L * 1024 * 1024).setTempDir(scratchDir)
+        }
+    }
+
+    fun clearDashCache() {
+        dashCache.evictAll()
+    }
+
+    private fun validateSourcePdf(source: File) {
+        if (!source.isFile) throw IOException("The original PDF is missing. Re-import it and try again.")
+        val head = source.inputStream().use { it.readNBytesCompat(PlanFiles.PDF_HEADER_WINDOW) }
+        PlanFiles.pdfHeaderProblem(head)?.let { throw IOException(it) }
+    }
+
     fun writeJson(drawing: PlanDrawing, out: OutputStream) {
         val bytes = DrawingJson.encode(drawing).encodeToByteArray()
         if (bytes.size > PlanFiles.MAX_JSON_BYTES) throw IOException("Drawing JSON is too large to export.")
@@ -69,6 +130,29 @@ object PlanExports {
         routeLabel: (runId: String) -> String = { "Run" },
     ) {
         val source = PlanFiles(context).file(drawing.sha256)
+        writePdf(
+            source = source,
+            cacheDir = context.cacheDir,
+            drawing = drawing,
+            out = out,
+            format = format,
+            routeLabel = routeLabel,
+            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
+        )
+    }
+
+    internal fun writePdf(
+        source: File,
+        cacheDir: File,
+        drawing: PlanDrawing,
+        out: OutputStream,
+        format: (Quantity) -> String,
+        routeLabel: (runId: String) -> String = { "Run" },
+        initPdfBox: () -> Unit = {},
+        overlayWriter: (File, File, PlanDrawing, List<Int>, (Quantity) -> String, (String) -> String) -> List<Pair<Int, Int>> =
+            { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = true) },
+    ) {
+        validateSourcePdf(source)
         val markedPages = (
             drawing.marks.map { it.page } +
                 drawing.measurements.map { it.page } +
@@ -81,24 +165,20 @@ object PlanExports {
             source.inputStream().use { it.copyTo(out) }
             return
         }
-        val overlay = File.createTempFile("plan-overlay-", ".pdf", context.cacheDir)
+        val overlay = File.createTempFile("plan-overlay-", ".pdf", cacheDir)
         try {
-            val sizes = writeOverlay(source, overlay, drawing, markedPages, format, routeLabel)
-            PDFBoxResourceLoader.init(context.applicationContext)
-            val memory = { MemoryUsageSetting.setupMixed(24L * 1024 * 1024).setTempDir(context.cacheDir) }
-            PDDocument.load(source, memory()).use { original ->
-                PDDocument.load(overlay, memory()).use { markup ->
+            val sizes = overlayWriter(source, overlay, drawing, markedPages, format, routeLabel)
+            initPdfBox()
+            PDDocument.load(source, pdfBoxMemory(cacheDir, source.length())).use { original ->
+                original.isAllSecurityToBeRemoved = true
+                PDDocument.load(overlay, pdfBoxMemory(cacheDir, overlay.length())).use { markup ->
                     val layers = LayerUtility(original)
                     markedPages.forEachIndexed { index, pageNumber ->
-                        val page = original.getPage(pageNumber)
-                        val form = layers.importPageAsForm(markup, index)
-                        val (width, height) = sizes[index]
-                        PDPageContentStream(original, page, PDPageContentStream.AppendMode.APPEND, true, true).use { stream ->
-                            stream.saveGraphicsState()
-                            stream.transform(overlayMatrix(page, width.toFloat(), height.toFloat()))
-                            stream.drawForm(form)
-                            stream.restoreGraphicsState()
+                        if (pageNumber !in 0 until original.numberOfPages) {
+                            throw IOException("A markup refers to a missing PDF page.")
                         }
+                        val page = original.getPage(pageNumber)
+                        appendOverlayForm(original, page, layers, markup, index, sizes[index])
                     }
                     original.save(out)
                 }
@@ -115,18 +195,27 @@ object PlanExports {
         markedPages: List<Int>,
         format: (Quantity) -> String,
         routeLabel: (String) -> String,
+        includeRevisionStamp: Boolean = true,
     ): List<Pair<Int, Int>> {
         val descriptor = ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY)
         val renderer = try {
             PdfRenderer(descriptor)
-        } catch (error: Exception) {
+        } catch (error: OutOfMemoryError) {
+            descriptor.close()
+            throw IOException("Not enough memory to render this PDF.", error)
+        } catch (error: Throwable) {
             descriptor.close()
             throw error
         }
         val sizes = renderer.use {
             markedPages.map { page ->
                 if (page !in 0 until it.pageCount) throw IOException("A markup refers to a missing PDF page.")
-                it.openPage(page).use { original -> original.width to original.height }
+                it.openPage(page).use { original ->
+                    if (original.width <= 0 || original.height <= 0) {
+                        throw IOException("A PDF page has invalid dimensions.")
+                    }
+                    original.width to original.height
+                }
             }
         }
         val document = PdfDocument()
@@ -135,7 +224,7 @@ object PlanExports {
                 val (width, height) = sizes[index]
                 val page = document.startPage(PdfDocument.PageInfo.Builder(width, height, index + 1).create())
                 try {
-                    drawAnnotations(page.canvas, drawing, pageNumber, format, routeLabel, includeRevisionStamp = true)
+                    drawAnnotations(page.canvas, drawing, pageNumber, format, routeLabel, includeRevisionStamp)
                 } finally {
                     document.finishPage(page)
                 }
@@ -180,8 +269,9 @@ object PlanExports {
             val measured = drawing.dimensionLength(mark)?.let { "≈ ${format(it)}" } ?: "Uncalibrated"
             if (mark.text.isBlank()) measured else "${mark.text}: $measured"
         }
-        drawing.marks.filter { it.page == pageNumber }.forEach {
-            drawPlanMark(canvas, it, dimensionLabel = dimensionFormatter)
+        // Exports show what counts: pending and rejected detections stay in the app.
+        drawing.marks.filter { it.page == pageNumber && it.symbol?.counts != false }.forEach {
+            drawPlanMark(canvas, it, dimensionLabel = dimensionFormatter, customSymbols = drawing.customSymbols, showReview = false)
         }
         drawing.paths.filter { it.page == pageNumber }.forEach { savedPath ->
             val androidPath = Path().apply {
@@ -232,8 +322,7 @@ object PlanExports {
             paint.textSize = 10f
             paint.typeface = Typeface.DEFAULT_BOLD
             val start = route.points.first()
-            val name = routeLabel(route.runId)
-            val label = if (route.circuitTag.isBlank()) name else "$name · ${route.circuitTag}"
+            val label = routeAnnotationLabel(route, routeLabel)
             canvas.drawText(label, start.x.toFloat() + 3f, start.y.toFloat() - 4f, paint)
         }
         drawing.measurements.filter { it.page == pageNumber }.forEach { measure ->
@@ -264,7 +353,11 @@ object PlanExports {
         }
     }
 
-    /** A flattened sheet or viewport crop. Only visible pixels enter the exported PDF. */
+    /**
+     * Exports a single sheet or viewport crop. By default ([vector] = true), preserves native
+     * vector linework and searchable text with PDFBox; pass [vector] = false for a flattened
+     * raster snapshot via [writeSheetRasterPdf].
+     */
     fun writeSheetPdf(
         context: Context,
         drawing: PlanDrawing,
@@ -272,38 +365,497 @@ object PlanExports {
         crop: PlanExportCrop?,
         out: OutputStream,
         format: (Quantity) -> String,
-        routeLabel: (String) -> String,
+        routeLabel: (String) -> String = { "Run" },
+        vector: Boolean = true,
+    ) {
+        if (!vector) {
+            writeSheetRasterPdf(context, drawing, source, crop, out, format, routeLabel)
+            return
+        }
+        require(source.drawingId == drawing.id && source.sha256 == drawing.sha256)
+        val file = PlanFiles(context).file(source.sha256)
+        writeSheetVectorPdf(
+            sourceFile = file,
+            cacheDir = context.cacheDir,
+            drawing = drawing,
+            source = source,
+            crop = crop,
+            out = out,
+            format = format,
+            routeLabel = routeLabel,
+            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
+        )
+    }
+
+    /** Exports one sheet or viewport crop using an explicit [PlanSheetExportMode]. */
+    fun writeSheetPdf(
+        context: Context,
+        drawing: PlanDrawing,
+        source: PlanSheetSource,
+        crop: PlanExportCrop?,
+        out: OutputStream,
+        format: (Quantity) -> String,
+        routeLabel: (String) -> String = { "Run" },
+        mode: PlanSheetExportMode,
+    ) = writeSheetPdf(
+        context = context,
+        drawing = drawing,
+        source = source,
+        crop = crop,
+        out = out,
+        format = format,
+        routeLabel = routeLabel,
+        vector = mode == PlanSheetExportMode.VECTOR,
+    )
+
+    /** A flattened sheet or viewport crop. Only visible pixels enter the exported PDF. */
+    fun writeSheetRasterPdf(
+        context: Context,
+        drawing: PlanDrawing,
+        source: PlanSheetSource,
+        crop: PlanExportCrop?,
+        out: OutputStream,
+        format: (Quantity) -> String,
+        routeLabel: (String) -> String = { "Run" },
     ) {
         require(source.drawingId == drawing.id && source.sha256 == drawing.sha256)
         val file = PlanFiles(context).file(source.sha256)
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-            PdfRenderer(descriptor).use { renderer ->
-                renderer.openPage(source.page).use { page ->
-                    val region = crop ?: PlanExportCrop(0f, 0f, page.width.toFloat(), page.height.toFloat())
-                    require(region.right <= page.width && region.bottom <= page.height)
-                    val detail = min(3f, 4096f / maxOf(region.width, region.height))
-                    val bitmap = Bitmap.createBitmap(
-                        ceil(region.width * detail).toInt().coerceAtLeast(1),
-                        ceil(region.height * detail).toInt().coerceAtLeast(1),
-                        Bitmap.Config.ARGB_8888,
+        validateSourcePdf(file)
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = try {
+            PdfRenderer(descriptor)
+        } catch (oom: OutOfMemoryError) {
+            descriptor.close()
+            throw IOException("Not enough memory to render this sheet.", oom)
+        } catch (error: Throwable) {
+            descriptor.close()
+            throw error
+        }
+        renderer.use { r ->
+            if (source.page !in 0 until r.pageCount) {
+                throw IOException("Sheet refers to missing PDF page ${source.page + 1}.")
+            }
+            r.openPage(source.page).use { page ->
+                if (page.width <= 0 || page.height <= 0) {
+                    throw IOException("This PDF page has invalid dimensions.")
+                }
+                val region = crop ?: PlanExportCrop(0f, 0f, page.width.toFloat(), page.height.toFloat())
+                require(
+                    region.width > 0f &&
+                        region.height > 0f &&
+                        region.left >= -1f &&
+                        region.top >= -1f &&
+                        region.right <= page.width + 1f &&
+                        region.bottom <= page.height + 1f,
+                )
+                val clamped = PlanExportCrop(
+                    left = region.left.coerceIn(0f, page.width.toFloat()),
+                    top = region.top.coerceIn(0f, page.height.toFloat()),
+                    right = region.right.coerceIn(0f, page.width.toFloat()),
+                    bottom = region.bottom.coerceIn(0f, page.height.toFloat()),
+                )
+                require(clamped.width > 0f && clamped.height > 0f)
+                val staged = File.createTempFile("plan-sheet-", ".pdf", context.cacheDir)
+                try {
+                    renderRasterSheet(page, drawing, source, clamped, staged, format, routeLabel)
+                    staged.inputStream().use { it.copyTo(out) }
+                } finally {
+                    staged.delete()
+                }
+            }
+        }
+    }
+
+    private fun renderRasterSheet(
+        page: PdfRenderer.Page,
+        drawing: PlanDrawing,
+        source: PlanSheetSource,
+        clamped: PlanExportCrop,
+        staged: File,
+        format: (Quantity) -> String,
+        routeLabel: (String) -> String,
+    ) {
+        var lastOom: OutOfMemoryError? = null
+        for (maxPx in floatArrayOf(2048f, 1024f)) {
+            var bitmap: Bitmap? = null
+            try {
+                val detail = min(3f, maxPx / maxOf(clamped.width, clamped.height))
+                val rendered = Bitmap.createBitmap(
+                    ceil(clamped.width * detail).toInt().coerceAtLeast(1),
+                    ceil(clamped.height * detail).toInt().coerceAtLeast(1),
+                    Bitmap.Config.ARGB_8888,
+                )
+                bitmap = rendered
+                rendered.eraseColor(Color.WHITE)
+                val map = android.graphics.Matrix().apply {
+                    setTranslate(-clamped.left, -clamped.top)
+                    postScale(rendered.width / clamped.width, rendered.height / clamped.height)
+                }
+                page.render(rendered, null, map, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                val pixels = Canvas(rendered)
+                pixels.concat(map)
+                drawAnnotations(pixels, drawing, source.page, format, routeLabel)
+                staged.outputStream().use { writeStampedSheet(rendered, clamped, source, it) }
+                return
+            } catch (oom: OutOfMemoryError) {
+                lastOom = oom
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+            }
+        }
+        throw IOException("Not enough memory to export this sheet image.", lastOom)
+    }
+
+    internal fun writeSheetPdf(
+        sourceFile: File,
+        cacheDir: File,
+        drawing: PlanDrawing,
+        source: PlanSheetSource,
+        crop: PlanExportCrop?,
+        out: OutputStream,
+        format: (Quantity) -> String,
+        routeLabel: (String) -> String = { "Run" },
+        vector: Boolean = true,
+        initPdfBox: () -> Unit = {},
+        overlayWriter: (File, File, PlanDrawing, List<Int>, (Quantity) -> String, (String) -> String) -> List<Pair<Int, Int>> =
+            { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = false) },
+        rasterWriter: (File, PlanDrawing, PlanSheetSource, PlanExportCrop?, OutputStream, (Quantity) -> String, (String) -> String) -> Unit =
+            { _, _, _, _, _, _, _ -> error("Raster fallback requires an Android Context.") },
+    ) {
+        require(source.drawingId == drawing.id && source.sha256 == drawing.sha256)
+        if (!vector) {
+            rasterWriter(sourceFile, drawing, source, crop, out, format, routeLabel)
+            return
+        }
+        writeSheetVectorPdf(
+            sourceFile = sourceFile,
+            cacheDir = cacheDir,
+            drawing = drawing,
+            source = source,
+            crop = crop,
+            out = out,
+            format = format,
+            routeLabel = routeLabel,
+            initPdfBox = initPdfBox,
+            overlayWriter = overlayWriter,
+        )
+    }
+
+    internal fun writeSheetVectorPdf(
+        sourceFile: File,
+        cacheDir: File,
+        drawing: PlanDrawing,
+        source: PlanSheetSource,
+        crop: PlanExportCrop?,
+        out: OutputStream,
+        format: (Quantity) -> String,
+        routeLabel: (String) -> String = { "Run" },
+        initPdfBox: () -> Unit = {},
+        overlayWriter: (File, File, PlanDrawing, List<Int>, (Quantity) -> String, (String) -> String) -> List<Pair<Int, Int>> =
+            { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = false) },
+    ) {
+        require(source.drawingId == drawing.id && source.sha256 == drawing.sha256)
+        validateSourcePdf(sourceFile)
+        initPdfBox()
+        PDDocument.load(sourceFile, pdfBoxMemory(cacheDir, sourceFile.length())).use { original ->
+            original.isAllSecurityToBeRemoved = true
+            if (source.page !in 0 until original.numberOfPages) {
+                throw IOException("Sheet refers to missing PDF page ${source.page + 1}.")
+            }
+            val sourcePage = original.getPage(source.page)
+            val sourceBox = sourcePage.cropBox ?: sourcePage.mediaBox
+                ?: throw IOException("This PDF page has no bounds.")
+            if (!sourceBox.width.isFinite() || !sourceBox.height.isFinite() ||
+                sourceBox.width <= 0f || sourceBox.height <= 0f
+            ) {
+                throw IOException("This PDF page has an empty crop box.")
+            }
+            val targetCropBox = crop?.let { cropBoxInUserSpace(sourceBox, sourcePage.rotation, it) }
+            if (targetCropBox != null && (
+                    !targetCropBox.width.isFinite() || !targetCropBox.height.isFinite() ||
+                        targetCropBox.width <= 0f || targetCropBox.height <= 0f
                     )
-                    try {
-                        bitmap.eraseColor(Color.WHITE)
-                        val map = android.graphics.Matrix().apply {
-                            setTranslate(-region.left, -region.top)
-                            postScale(bitmap.width / region.width, bitmap.height / region.height)
+            ) {
+                throw IOException("Invalid export crop bounds.")
+            }
+            val hasOverlay = hasPageAnnotations(drawing, source.page)
+            val overlay = if (hasOverlay) File.createTempFile("plan-sheet-overlay-", ".pdf", cacheDir) else null
+            try {
+                val sizes = if (overlay != null) {
+                    overlayWriter(sourceFile, overlay, drawing, listOf(source.page), format, routeLabel)
+                } else emptyList()
+                PDDocument(pdfBoxMemory(cacheDir, 0L)).use { exported ->
+                    exported.isAllSecurityToBeRemoved = true
+                    val page = importSinglePage(exported, sourcePage)
+                    if (overlay != null) {
+                        PDDocument.load(overlay, pdfBoxMemory(cacheDir, overlay.length())).use { markup ->
+                            val layers = LayerUtility(exported)
+                            appendOverlayForm(exported, page, layers, markup, 0, sizes[0])
                         }
-                        page.render(bitmap, null, map, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                        val pixels = Canvas(bitmap)
-                        pixels.concat(map)
-                        drawAnnotations(pixels, drawing, source.page, format, routeLabel)
-                        writeStampedSheet(bitmap, region, source, out)
-                    } finally {
-                        bitmap.recycle()
+                    }
+                    if (targetCropBox != null) {
+                        page.cropBox = targetCropBox
+                    }
+                    stampVectorHeader(exported, page, source)
+                    exported.save(out)
+                }
+            } finally {
+                overlay?.delete()
+            }
+        }
+    }
+
+    private fun appendOverlayForm(
+        document: PDDocument,
+        page: PDPage,
+        layers: LayerUtility,
+        markup: PDDocument,
+        markupPageIndex: Int,
+        size: Pair<Int, Int>,
+    ) {
+        val form = layers.importPageAsForm(markup, markupPageIndex)
+        // Clear any inherited form matrix so overlayMatrix maps directly into the page space.
+        form.cosObject.removeItem(COSName.MATRIX)
+        val (width, height) = size
+        PDPageContentStream(document, page, PDPageContentStream.AppendMode.APPEND, true, true).use { stream ->
+            stream.saveGraphicsState()
+            stream.transform(overlayMatrix(page, width.toFloat(), height.toFloat()))
+            stream.drawForm(form)
+            stream.restoreGraphicsState()
+        }
+    }
+
+    private fun importSinglePage(target: PDDocument, sourcePage: PDPage): PDPage {
+        val imported = target.importPage(sourcePage)
+        if (!sourcePage.cosObject.containsKey(COSName.RESOURCES)) {
+            sourcePage.resources?.let { imported.resources = it }
+        }
+        imported.cosObject.removeItem(COSName.B)
+        imported.cosObject.removeItem(COSName.STRUCT_PARENTS)
+        if (imported.cosObject.containsKey(COSName.ANNOTS)) {
+            imported.annotations.forEach { annot ->
+                annot.setPage(imported)
+                if (annot is PDAnnotationLink) {
+                    val dest = runCatching { annot.destination }.getOrNull()
+                    if (dest is PDPageDestination) dest.page = null
+                    val action = annot.action
+                    if (action is PDActionGoTo) {
+                        val goDest = action.destination
+                        if (goDest is PDPageDestination) goDest.page = null
                     }
                 }
             }
         }
+        return imported
+    }
+
+    private fun stampVectorHeader(document: PDDocument, page: PDPage, source: PlanSheetSource) {
+        val box = page.cropBox ?: page.mediaBox ?: return
+        val turn = ((page.rotation % 360) + 360) % 360
+        val dispW = if (turn == 90 || turn == 270) box.height else box.width
+        val dispH = if (turn == 90 || turn == 270) box.width else box.height
+        if (dispW <= 0f || dispH <= 0f) return
+
+        val rawLines = sheetHeaderLines(source)
+        val baseFontSize = 10.5f
+        val lineHeight = 13f
+        val padX = 7f
+        val padY = 5f
+        val usePdfBoxFont = PDFBoxResourceLoader.isReady()
+        val font: PDFont? = if (usePdfBoxFont) PDType1Font.HELVETICA_BOLD else null
+        val lines = rawLines.map { line ->
+            if (font != null) encodeSafeText(font, line) else encodeWinAnsiFallback(line)
+        }
+        val maxTextW = lines.maxOf { line ->
+            if (font != null) font.getStringWidth(line) / 1000f * baseFontSize
+            else measureHelveticaBoldPoints(line, baseFontSize)
+        }.coerceAtLeast(1f)
+        val rawBadgeW = maxTextW + padX * 2f
+        val rawBadgeH = lineHeight * lines.size + padY * 2f
+        val margin = minOf(10f, dispW * 0.05f, dispH * 0.05f)
+        val availW = (dispW - margin * 2f).coerceAtLeast(1f)
+        val availH = (dispH - margin * 2f).coerceAtLeast(1f)
+        val scale = minOf(1f, availW / rawBadgeW, availH / rawBadgeH)
+
+        val badgeW = rawBadgeW * scale
+        val badgeH = rawBadgeH * scale
+        val boxLeft = margin
+        val boxBottom = dispH - margin - badgeH
+        val fontSize = baseFontSize * scale
+        val textX = boxLeft + padX * scale
+        val fallbackFontName = if (font == null) ensureStandardHelveticaBoldFont(page) else null
+
+        PDPageContentStream(document, page, PDPageContentStream.AppendMode.APPEND, true, true).use { stream ->
+            stream.saveGraphicsState()
+            stream.transform(overlayMatrix(page, dispW, dispH))
+            stream.setNonStrokingColor(1f, 1f, 1f)
+            stream.addRect(boxLeft, boxBottom, badgeW, badgeH)
+            stream.fill()
+
+            stream.setStrokingColor(21f / 255f, 92f / 255f, 189f / 255f)
+            stream.setLineWidth((1.2f * scale).coerceAtLeast(0.4f))
+            stream.addRect(boxLeft, boxBottom, badgeW, badgeH)
+            stream.stroke()
+
+            stream.setNonStrokingColor(21f / 255f, 92f / 255f, 189f / 255f)
+            lines.forEachIndexed { index, line ->
+                val baseline = boxBottom + badgeH - (padY + baseFontSize * 0.9f + index * lineHeight) * scale
+                if (font != null) {
+                    stream.beginText()
+                    stream.setFont(font, fontSize)
+                    stream.newLineAtOffset(textX, baseline)
+                    stream.showText(line)
+                    stream.endText()
+                } else {
+                    val escaped = escapePdfLiteral(line)
+                    appendTextOp(
+                        stream,
+                        String.format(
+                            Locale.US,
+                            "BT /%s %.4f Tf %.4f %.4f Td (%s) Tj ET\n",
+                            fallbackFontName,
+                            fontSize,
+                            textX,
+                            baseline,
+                            escaped,
+                        ),
+                    )
+                }
+            }
+            stream.restoreGraphicsState()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appendTextOp(stream: PDPageContentStream, commands: String) {
+        stream.appendRawCommands(commands)
+    }
+
+    private fun ensureStandardHelveticaBoldFont(page: PDPage): String {
+        val resources = page.resources ?: PDResources().also { page.resources = it }
+        val resDict = resources.cosObject
+        val fontsDict = (resDict.getDictionaryObject(COSName.FONT) as? COSDictionary)
+            ?: COSDictionary().also { resDict.setItem(COSName.FONT, it) }
+        var index = 1
+        while (fontsDict.containsKey("CCHdr$index")) index++
+        val key = "CCHdr$index"
+        val fontDict = COSDictionary().apply {
+            setItem(COSName.TYPE, COSName.FONT)
+            setItem(COSName.SUBTYPE, COSName.TYPE1)
+            setName(COSName.BASE_FONT, "Helvetica-Bold")
+            setItem(COSName.ENCODING, COSName.WIN_ANSI_ENCODING)
+        }
+        fontsDict.setItem(COSName.getPDFName(key), fontDict)
+        return key
+    }
+
+    private fun encodeWinAnsiFallback(text: String): String = buildString(text.length) {
+        for (ch in text) {
+            val code = ch.code
+            when {
+                ch == '\n' || ch == '\r' || ch == '\t' -> append(' ')
+                code in 32..126 || code in 160..255 -> append(ch)
+                else -> append('?')
+            }
+        }
+    }
+
+    private fun escapePdfLiteral(text: String): String = buildString(text.length) {
+        for (ch in text) {
+            when (ch) {
+                '\\', '(', ')' -> {
+                    append('\\')
+                    append(ch)
+                }
+                else -> {
+                    val code = ch.code
+                    if (code in 32..126) append(ch)
+                    else append('\\').append((code and 0xff).toString(8).padStart(3, '0'))
+                }
+            }
+        }
+    }
+
+    private fun measureHelveticaBoldPoints(text: String, fontSize: Float): Float {
+        var total = 0
+        for (ch in text) {
+            val code = ch.code
+            total += if (code in 32..126) HELVETICA_BOLD_WIDTHS[code - 32] else 600
+        }
+        return total / 1000f * fontSize
+    }
+
+    internal fun cropBoxInUserSpace(
+        sourceBox: PDRectangle,
+        rotation: Int,
+        crop: PlanExportCrop,
+    ): PDRectangle {
+        val llx = sourceBox.lowerLeftX
+        val lly = sourceBox.lowerLeftY
+        val urx = sourceBox.upperRightX
+        val ury = sourceBox.upperRightY
+        val cw = sourceBox.width
+        val ch = sourceBox.height
+        val turn = ((rotation % 360) + 360) % 360
+        val dispW = if (turn == 90 || turn == 270) ch else cw
+        val dispH = if (turn == 90 || turn == 270) cw else ch
+        require(crop.left < dispW && crop.top < dispH && crop.right <= dispW + 1f && crop.bottom <= dispH + 1f) {
+            "Crop $crop exceeds displayed page bounds ${dispW}x$dispH."
+        }
+        val left = crop.left.coerceIn(0f, dispW)
+        val top = crop.top.coerceIn(0f, dispH)
+        val right = crop.right.coerceIn(0f, dispW)
+        val bottom = crop.bottom.coerceIn(0f, dispH)
+        require(right > left && bottom > top) {
+            "Crop $crop has non-positive size within displayed page bounds ${dispW}x$dispH."
+        }
+        return when (turn) {
+            90 -> PDRectangle(llx + top, lly + left, bottom - top, right - left)
+            180 -> PDRectangle(urx - right, lly + top, right - left, bottom - top)
+            270 -> PDRectangle(urx - bottom, ury - right, bottom - top, right - left)
+            else -> PDRectangle(llx + left, ury - bottom, right - left, bottom - top)
+        }
+    }
+
+    internal fun sheetHeaderLines(source: PlanSheetSource): List<String> = listOf(
+        "Sheet ${source.sheetId}",
+        source.revision?.let { "Revision $it" } ?: "Revision unassigned",
+    )
+
+    internal fun routeAnnotationLabel(route: PlanRunRoute, routeLabel: (String) -> String): String {
+        val name = routeLabel(route.runId)
+        return if (route.circuitTag.isBlank()) name else "$name · ${route.circuitTag}"
+    }
+
+    private fun hasPageAnnotations(drawing: PlanDrawing, page: Int): Boolean =
+        drawing.marks.any { it.page == page && it.symbol?.counts != false } ||
+            drawing.paths.any { it.page == page } ||
+            drawing.routes.any { it.page == page } ||
+            drawing.measurements.any { it.page == page }
+
+    private fun encodeSafeText(font: PDFont, text: String): String = buildString(text.length) {
+        for (ch in text) {
+            if (ch == '\n' || ch == '\r' || ch == '\t') {
+                append(' ')
+                continue
+            }
+            val ok = runCatching { font.encode(ch.toString()) }.isSuccess
+            append(if (ok) ch else '?')
+        }
+    }
+
+    private fun drawSheetHeader(canvas: Canvas, width: Float, source: PlanSheetSource, paint: Paint) {
+        val lines = sheetHeaderLines(source)
+        paint.color = Color.BLACK
+        paint.style = Paint.Style.FILL
+        paint.typeface = Typeface.DEFAULT_BOLD
+        paint.textSize = 11f
+        lines.forEachIndexed { index, line ->
+            paint.textScaleX = 1f
+            paint.textScaleX = min(1f, (width - 16f) / paint.measureText(line).coerceAtLeast(1f))
+            canvas.drawText(line, 8f, 13f + index * 14f, paint)
+        }
+        paint.textScaleX = 1f
     }
 
     private fun writeStampedSheet(bitmap: Bitmap, region: PlanExportCrop, source: PlanSheetSource, out: OutputStream) {
@@ -315,14 +867,7 @@ object PlanExports {
             val page = document.startPage(PdfDocument.PageInfo.Builder(width, ceil(region.height).toInt() + header, 1).create())
             try {
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                val lines = listOf("Sheet ${source.sheetId}", source.revision?.let { "Revision $it" } ?: "Revision unassigned")
-                paint.typeface = Typeface.DEFAULT_BOLD
-                paint.textSize = 11f
-                lines.forEachIndexed { index, line ->
-                    paint.textScaleX = 1f
-                    paint.textScaleX = min(1f, (width - 16f) / paint.measureText(line).coerceAtLeast(1f))
-                    page.canvas.drawText(line, 8f, 13f + index * 14f, paint)
-                }
+                drawSheetHeader(page.canvas, width.toFloat(), source, paint)
                 page.canvas.drawBitmap(bitmap, null, RectF(left, header.toFloat(), left + region.width, header + region.height), paint)
             } finally {
                 document.finishPage(page)
@@ -335,11 +880,16 @@ object PlanExports {
 
     /** The form uses bottom-left coordinates in the displayed page orientation. */
     private fun overlayMatrix(page: PDPage, width: Float, height: Float): Matrix {
-        val crop = page.cropBox
+        val crop = page.cropBox ?: page.mediaBox ?: throw IOException("PDF page has no bounds.")
         val x = crop.lowerLeftX
         val y = crop.lowerLeftY
         val w = crop.width
         val h = crop.height
+        if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f ||
+            !w.isFinite() || !h.isFinite() || w <= 0f || h <= 0f
+        ) {
+            throw IOException("Invalid PDF page dimensions.")
+        }
         val rotation = ((page.rotation % 360) + 360) % 360
         return when (rotation) {
             90 -> Matrix(0f, h / width, -w / height, 0f, x + w, y)
@@ -349,6 +899,15 @@ object PlanExports {
         }
     }
 }
+
+private val HELVETICA_BOLD_WIDTHS = intArrayOf(
+    278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    278, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+)
 
 private val dashCache = LruCache<String, DashPathEffect>(32)
 
@@ -372,6 +931,10 @@ fun drawPlanMark(
     paint: Paint = Paint(),
     path: Path = Path(),
     dimensionLabel: ((PlanMark) -> String?)? = null,
+    /** Artwork for `custom:` symbol marks (the drawing's [PlanDrawing.customSymbols]). */
+    customSymbols: List<PlanCustomSymbol> = emptyList(),
+    /** Draw pending and rejected symbols in their review styles (false: draw only accepted ones). */
+    showReview: Boolean = true,
 ) {
     val points = mark.points
     val first = points.first()
@@ -643,7 +1206,7 @@ fun drawPlanMark(
             val label = mark.text.ifBlank { "Detail" }
             drawBadgeCaption(canvas, paint, x + r + 4f, y, label, maxOf(10f, badge * 0.45f), baseColor, effectiveAlpha)
         }
-        PlanMarkKind.SYMBOL -> mark.svg?.let { drawPlanSymbol(canvas, it, x, y, x + width, y + width) }
+        PlanMarkKind.SYMBOL -> DeviceGlyphs.drawSymbolMark(canvas, mark, paint, customSymbols, showReview)
     }
 }
 

@@ -2,7 +2,8 @@
 
 The presence of a few annotated boxes (or an electrical sheet title) does not
 establish exhaustive annotations. This preflight checks the actual annotation
-JSONs supplied to phase two, not names/directories.
+JSONs (or format-2 ``*_labels.json#pN`` page references) supplied to phase two,
+not names/directories.
 """
 from __future__ import annotations
 
@@ -12,8 +13,30 @@ import glob
 import json
 from pathlib import Path
 
-from blueprint_symbols.neca_svg_compositor import CANONICAL_CLASSES
+from blueprint_symbols.neca_svg_compositor import SAMPLING_GROUPS as CANONICAL_CLASSES
 from blueprint_symbols.dataset_manifest import trusted_training_instance
+from blueprint_symbols.label_schema import (
+    exhaustive_classes,
+    expand_page_paths,
+    load_training_page,
+    read_page,
+)
+
+
+def _expanded_family_set(names: list[str]) -> set[str]:
+    return set(names) | exhaustive_classes(names)
+
+
+def _attestation_matches(doc: dict, families: set[str]) -> bool:
+    attestation = doc.get("annotation_completeness_attestation")
+    if not isinstance(attestation, dict):
+        return False
+    if attestation.get("method") != "dataset_or_source_coverage_explicitly_verified_by_user":
+        return False
+    scope = attestation.get("scope")
+    if not isinstance(scope, list) or not all(isinstance(x, str) for x in scope):
+        return False
+    return families.issubset(_expanded_family_set(scope))
 
 
 def audit_verified_eval(paths: list[Path], families: set[str] | None = None) -> dict:
@@ -23,7 +46,7 @@ def audit_verified_eval(paths: list[Path], families: set[str] | None = None) -> 
     problems: list[str] = []
     for path in sorted(set(p.resolve() for p in paths)):
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc = read_page(path)
             if not isinstance(doc, dict):
                 raise ValueError("annotation must be an object")
             group = doc.get("project_family_id")
@@ -40,26 +63,24 @@ def audit_verified_eval(paths: list[Path], families: set[str] | None = None) -> 
             exhaustive = doc.get("exhaustive_families", [])
             if not isinstance(exhaustive, list) or not all(isinstance(x, str) for x in exhaustive):
                 raise ValueError("exhaustive_families must be a list of class names")
-            attestation = doc.get("annotation_completeness_attestation")
-            explicit_attestation = (
-                isinstance(attestation, dict)
-                and attestation.get("method") == "dataset_or_source_coverage_explicitly_verified_by_user"
-                and isinstance(attestation.get("scope"), list)
-                and families.issubset(set(attestation["scope"]))
-            )
+            explicit_attestation = _attestation_matches(doc, families)
             if negative:
                 counts["verified_empty_pages"] += 1
-            elif not families.issubset(set(exhaustive)) or not (
+            elif not families.issubset(_expanded_family_set(exhaustive)) or not (
                 doc.get("annotation_completeness_verified") is True or explicit_attestation
             ):
                 raise ValueError("missing human-attested exhaustive annotations for all detector classes")
-            real_positive = sum(
-                1 for x in instances if isinstance(x, dict)
-                and x.get("symbol_family") in families
-                and trusted_training_instance(x)
-                and not (isinstance(x.get("source"), dict)
-                         and x["source"].get("kind") == "synthetic_composite")
-            )
+            view = load_training_page(path)
+            view_instances = view.get("instances") or []
+            real_positive = 0
+            for idx, x in enumerate(instances):
+                if not isinstance(x, dict) or not trusted_training_instance(x):
+                    continue
+                if isinstance(x.get("source"), dict) and x["source"].get("kind") == "synthetic_composite":
+                    continue
+                view_cls = view_instances[idx].get("symbol_family") if idx < len(view_instances) and isinstance(view_instances[idx], dict) else None
+                if x.get("symbol_family") in families or view_cls in families:
+                    real_positive += 1
             groups[group]["pages"] += 1
             groups[group]["real_positives"] += real_positive
             counts["pages"] += 1
@@ -88,59 +109,109 @@ def audit_prepared_evaluation(path: Path) -> dict:
     families = set(class_ids)
     problems: list[str] = []
     counts = {}
-    for split in ("val", "test"):
+    project_sets = {}
+    if manifest.get("val_test_independent") is False:
+        problems.append("validation and test projects are not independent")
+    for split in ("train", "val", "test"):
         sources = manifest.get("splits", {}).get(split, [])
         real_positive_count = 0
         projects: set[str] = set()
         for source in sources:
-            doc = json.loads(Path(source).read_text(encoding="utf-8"))
-            if doc.get("project_family_id"):
-                projects.add(doc["project_family_id"])
-            attestation = doc.get("annotation_completeness_attestation")
-            explicit_attestation = (
-                isinstance(attestation, dict)
-                and attestation.get("method") == "dataset_or_source_coverage_explicitly_verified_by_user"
-                and isinstance(attestation.get("scope"), list)
-                and families.issubset(set(attestation["scope"]))
-            )
+            doc = read_page(source)
+            group = doc.get("project_family_id")
+            if isinstance(group, str) and group.strip():
+                projects.add(group)
+            if split == "train":
+                continue
+            if not isinstance(group, str) or not group.strip() or doc.get("source_group_verified") is not True:
+                problems.append(f"{split}: missing verified project group: {source}")
+            if doc.get("verified_no_symbols") is True and doc.get("instances"):
+                problems.append(f"{split}: verified-empty page contains instances: {source}")
+            source_type = str(doc.get("source_type") or "").lower()
+            if any(tok in source_type for tok in ("synthetic", "composite", "neca_svg", "wall_only")):
+                problems.append(f"{split}: synthetic evaluation source: {source}")
+                continue
+            view = load_training_page(source)
+            explicit_attestation = _attestation_matches(doc, families)
             negative = doc.get("verified_no_symbols") is True
-            full = set(doc.get("exhaustive_families", [])) >= families
+            raw_exhaustive = doc.get("exhaustive_families", [])
+            view_exhaustive = view.get("exhaustive_families", [])
+            exhaustive_set = set(view_exhaustive)
+            if isinstance(raw_exhaustive, list) and all(isinstance(x, str) for x in raw_exhaustive):
+                exhaustive_set |= _expanded_family_set(raw_exhaustive)
+            full = exhaustive_set >= families
             if not full and not negative:
                 problems.append(f"{split}: incomplete evaluation annotation {source}")
             if not negative and not (doc.get("annotation_completeness_verified") is True or explicit_attestation):
                 problems.append(f"{split}: evaluation lacks human completeness attestation: {source}")
-            for inst in doc.get("instances", []):
+            raw_instances = doc.get("instances", [])
+            view_instances = view.get("instances", [])
+            for idx, inst in enumerate(raw_instances):
                 if not isinstance(inst, dict) or not trusted_training_instance(inst):
                     continue
                 provenance = inst.get("source")
-                if (inst.get("symbol_family") in families
-                        and not (isinstance(provenance, dict)
-                                 and provenance.get("kind") == "synthetic_composite")):
+                if isinstance(provenance, dict) and provenance.get("kind") == "synthetic_composite":
+                    continue
+                view_cls = view_instances[idx].get("symbol_family") if idx < len(view_instances) and isinstance(view_instances[idx], dict) else None
+                if view_cls in families or inst.get("symbol_family") in families:
                     real_positive_count += 1
+        project_sets[split] = projects
+        if split == "train":
+            continue
         counts[split] = {"real_verified_positives": real_positive_count,
                          "projects": len(projects), "pages": len(sources)}
         if real_positive_count == 0:
             problems.append(f"{split}: zero reviewed real positive symbols; evaluation would be misleading")
+    for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
+        overlap = project_sets[a] & project_sets[b]
+        if overlap:
+            problems.append(f"{a}/{b}: overlapping project groups: {sorted(overlap)}")
     return {"ready": not problems, "splits": counts, "problems": problems}
+
+
+def audit_training_negatives(data_yaml: Path) -> dict:
+    """Require a fully supervised real-negative training tile, not a synthetic blank."""
+    from blueprint_symbols.partial_supervision import read_supervision
+
+    mask = read_supervision(data_yaml)
+    if mask is None:
+        raise ValueError("missing phase-two supervision sidecar")
+    classes = set(mask["class_ids"].values())
+    labels = data_yaml.resolve().parent / "labels" / "train"
+    roles = mask.get("sample_roles") or {}
+    complete_empty = [
+        name for name, ids in mask["samples"].items()
+        if classes.issubset(ids) and not (labels / (name + ".txt")).read_text().strip()
+    ]
+    real_empty = [name for name in complete_empty if roles.get(name) in ("real_blank", "real_complete")]
+    problems = [] if real_empty else ["no fully supervised real-negative training tiles"]
+    return {"ready": not problems, "problems": problems,
+            "verified_complete_empty_training_tiles": len(complete_empty),
+            "verified_real_empty_training_tiles": len(real_empty),
+            "partial_training": mask["has_partial"]}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     choices = parser.add_mutually_exclusive_group(required=True)
-    choices.add_argument("--annotations", nargs="+", help="glob(s) of human-verified full-page annotation JSONs")
+    choices.add_argument("--annotations", nargs="+", help="glob(s) of human-verified full-page annotation JSONs or *_labels.json files")
     choices.add_argument("--prepared-manifest", type=Path, help="check assigned real val/test annotations after dataset export")
+    choices.add_argument("--training-yaml", type=Path, help="check exported real-negative supervision")
     args = parser.parse_args()
     if args.prepared_manifest is not None:
         report = audit_prepared_evaluation(args.prepared_manifest)
+    elif args.training_yaml is not None:
+        report = audit_training_negatives(args.training_yaml)
     else:
-        paths = sorted({
+        raw_paths = [
             Path(path) for pattern in args.annotations for path in glob.glob(pattern, recursive=True)
-            if path.lower().endswith(".json")
-        })
+            if path.lower().endswith(".json") or "#p" in path
+        ]
+        paths = sorted(set(expand_page_paths(raw_paths)))
         report = audit_verified_eval(paths)
     print(json.dumps(report, indent=2))
     if not report["ready"]:
-        parser.exit(2, "Cannot launch supervised detector without independently verified real eval sources.\n")
+        parser.exit(2, "Phase-two readiness checks failed.\n")
 
 
 if __name__ == "__main__":

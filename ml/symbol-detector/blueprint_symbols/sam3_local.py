@@ -1,0 +1,229 @@
+"""Local SAM 3 "find more like these" for the labeler (ggml / Vulkan, no PyTorch).
+
+The labeler passes boxes the user already drew for one device class (positive
+exemplars) and boxes the user rejected (negative exemplars). SAM 3 only accepts
+exemplars drawn on the image it is searching, so every 1008 px tile is built as
+a canvas: the page content on top, a strip of pasted exemplar crops at the
+bottom. Exemplar boxes point at the strip; detections inside the strip are
+discarded. Detections come back as pending proposals, never as verified labels.
+
+The model runs in a persistent ``sam3-worker`` process (see
+``ml/symbol-detector/sam3_local/README.md`` for building it) so the weights are
+loaded once.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+CANVAS = 1008                 # SAM 3 input size; fed unscaled so boxes stay exact
+STRIP_MAX = 300               # tallest exemplar strip
+CONTEXT = 6                   # px of surrounding drawing kept around each exemplar
+TILE_OVERLAP = 160
+MAX_POSITIVE = 6
+MAX_NEGATIVE = 4
+
+DEFAULT_ROOT = Path(os.environ.get("BPS_SAM3_ROOT", Path.home() / "sam3_local"))
+
+
+class Sam3Unavailable(RuntimeError):
+    pass
+
+
+def default_paths() -> tuple[Path, Path]:
+    binary = Path(os.environ.get("BPS_SAM3_WORKER", DEFAULT_ROOT / "src/sam3cpp/build/sam3-worker"))
+    model = Path(os.environ.get("BPS_SAM3_MODEL", DEFAULT_ROOT / "models/sam3-image-f16.gguf"))
+    return binary, model
+
+
+def availability() -> dict:
+    binary, model = default_paths()
+    tensor_map = Path(str(model) + ".tensor_map.json")     # the loader needs it beside the weights
+    ok = (binary.is_file() and model.is_file() and tensor_map.is_file()
+          and model.stat().st_size > 1_000_000_000)
+    return {"available": ok, "worker": str(binary), "model": str(model)}
+
+
+class Sam3Worker:
+    """One long-lived ggml process; requests are serialized."""
+
+    def __init__(self, binary: Path, model: Path, *, cpu: bool = False):
+        self._lock = threading.Lock()
+        cmd = [str(binary), str(model)] + (["--cpu"] if cpu else [])
+        # Keep every GPU submission short. On an integrated GPU one long submission trips the
+        # kernel's ~10 s gfx-ring timeout, which resets the GPU and ends in "ErrorDeviceLost".
+        env = dict(os.environ)
+        env.setdefault("GGML_VK_NODES_PER_SUBMIT", "12")
+        env.setdefault("GGML_VK_MUL_MAT_BYTES_PER_SUBMIT", "16000000")
+        env.setdefault("SAM3_TRACE", "1")
+        log_path = Path(os.environ.get("BPS_SAM3_LOG", Path(tempfile.gettempdir()) / "sam3_worker.log"))
+        self._log = open(log_path, "a", buffering=1)          # stage timings; shows where a GPU hang happened
+        self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+                                      stderr=self._log, text=True, bufsize=1)
+        first = self._proc.stdout.readline().strip()
+        if first != "READY":
+            self.close()
+            raise Sam3Unavailable(f"sam3-worker did not start (said {first!r})")
+
+    def run(self, image_path: str, threshold: float, boxes: list[tuple[float, float, float, float, int]]):
+        req = [f"RUN {image_path} {threshold:.3f} {len(boxes)}"]
+        req += [f"{b[0]:.2f} {b[1]:.2f} {b[2]:.2f} {b[3]:.2f} {int(b[4])}" for b in boxes]
+        with self._lock:
+            if self._proc.poll() is not None:
+                raise Sam3Unavailable("sam3-worker exited")
+            self._proc.stdin.write("\n".join(req) + "\n")
+            self._proc.stdin.flush()
+            dets = []
+            while True:
+                line = self._proc.stdout.readline()
+                if not line:
+                    raise Sam3Unavailable("sam3-worker closed its output")
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] == "END":
+                    return dets
+                if parts[0] == "ERR":
+                    raise Sam3Unavailable(line.strip())
+                if parts[0] == "DET":
+                    dets.append((float(parts[1]), *map(float, parts[2:6])))
+
+    def close(self) -> None:
+        try:
+            if self._proc.poll() is None:
+                self._proc.stdin.write("QUIT\n")
+                self._proc.stdin.flush()
+                self._proc.wait(timeout=5)
+        except Exception:
+            self._proc.kill()
+
+
+_WORKER: Sam3Worker | None = None
+_WORKER_LOCK = threading.Lock()
+
+
+def get_worker() -> Sam3Worker:
+    global _WORKER
+    with _WORKER_LOCK:
+        if _WORKER is not None and _WORKER._proc.poll() is None:
+            return _WORKER
+        info = availability()
+        if not info["available"]:
+            raise Sam3Unavailable(
+                f"Local SAM 3 is not set up (need {info['worker']} and {info['model']}); "
+                "see ml/symbol-detector/sam3_local/README.md")
+        _WORKER = Sam3Worker(Path(info["worker"]), Path(info["model"]),
+                             cpu=os.environ.get("BPS_SAM3_CPU") == "1")
+        return _WORKER
+
+
+def _iou(a, b) -> float:
+    x0, y0, x1, y1 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def nms(dets: list[tuple[float, float, float, float, float]], iou_thr: float = 0.5):
+    kept: list = []
+    for d in sorted(dets, key=lambda d: -d[0]):
+        if all(_iou(d[1:], k[1:]) < iou_thr for k in kept):
+            kept.append(d)
+    return kept
+
+
+def _crop(image: np.ndarray, box) -> np.ndarray | None:
+    h, w = image.shape[:2]
+    x0, y0 = max(0, int(box[0]) - CONTEXT), max(0, int(box[1]) - CONTEXT)
+    x1, y1 = min(w, int(box[2]) + CONTEXT), min(h, int(box[3]) + CONTEXT)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    return image[y0:y1, x0:x1]
+
+
+def build_strip(image: np.ndarray, positives, negatives):
+    """Pack exemplar crops into one strip. Returns (strip, [(box_in_strip, label)])."""
+    items = []
+    for label, boxes, cap in ((1, positives, MAX_POSITIVE), (0, negatives, MAX_NEGATIVE)):
+        for box in list(boxes)[:cap]:
+            crop = _crop(image, box)
+            if crop is None or crop.shape[0] > STRIP_MAX - 8 or crop.shape[1] > CANVAS // 2:
+                continue
+            ctx_x = int(box[0]) - max(0, int(box[0]) - CONTEXT)
+            ctx_y = int(box[1]) - max(0, int(box[1]) - CONTEXT)
+            items.append((label, crop, ctx_x, ctx_y, box))
+    if not items or not any(i[0] == 1 for i in items):
+        return None, []
+    strip_h = min(STRIP_MAX, max(c.shape[0] for _, c, *_ in items) + 8)
+    strip = np.full((strip_h, CANVAS, 3), 255, np.uint8)
+    placed, x = [], 4
+    for label, crop, ctx_x, ctx_y, box in items:
+        ch, cw = crop.shape[:2]
+        if x + cw + 4 > CANVAS:
+            break
+        strip[4:4 + ch, x:x + cw] = crop
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        placed.append(((x + ctx_x, 4 + ctx_y, x + ctx_x + bw, 4 + ctx_y + bh), label))
+        x += cw + 14
+    return strip, placed
+
+
+def tile_origins(length: int, content: int) -> list[int]:
+    if length <= content:
+        return [0]
+    step = content - TILE_OVERLAP
+    starts = list(range(0, length - content, step))
+    starts.append(length - content)
+    return starts
+
+
+def find_similar(image: np.ndarray, positives, negatives, *, threshold: float = 0.5,
+                 progress=None, worker: Sam3Worker | None = None) -> tuple[list, dict]:
+    """positives/negatives: lists of xyxy boxes in page pixels. Returns (dets, stats)
+    where dets is [(score, x0, y0, x1, y1)] in page pixels."""
+    strip, placed = build_strip(image, positives, negatives)
+    if strip is None:
+        raise ValueError("no usable positive exemplar boxes (too large or empty)")
+    worker = worker or get_worker()
+    h, w = image.shape[:2]
+    content_h = CANVAS - strip.shape[0]
+    xs, ys = tile_origins(w, CANVAS), tile_origins(h, content_h)
+    exemplar_boxes = [(*b, label) for b, label in placed]
+    dets: list = []
+    total = len(xs) * len(ys)
+    done = 0
+    with tempfile.TemporaryDirectory(prefix="sam3_tile_") as tmp:
+        path = os.path.join(tmp, "tile.png")
+        for ty in ys:
+            for tx in xs:
+                canvas = np.full((CANVAS, CANVAS, 3), 255, np.uint8)
+                piece = image[ty:ty + content_h, tx:tx + CANVAS]
+                canvas[:piece.shape[0], :piece.shape[1]] = piece
+                canvas[content_h:] = strip
+                shifted = [(b[0], b[1] + content_h, b[2], b[3] + content_h, b[4]) for b in exemplar_boxes]
+                cv2.imwrite(path, canvas)
+                for score, x0, y0, x1, y1 in worker.run(path, threshold, shifted):
+                    cy = (y0 + y1) / 2
+                    if cy >= content_h or x1 <= x0 or y1 <= y0:
+                        continue                      # inside the exemplar strip
+                    box = (x0 + tx, y0 + ty, x1 + tx, y1 + ty)
+                    if x0 >= piece.shape[1] or y0 >= piece.shape[0]:
+                        continue                      # in the white padding past the page edge
+                    dets.append((score, *box))
+                done += 1
+                if progress:
+                    progress(done, total)
+    # Drop boxes whose size is wildly different from the exemplars (SAM can return
+    # a whole wall or a title block); this protects against false detections.
+    sizes = [(b[2] - b[0], b[3] - b[1]) for b in positives]
+    mw, mh = float(np.median([s[0] for s in sizes])), float(np.median([s[1] for s in sizes]))
+    filtered = [d for d in dets
+                if 0.4 * mw <= d[3] - d[1] <= 2.5 * mw and 0.4 * mh <= d[4] - d[2] <= 2.5 * mh]
+    return nms(filtered), {"tiles": total, "raw": len(dets), "after_size_filter": len(filtered),
+                           "exemplars_used": len(placed)}

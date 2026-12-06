@@ -7,10 +7,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
 
@@ -91,5 +94,54 @@ class ProjectRepositoryWriteOrderTest {
             io.drain()
             assertFalse("seed $seed", store.saved.containsKey(project.id))
         }
+    }
+
+    @Test fun syncWaitsForInitialLoadAndRetriesFailedWrites() {
+        val io = ShufflingDispatcher(42)
+        val existing = Project.create("Preloaded", now = 100L)
+        var failSaves = false
+        val events = mutableListOf<String>()
+        val store = object : ProjectStore {
+            val saved = linkedMapOf(existing.id to existing)
+            override fun loadAll(): List<Project> {
+                events += "load"
+                return saved.values.toList()
+            }
+            override fun save(project: Project) {
+                events += "save:${project.name}"
+                if (failSaves) throw IOException("Disk full")
+                saved[project.id] = project
+            }
+            override fun delete(projectId: String) {
+                events += "delete"
+                saved.remove(projectId)
+            }
+            override fun writeBatch(upserts: List<Project>, removals: Set<String>) {
+                removals.forEach(::delete)
+                upserts.forEach(::save)
+            }
+        }
+        val repo = ProjectRepository(store, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined), { now++ }, io)
+        // Queue a write before initialLoad runs on io.
+        val created = repo.create("Early")
+        io.drain()
+        assertEquals("load", events.first())
+        assertTrue(store.saved.containsKey(existing.id))
+        assertTrue(store.saved.containsKey(created.id))
+
+        failSaves = true
+        repo.edit(created.id) { p, t -> p.renamed("NeedsRetry", t) }
+        io.drain()
+        assertEquals("Disk full", repo.saveError.value)
+        assertFalse(repo.hasPendingWrites)
+
+        failSaves = false
+        repo.retryPendingWrites()
+        assertTrue(repo.hasPendingWrites)
+        io.drain()
+        assertNull(repo.saveError.value)
+        assertFalse(repo.hasPendingWrites)
+        assertEquals("NeedsRetry", store.saved.getValue(created.id).name)
+        runBlocking { repo.flush() }
     }
 }

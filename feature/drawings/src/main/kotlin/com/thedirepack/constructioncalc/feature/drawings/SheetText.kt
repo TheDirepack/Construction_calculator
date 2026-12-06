@@ -1,14 +1,16 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
 import android.content.Context
+import com.thedirepack.constructioncalc.core.data.AtomicFiles
+import com.thedirepack.constructioncalc.core.data.PlanExports
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import java.io.File
-import java.io.StringWriter
+import java.io.Writer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -21,15 +23,22 @@ internal data class SheetLabel(val number: String, val title: String = "") {
     fun matches(query: String) = "$number $title".contains(query, ignoreCase = true)
 }
 
-internal data class CachedPdfText(val hasText: Boolean, val pages: Map<Int, String>)
+internal data class CachedPdfText(
+    val hasText: Boolean,
+    val pages: Map<Int, String>,
+    /** First 0-based page not covered by [pages], or `null` when all pages of the PDF are covered. */
+    val nextUncachedPage: Int? = null,
+)
 
 private val sheetNumber = Regex("""[A-Z]{1,4}[- .]?\d{1,3}(?:[.-]\d{1,2})?[A-Z]?""")
 private val validSha256 = Regex("^[0-9a-f]{64}$")
 
 private const val LABELS_CACHE_HEADER = "CC-SHEET-LABELS-V1"
-private const val TEXT_CACHE_HEADER = "CC-PDF-TEXT-V1"
+private const val TEXT_CACHE_HEADER = "CC-PDF-TEXT-V2"
+private const val TEXT_CACHE_COMPLETE = "*"
 private const val MAX_PAGE_TEXT_CHARS = 65_536
 private const val MAX_CACHE_READ_CHARS = 8 * 1024 * 1024
+private val MAX_TEXT_CACHE_HEADER_CHARS = TEXT_CACHE_HEADER.length + 1 + 1 + 1 + 10 + 1
 
 internal fun resolveSheetLabel(explicit: String?, repeatedLabels: Set<String>, inferred: SheetLabel?): SheetLabel? {
     val cleanExplicit = explicit?.takeIf { it.isNotBlank() && it !in repeatedLabels }?.take(80)
@@ -113,29 +122,47 @@ internal fun decodeSheetLabelsCache(raw: String): Map<Int, SheetLabel>? {
     return result
 }
 
-internal fun encodePdfTextCache(data: CachedPdfText): String = buildString {
-    append(TEXT_CACHE_HEADER).append('\t').append(if (data.hasText) 1 else 0).append('\n')
-    var totalChars = length
+private fun encodedPdfTextLineLength(page: Int, escapedText: String): Int =
+    page.toString().length + 1 + escapedText.length + 1
+
+internal fun encodePdfTextCache(data: CachedPdfText, maxCacheChars: Int = MAX_CACHE_READ_CHARS): String {
+    val body = StringBuilder()
+    var nextUncached = data.nextUncachedPage?.takeIf { it >= 0 }
+    var totalChars = MAX_TEXT_CACHE_HEADER_CHARS
     for ((page, text) in data.pages.toSortedMap()) {
         if (page < 0) continue
+        if (nextUncached != null && page >= nextUncached) break
         val escaped = escapeCacheField(text.take(MAX_PAGE_TEXT_CHARS))
-        val lineLen = 16 + escaped.length
-        if (totalChars + lineLen > MAX_CACHE_READ_CHARS) break
-        append(page).append('\t').append(escaped).append('\n')
+        val lineLen = encodedPdfTextLineLength(page, escaped)
+        if (totalChars + lineLen > maxCacheChars) {
+            nextUncached = page
+            break
+        }
+        body.append(page).append('\t').append(escaped).append('\n')
         totalChars += lineLen
+    }
+    return buildString(MAX_TEXT_CACHE_HEADER_CHARS + body.length) {
+        append(TEXT_CACHE_HEADER).append('\t')
+            .append(if (data.hasText) 1 else 0).append('\t')
+            .append(nextUncached?.toString() ?: TEXT_CACHE_COMPLETE).append('\n')
+        append(body)
     }
 }
 
-internal fun decodePdfTextCache(raw: String): CachedPdfText? {
-    if (raw.length > MAX_CACHE_READ_CHARS) return null
+internal fun decodePdfTextCache(raw: String, maxCacheChars: Int = MAX_CACHE_READ_CHARS): CachedPdfText? {
+    if (raw.length > maxCacheChars) return null
     val lines = raw.lineSequence().iterator()
     if (!lines.hasNext()) return null
     val header = lines.next().split('\t')
-    if (header.size != 2 || header[0] != TEXT_CACHE_HEADER) return null
+    if (header.size != 3 || header[0] != TEXT_CACHE_HEADER) return null
     val hasText = when (header[1]) {
         "1" -> true
         "0" -> false
         else -> return null
+    }
+    val nextUncachedPage = when (val coverage = header[2]) {
+        TEXT_CACHE_COMPLETE -> null
+        else -> coverage.toIntOrNull()?.takeIf { it >= 0 } ?: return null
     }
     val pages = linkedMapOf<Int, String>()
     while (lines.hasNext()) {
@@ -144,9 +171,11 @@ internal fun decodePdfTextCache(raw: String): CachedPdfText? {
         val tab = line.indexOf('\t')
         if (tab <= 0) return null
         val page = line.substring(0, tab).toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        if (nextUncachedPage != null && page >= nextUncachedPage) return null
         pages[page] = unescapeCacheField(line.substring(tab + 1))
     }
-    return CachedPdfText(hasText, pages)
+    if (!hasText && pages.isNotEmpty()) return null
+    return CachedPdfText(hasText, pages, nextUncachedPage)
 }
 
 private fun cacheFile(context: Context, sha256: String, suffix: String): File? {
@@ -155,22 +184,13 @@ private fun cacheFile(context: Context, sha256: String, suffix: String): File? {
 }
 
 private fun writeCacheAtomic(target: File, content: String) {
-    val dir = target.parentFile ?: return
-    if (!dir.exists()) dir.mkdirs()
-    val tmp = File(dir, "${target.name}.${System.nanoTime()}.tmp")
-    try {
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
-            tmp.delete()
-        }
-    } catch (_: Exception) {
-        tmp.delete()
+    runCatching {
+        AtomicFiles.write(target, content.encodeToByteArray(), "${target.name}.")
     }
 }
 
-private fun readCacheText(target: File?): String? {
-    if (target == null || !target.isFile || target.length() > MAX_CACHE_READ_CHARS * 2L) return null
+private fun readCacheText(target: File?, maxChars: Int = MAX_CACHE_READ_CHARS): String? {
+    if (target == null || !target.isFile || target.length() > maxChars.toLong() * 3L) return null
     return runCatching { target.readText(Charsets.UTF_8) }.getOrNull()
 }
 
@@ -184,6 +204,8 @@ internal suspend fun indexSheets(context: Context, sha256: String, file: File, u
             }
             return@withContext
         }
+        if (cache != null && cache.isFile) cache.delete()
+        if (!file.isFile) return@withContext
 
         PDFBoxResourceLoader.init(context)
         val resolved = linkedMapOf<Int, SheetLabel>()
@@ -193,7 +215,7 @@ internal suspend fun indexSheets(context: Context, sha256: String, file: File, u
                 for ((index, label) in channel) update(index, label)
             }
             try {
-                PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly().setTempDir(context.cacheDir)).use { pdf ->
+                PDDocument.load(file, PlanExports.pdfBoxMemory(context.cacheDir, file.length())).use { pdf ->
                     val labels = pdf.documentCatalog.pageLabels?.labelsByPageIndices
                     val repeated = labels.orEmpty().asIterable().groupingBy { it }.eachCount()
                         .filterValues { it > 1 }.keys
@@ -215,27 +237,57 @@ internal suspend fun indexSheets(context: Context, sha256: String, file: File, u
                         }
                     }
                 }
+            } catch (_: OutOfMemoryError) {
+                // Keep whatever labels were found so far; don't cache an incomplete pass.
+                channel.close()
+                emitter.join()
+                return@coroutineScope
             } finally {
                 channel.close()
             }
             emitter.join()
+            cache?.let { writeCacheAtomic(it, encodeSheetLabelsCache(resolved)) }
         }
-        cache?.let { writeCacheAtomic(it, encodeSheetLabelsCache(resolved)) }
     }
+
+private class BoundedPageWriter(private val maxChars: Int) : Writer() {
+    private val buffer = StringBuilder()
+
+    override fun write(cbuf: CharArray, off: Int, len: Int) {
+        val remaining = maxChars - buffer.length
+        if (remaining > 0) {
+            buffer.append(cbuf, off, minOf(len, remaining))
+        }
+    }
+
+    override fun flush() = Unit
+
+    override fun close() = Unit
+
+    fun takeAndReset(): String {
+        val text = buffer.toString()
+        buffer.setLength(0)
+        if (buffer.capacity() > maxChars) buffer.trimToSize()
+        return text
+    }
+}
 
 private suspend fun extractPageText(
     pdf: PDDocument,
     titleBlockOnly: Boolean = false,
+    startPageIndex: Int = 0,
     onText: (Int, String) -> Unit,
 ) {
+    if (startPageIndex < 0 || startPageIndex >= pdf.numberOfPages) return
     val jobContext = currentCoroutineContext()
-    val output = StringWriter()
+    val output = BoundedPageWriter(MAX_PAGE_TEXT_CHARS * 2)
     val stripper = object : PDFTextStripper() {
         override fun processPage(page: PDPage) {
             jobContext.ensureActive()
+            val pageIndex = currentPageNo - 1
+            if (pageIndex < startPageIndex) return
             super.processPage(page)
-            onText(currentPageNo - 1, output.toString())
-            output.buffer.setLength(0)
+            onText(pageIndex, output.takeAndReset())
         }
 
         override fun processTextPosition(text: TextPosition) {
@@ -243,7 +295,10 @@ private suspend fun extractPageText(
                 super.processTextPosition(text)
             }
         }
-    }.apply { sortByPosition = true }
+    }.apply {
+        sortByPosition = true
+        this.startPage = startPageIndex + 1
+    }
     stripper.writeText(pdf, output)
 }
 
@@ -253,26 +308,85 @@ private const val NO_SEARCHABLE_TEXT = "This PDF has no searchable text. You can
 
 internal suspend fun searchPdfText(context: Context, sha256: String, file: File, query: String): PdfTextMatches =
     withContext(Dispatchers.IO) {
-        val cache = cacheFile(context, sha256, "text.v1")
-        val cached = readCacheText(cache)?.let(::decodePdfTextCache)
-        val index = cached ?: run {
-            PDFBoxResourceLoader.init(context)
-            val pagesMap = linkedMapOf<Int, String>()
-            var hasText = false
-            PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly().setTempDir(context.cacheDir)).use { pdf ->
-                extractPageText(pdf) { page, text ->
-                    if (text.isNotBlank()) {
-                        hasText = true
-                        pagesMap[page] = normalizeSheetText(text).take(MAX_PAGE_TEXT_CHARS)
-                    }
+        cacheFile(context, sha256, "text.v1")?.takeIf { it.isFile }?.delete()
+        val cache = cacheFile(context, sha256, "text.v2")
+        searchPdfTextWithCache(
+            cache = cache,
+            fileExists = { file.isFile },
+            query = query,
+            extractFromPage = { startPageIndex, onPage ->
+                PDFBoxResourceLoader.init(context)
+                PDDocument.load(file, PlanExports.pdfBoxMemory(context.cacheDir, file.length())).use { pdf ->
+                    extractPageText(pdf, startPageIndex = startPageIndex, onText = onPage)
+                }
+            },
+        )
+    }
+
+internal suspend fun searchPdfTextWithCache(
+    cache: File?,
+    fileExists: () -> Boolean,
+    query: String,
+    maxCacheChars: Int = MAX_CACHE_READ_CHARS,
+    extractFromPage: suspend (startPageIndex: Int, onPage: (Int, String) -> Unit) -> Unit,
+): PdfTextMatches {
+    val cached = readCacheText(cache, maxCacheChars)?.let { decodePdfTextCache(it, maxCacheChars) }
+    if (cached == null && cache != null && cache.isFile) cache.delete()
+
+    if (cached != null) {
+        val matches = cached.pages.mapNotNullTo(linkedSetOf()) { (page, normalized) ->
+            if (normalized.contains(query, ignoreCase = true)) page else null
+        }
+        val nextUncached = cached.nextUncachedPage
+            ?: return PdfTextMatches(matches, if (cached.hasText) null else NO_SEARCHABLE_TEXT)
+        if (!fileExists()) return PdfTextMatches(matches, "The original PDF is missing.")
+        var hasText = cached.hasText
+        try {
+            extractFromPage(nextUncached) { page, text ->
+                if (page < nextUncached || text.isBlank()) return@extractFromPage
+                hasText = true
+                val normalized = normalizeSheetText(text).take(MAX_PAGE_TEXT_CHARS)
+                if (normalized.contains(query, ignoreCase = true)) matches.add(page)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutOfMemoryError) {
+            return PdfTextMatches(status = "Not enough memory to search text in this PDF.")
+        }
+        return PdfTextMatches(matches, if (hasText) null else NO_SEARCHABLE_TEXT)
+    }
+
+    if (!fileExists()) return PdfTextMatches(status = "The original PDF is missing.")
+    val matches = linkedSetOf<Int>()
+    val cachedPages = linkedMapOf<Int, String>()
+    var hasText = false
+    var nextUncachedPage: Int? = null
+    var budgetUsed = MAX_TEXT_CACHE_HEADER_CHARS
+    try {
+        extractFromPage(0) { page, text ->
+            if (text.isBlank()) return@extractFromPage
+            hasText = true
+            val normalized = normalizeSheetText(text).take(MAX_PAGE_TEXT_CHARS)
+            if (normalized.contains(query, ignoreCase = true)) matches.add(page)
+            if (nextUncachedPage == null && page >= 0) {
+                val escaped = escapeCacheField(normalized)
+                val lineLen = encodedPdfTextLineLength(page, escaped)
+                if (budgetUsed + lineLen <= maxCacheChars) {
+                    cachedPages[page] = normalized
+                    budgetUsed += lineLen
+                } else {
+                    nextUncachedPage = page
                 }
             }
-            CachedPdfText(hasText, pagesMap).also { built ->
-                cache?.let { writeCacheAtomic(it, encodePdfTextCache(built)) }
-            }
         }
-        val matches = index.pages.mapNotNull { (page, normalized) ->
-            if (normalized.contains(query, ignoreCase = true)) page else null
-        }.toSet()
-        PdfTextMatches(matches, if (index.hasText) null else NO_SEARCHABLE_TEXT)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: OutOfMemoryError) {
+        return PdfTextMatches(status = "Not enough memory to search text in this PDF.")
     }
+    val built = CachedPdfText(hasText, cachedPages, nextUncachedPage)
+    if (cache != null && (built.nextUncachedPage == null || built.pages.isNotEmpty())) {
+        writeCacheAtomic(cache, encodePdfTextCache(built, maxCacheChars))
+    }
+    return PdfTextMatches(matches, if (hasText) null else NO_SEARCHABLE_TEXT)
+}

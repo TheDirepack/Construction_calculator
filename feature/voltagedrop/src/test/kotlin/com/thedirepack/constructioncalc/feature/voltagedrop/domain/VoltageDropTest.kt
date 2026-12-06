@@ -40,6 +40,15 @@ class VoltageDropTest {
         assertEquals(58.2902, r.maxLengthFeet, 1e-3)
     }
 
+    @Test fun fractionalRunAndParallelConductorsGiveTheExpectedDropAndLoadVoltage() {
+        // 2 × 24 A × 62.5 ft × 1.93 Ω/kft ÷ 1000 ÷ 2 parallel sets = 2.895 V.
+        val result = VoltageDrop.calculate(dc12.copy(amps = 24.0, lengthFeet = 62.5, parallelSets = 2))!!
+        assertEquals(2.895, result.dropVolts, 1e-9)
+        assertEquals(117.105, result.voltsAtLoad, 1e-9)
+        assertEquals(2.4125, result.percent, 1e-9)
+        assertTrue(result.meetsTarget)
+    }
+
     @Test fun maxLengthIsConsistentWithDrop() {
         val r = VoltageDrop.calculate(dc12)!!
         val atMax = VoltageDrop.calculate(dc12.copy(lengthFeet = r.maxLengthFeet))!!
@@ -151,5 +160,22 @@ class VoltageDropTest {
         assertEquals(ConductorSize.AWG_18, VoltageDrop.supportedSizes(ConductorMaterial.COPPER, Method.DC_TABLE_8).first())
         assertEquals(ConductorSize.AWG_14, VoltageDrop.supportedSizes(ConductorMaterial.COPPER, Method.AC_TABLE_9).first())
         assertEquals(ConductorSize.KCMIL_1000, VoltageDrop.supportedSizes(ConductorMaterial.ALUMINUM, Method.AC_TABLE_9).last())
+    }
+
+    @Test fun nec310_10_gParallelEligibilityAndEnforcement() {
+        assertFalse(VoltageDrop.allowsParallel(ConductorSize.AWG_1))
+        assertTrue(VoltageDrop.allowsParallel(ConductorSize.AWG_1_0))
+        assertTrue(VoltageDrop.allowsParallel(ConductorSize.KCMIL_500))
+
+        assertFalse(VoltageDrop.violatesParallelMinimum(ConductorSize.AWG_4, 1))
+        assertTrue(VoltageDrop.violatesParallelMinimum(ConductorSize.AWG_4, 2))
+        assertFalse(VoltageDrop.violatesParallelMinimum(ConductorSize.AWG_1_0, 2))
+
+        // With 2 parallel sets, NEC 310.10(G) enforces at least 1/0 AWG unless explicitly disabled.
+        assertEquals(ConductorSize.AWG_1_0, VoltageDrop.smallestSize(dc12.copy(parallelSets = 2)))
+        assertEquals(
+            ConductorSize.AWG_12,
+            VoltageDrop.smallestSize(dc12.copy(parallelSets = 2), enforceParallelMinimum = false),
+        )
     }
 }

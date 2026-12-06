@@ -35,7 +35,7 @@ Optional: specialist YOLO teacher → untrusted candidate labels for REVIEW ONLY
 
 - **Group before augmentation.** All clean/downscaled/filtered re-renders of one original plan remain in a single train/validation/test partition. Validate source families manually; an arbitrary per-file ID is not proof of independence.
 - **Protect rare classes and locked evaluations.** Reserve enough source groups for training to contain every mapped class. If impossible while retaining val/test groups, fail rather than producing unlearnable classes. For later training expansion pass `--locked-manifest` to preserve prior held-out groups, existing class IDs and unchanged source snapshots; newly added groups go to training. Warnings report missing class coverage in evaluation groups.
-- **Verify image labels.** Validate image dimensions, finite in-bounds boxes, optional unique instance IDs, class IDs, split provenance, exported tile geometry, and files not listed in the manifest. Source **annotation and image SHA256** hashes are rechecked before export and full-page evaluation, so edited labels cannot silently change after splitting. Exact duplicate image bytes across different project IDs are rejected; duplicated annotations of identical rasters inside one group also fail until merged. Perceptual near-duplicates from differently encoded/rendered versions are **not** guaranteed to be caught; group them by original source.
+- **Verify image labels.** Validate image dimensions, finite in-bounds boxes, optional unique instance IDs, class IDs, split provenance, exported tile geometry, and files not listed in the manifest. Source **annotation and image SHA256** hashes are rechecked before export and full-page evaluation, so edited labels cannot silently change after splitting. Exact duplicate image bytes across different project IDs are rejected; duplicated annotations of identical rasters inside one group also fail until merged. Verified symbol-free pages are also deduplicated by image fingerprint (the same standard sheet rendered from different sets trains once); for labeled pages, perceptual near-duplicates from differently encoded/rendered versions are **not** guaranteed to be caught, so group them by original source.
 - **No silent background labels.** A dataset can label valves thoroughly while not labeling receptacles. Standard YOLO detection loss has no per-image class-exhaustiveness mask: treating those missing receptacles as negatives is a defect. Consequently the normal exporter requires `exhaustive_families` covering **all active model classes** on each source. Unmapped, uncertain, or clipped symbol regions cause crops to be skipped. `--allow-unverified-completeness` is **exploratory only** and can create false negatives.
 - **Held-out coverage gate.** A validation/test export fails if its usable tiles omit an otherwise labeled source instance. Overlapping tiles still duplicate some objects; for proper recall and localization evaluation, use fused **full-page** predictions and `scripts_score_full_pages.py`.
 - **No pseudo-label promotion.** Teacher output remains `uncertain`, with `review_required: true`, until quality checks/verified completion are established. Teacher agreement or confidence alone is not verified truth.
@@ -69,14 +69,12 @@ never calls an external annotation service:
 cd ml/symbol-detector
 python -m pip install -r requirements-test.txt
 
-# Label PDF pages directly; a separate JSON + source raster is saved per page.
-python -m annotator.web --pdf /path/to/electrical_plan.pdf \
-  --out-dir annotated/electrical_plan --open-browser
-
-# Or inspect and correct untrusted SAM3 proposals against the source PDF:
-python -m annotator.web --pdf /path/to/electrical_plan.pdf \
-  --proposals /path/to/scanned_SAM3.json \
-  --out-dir annotated/electrical_plan --open-browser
+# Label PDF pages directly. Pages go to the devices/ folder beside the PDF
+# (1_blueprints/devices/<stem>_<sha12>/ or 1_blueprints/evaluation/devices/...),
+# shared with the labeling agents and model pre-labeling; $BPS_LABELS_DIR or
+# --store selects a flat store instead. Extracted devices/*_DEVICES.json boxes
+# and SAM proposals appear as pending boxes when a page is first opened.
+python -m annotator.web --pdf /path/to/electrical_plan.pdf --open-browser
 
 # Open a single existing annotation JSON and its paired image:
 python -m annotator.web --edit annotated/electrical_plan/electrical_plan_p0001.json \
@@ -88,32 +86,170 @@ rotation, family/variant editing, spatial label list, pending/verified filter,
 individual verify/reject with audit history, undo/redo, and page navigation.
 Keyboard: `B` box, `V` select, hold Space to pan, `A` verify, `X` reject,
 `N` next pending, Ctrl+Z/Y undo/redo, Ctrl+S save, `[`/`]` pages, `0` fit.
-Leaving a page with unsaved edits requires explicit confirmation.
+Long documents: type a page number in the page box (Enter), Home/End for the
+first/last page, and `Shift+N` / **Review ›** for the next page with pending
+boxes (saved pages and unopened pages with proposals). Page steps pressed while
+a page is loading are queued, and the next two pages are pre-rendered. Unsaved
+pages stay in memory until saved (Ctrl+S saves every changed page); the 12
+most recent saved pages are kept as well. A kept page that was saved elsewhere
+meanwhile is reloaded, or, if it has edits here, flagged as changed on disk.
 
-**Review and safety:** Imported model proposals start `uncertain=true`,
-`verified_ground_truth=false`, and `review_status=unreviewed`. Only an
-explicit human Verify action promotes a box to a verified positive; Rejected
-proposals are moved to `rejected_proposals` and are **not** active labels.
-Manually drawn boxes also begin as drafts and require explicit
-verification of the class before becoming trusted positives; Box mode remains
-active for rapid consecutive drawings. **No page is automatically
-complete/exhaustive**, even when every proposal was reviewed or a page
-contains no devices. After visually inspecting the entire page, use the
-**Verified no target symbols** checkbox to explicitly save
-`"verified_no_symbols": true` (requires no active boxes). This attests a
-whole-page negative for all currently trained detector classes; removing the
-check revokes the attestation. Unchecked/legacy pages remain unknown, never
-implicit negatives. The page can still serve as a real-PDF background for
-synthetic symbol insertion in pretraining. For positive pages, the usual
-independent exhaustive-family review requirement remains.
+One file per PDF: every label of a drawing is in
+`1_blueprints/devices/<stem>_<sha12>/<stem>_labels.json` (evaluation drawings:
+`1_blueprints/evaluation/devices/`): human, agent, model and imported boxes,
+and the DEVICES/SAM/CircuitNet proposals as pending boxes. Editing the
+drawing's `*_DEVICES.json` shows up on the next page load: pending machine
+boxes are replaced by the file's current ones, while accepted, verified,
+hand-drawn and rejected boxes stay. `scripts_unify_labels.py --apply` brings
+everything into these files (format 2): every valid device of the DEVICES
+(LLM extraction), VLM-reviewed, SAM and CircuitNet JSONs, with each box keeping
+what its source said about it (`proposal_details`) and its centre / wall point
+as anchors; older page files (`work/annotator_labels`, `work/labels`); and
+labels pulled from the training machine (`work/remote_labels`). The file also
+records each source (hash, model, how many devices were used and why others
+were left out) and the DEVICES legend and page findings. Training reads these
+files directly: a page is `<stem>_labels.json#p12`, and a glob of
+`devices/*/*_labels.json` works wherever page JSONs were accepted.
+
+One class name per device: the annotator's device list
+(`annotator/electrical_device_catalog.json`, 173 devices) is the set of classes
+everything uses. `label_schema.canonical_device` maps every source's names onto
+it: v7 taxonomy pairs (`fire_alarm/pull_station` ->
+`fire_alarm_device.manual_pull_station`), extractor types (`downlight`,
+`switch_3way`), legend descriptions. A name with no exact device becomes
+`<family>.unspecified` (pending until you pick the device); it is never turned
+into a new class, and two different devices are never merged. Mechanical
+equipment and non-devices (homerun arrows) are not boxes. Proposals, every save
+(annotator, agents, model, imports) and the unify script all go through it;
+the old names stay on the box as `raw_device_type`/`raw_subtype`. New source
+names are added as catalog aliases, not code. There are no separate wall- or
+ceiling-mounted versions of a device, except occupancy sensors (ceiling / wall,
+each wired or wireless, plus one for an unknown mount); former ones are listed
+in the catalog's `naming.renamed` and old labels, model classes and legend
+reviews map onto the merged class. A receptacle with no subtype is a duplex
+(plain GFCI = GFCI duplex: `naming.subtype_aliases`). Weatherproof is added on
+top of a receptacle (`duplex_weatherproof`, `duplex_gfci_weatherproof`,
+`single_`/`quad_`/`special_purpose_weatherproof`) when a source says so. Every
+light has an `_emergency` version.
+
+Training and evaluation use **only pages marked "Every symbol on this page is labeled"**
+or **"No target symbols on this page"** (not partial/positive-only pages that
+merely have some verified boxes, and not gated by the PDF-level **PDF done**
+bookmark). The **PDF done** checkbox in the labeler is only a progress bookmark;
+every training path (`label_store.labeled_pages`, globbing `*_labels.json`, the
+dataset manifest) filters strictly by page completeness or verified empty.
+
+**One label format, one source of truth.** `annotator/electrical_device_catalog.json`
+defines every device and what other sources call it (NECA 100 glyph names,
+extracted `*_DEVICES.json` types, names that are not devices). The browser
+annotator, the vision-model agents, model pre-labeling, the DEVICES.json
+importer and the compositors all go through `blueprint_symbols/label_schema.py`,
+which reads that file. A box names its exact device (`symbol_family` /
+`symbol_variant`, e.g. `switch` / `three_way`) and the detector learns exactly
+that device: class `switch.three_way`. There are no category classes. A box
+without a specific catalog device (variant `unspecified`, an old coarse name)
+becomes an ignore region in training. Every page carries its verified project
+group (`class_maps/page_roles.json`), so train/val/test never split a project.
+**Training and evaluation drawings are whatever is in the folders when a run
+starts** (`blueprint_symbols/blueprint_sets.py`; no index, cache or held-out
+manifest):
+
+| Folder | Role |
+|---|---|
+| `1_blueprints/*.pdf` | training drawings |
+| `1_blueprints/devices/*_DEVICES.json` | their extracted device boxes |
+| `1_blueprints/evaluation/*.pdf` | evaluation drawings, never trained on |
+| `1_blueprints/evaluation/devices/*_DEVICES.json` | their extracted device boxes |
+| any other subfolder of `1_blueprints` | neither set |
+
+* A file name in both folders counts as evaluation.
+* Moving a PDF between the folders moves it, and its labelled pages, at the
+  next run; label-store documents follow a moved PDF by name and hash (its
+  label folder can stay in the old `devices/` folder).
+* **Labels live beside the drawings**: `1_blueprints/devices/<stem>_<sha12>/`
+  and `1_blueprints/evaluation/devices/<stem>_<sha12>/` (`annotator/label_store.py`);
+  agent batches are in `1_blueprints/devices/batches/`. `remote/sync.sh` never
+  mirrors these folders (the remote's agents write there); `remote/push_labels.sh`
+  sends this machine's labels. `scripts_migrate_label_store.py` copies an old
+  flat store (`work/labels`) into them.
+* Labeling covers both sets: the store scan, the annotator, the agents and model
+  pre-labeling all propose from the DEVICES file in the `devices/` folder
+  beside each PDF.
+* Post-training (`scripts_prepare_training_data.py --label-store
+  <blueprints_and_libraries>/1_blueprints --data-root <blueprints_and_libraries>`)
+  always enables synthetic composited data (NECA, legend crops, harvested CAD
+  crops, and crops of verified labels on real training pages) alongside real
+  pages marked "every symbol on this page is labeled" or "no target symbols on
+  this page".
+* Validation and test use the complete/empty pages of `1_blueprints/evaluation`
+  drawings when present; when `1_blueprints/evaluation` has no such pages yet,
+  Phase 2 automatically holds out complete walls-only synthetic composites for
+  validation and test while keeping all `1_blueprints/*.pdf` training drawings
+  in `train`. Verified symbol-free pages that repeat an earlier one (same image
+  fingerprint, e.g. a DOT standard sheet bound into many sets) are kept once.
+
+**Legend-sheet symbols:** `scripts_extract_legend_symbols.py` builds
+`2_component_libraries/legend_symbol_crops` from the downloaded legends in
+`web_symbol_sources` (see its `manifest.json` for each file's licence; most
+bid-set legends are internal training data only).
+* `auto` cuts the drawing left of each legend line whose text names a catalog
+  device. Matching uses the catalog's `aliases.legend` phrases and
+  `naming.legend_synonyms`.
+* Pass `--tessdata` to OCR scans and stroke-text sheets.
+* Every crop needs an `accepted` entry in `review.json` before it is composited.
+  `sheets` and `sheets --audit` draw crops in context for review. For charts
+  that text matching can't read, `render`, `add` and `claim` let a reviewer
+  (or vision agent) box symbols by hand.
+
+**CAD library symbols:** `scripts_harvest_symbols.py harvest` builds
+`2_component_libraries/harvested_symbols` (same crops/review format) from every
+CAD file (DWG via libredwg `dwg2dxf`), single-symbol image and symbol sheet in
+`2_component_libraries`:
+* each named block definition is one symbol;
+* a symbol sheet is split into separate drawings;
+* dimension, centre-mark and annotation layers are dropped;
+* identical shapes are kept once.
+
+A device is proposed when the block name or caption names one, and `sheets`
+plus `review` accept or reject it.
+
+**Where the symbol libraries are used:**
+* **Detector training** composites only crops that review accepted as a catalog
+  device (`--symbol-library`).
+* **SSL pretraining** (`remote/run_pretrain_v3.sh`, `--symbol-library`,
+  `--label-store`) overlays every crop not rejected, labelled or not, plus
+  crops of verified labels.
+* Each inserted symbol comes from these libraries with probability
+  `--library-symbol-share` (default 0.5), each library equally often;
+  otherwise it comes from NECA as before.
+* The library contents are part of the pretraining run fingerprint.
+
+**Review and safety:** Machine proposals start `uncertain=true`,
+`verified_ground_truth=false`, `review_status=unreviewed`. Only an explicit
+human Verify promotes a box to a trusted positive, and Verify needs the exact
+device (a variant other than `unspecified`). Rejected proposals move to
+`rejected_proposals`. A page has three training states:
+
+* default: **partial / positive-only** (kept for human review/proposals; **not**
+  used for detector training or evaluation);
+* **Every symbol on this page is labeled** (no pending boxes allowed): the page
+  is exhaustive for every detector class and enters training (or validation/test
+  if in `1_blueprints/evaluation`);
+* **Verified no target symbols** (no active boxes): a whole-page negative that
+  enters training (or validation/test if in `1_blueprints/evaluation`).
 
 Images remain at the original rendered-page pixel coordinates; SAM PDF-point
 boxes are converted from PDF bottom-left to image top-left coordinates.
-The service binds only to `127.0.0.1`, requires a session token for edits,
+The service listens on the LAN by default (`--host 127.0.0.1` for this machine
+only), opens only PDFs directly in `1_blueprints/` or `1_blueprints/evaluation/`,
+accepts only Host headers that are private IPs or LAN machine names (never a
+public DNS name, so other websites cannot reach it by DNS rebinding), requires
+a session token for edits,
 writes JSON atomically, and refuses stale revisions, mismatched PDF/image
-identities, invalid boxes or duplicate IDs. Cached rasters and JSON outputs
-are stored in `--out-dir`. For an unattended remote machine, use an SSH local
-port forward rather than binding the server to a public interface.
+identities, invalid boxes or duplicate IDs. Rendered pages and JSON live in
+the PDF's label-store folder (or `--out-dir`, which puts every PDF's pages in
+one folder). Never expose it on a public interface; use an SSH local port
+forward to reach a remote machine from outside the LAN.
 
 ### Conservative PDF page-presence scanner
 
@@ -170,12 +306,14 @@ To reproduce the local snapping demo, run `python scripts_make_demo.py`, then
 python scripts_inspect_raw_datasets.py 'downloads/**/*' --out raw_inventory.json
 
 # The CLI adapters do not claim that a dataset contains complete labels.
+# Each writes one Format-2 labels file, <stem>_labels.json (page 1; training
+# reads its pages as <stem>_labels.json#p1), never per-page JSON files.
 python scripts_import_svg.py drawing.svg paired.png class_map.json \
-    normalized/drawing.json --group ORIGINAL_PROJECT --aligned-verified
+    normalized/drawing_labels.json --group ORIGINAL_PROJECT --aligned-verified
 python scripts_import_primitives.py primitives.json paired.png class_map.json \
-    normalized/cad.json --group ORIGINAL_PROJECT --aligned-verified
+    normalized/cad_labels.json --group ORIGINAL_PROJECT --aligned-verified
 python scripts_autolabel_dxf.py drawing.dxf paired.png cad_mapping.json \
-    normalized/dxf.json --group ORIGINAL_PROJECT --aligned-verified
+    normalized/dxf_labels.json --group ORIGINAL_PROJECT --aligned-verified
 python scripts_import_coco.py blueprint_annotations.json blueprint_images/ normalized/ \
     class_map.json --groups original_project_groups.json
 ```
@@ -410,9 +548,44 @@ uses real construction drawings, CAD-derived layouts, optionally verified
 device-box annotations for crop targeting, NECA 100 vector SVG glyphs, and
 procedural electrical glyphs. None requires COCO or ImageNet weights.
 
-**Data sampling:** Real construction PDFs are indexed by source PDF and
-individual page with `scripts_index_real_pdfs.py`—including documents with
-hundreds of pages. The SSL loader opens each source PDF lazily, caches at most
+**Data sampling:** The training PDFs (`1_blueprints/*.pdf`) are listed page by
+page when pretraining starts, about a minute for ~900 PDFs; nothing is indexed.
+All other sources still train as before (pool images, scans, datasets, CAD
+layouts); only pool renders of a training PDF (already read directly) or of an
+evaluation drawing are skipped. The image datasets are also listed from their
+folders at start: every clean PNG in `5_datasets/floorplancad_full/extracted`
+(train and test archives; `coco_vis` never), every slice in
+`5_datasets/archcad_400k/extracted/png` (ArchCAD, ~41k CAD plan slices), and
+every floor (`F*_scaled.png`) of the CubiCasa5K train plans. Neither
+FloorPlanCAD's nor ArchCAD's own splits matter here, since the detector is
+evaluated on `1_blueprints/evaluation` only. A run stopped to add data can be
+restarted warm with `SSL_INIT_WEIGHTS=<old run>/last_pretrain.pt`.
+
+**What each dataset holds, and its flag** (reviewed 2026-11-25; none has
+electrical labels, so none adds detector labels of its own):
+
+| Source | Content | Flag |
+|---|---|---|
+| ResPlan, CubiCasa-HF, HouseExpo layouts (`work/pool/background_layouts`) | walls and openings only, drawn by `adapters/render_layouts.py` | **walls only, proven** |
+| ArchCAD / FloorPlanCAD drawn from their line labels (`blueprint_symbols/vector_walls.py`) | only wall, column, beam, grid and window lines kept; ArchCAD piles and FloorPlanCAD IDs 3-6, 11, 12, 19, 35 left out | **walls only, proven** |
+| ArchCAD, FloorPlanCAD, CubiCasa5K rasters | doors, fixtures, furniture, text and 40% unlabelled linework; ArchCAD parking bays carry EV-charger symbols | may contain symbols |
+| Training PDFs and pool pages | real sheets, many electrical | may contain symbols |
+
+FloorPlanCAD's class IDs in this release do not follow the published order
+(1 = wall, 2 = curtain wall, 9 = window, 35 = parked cars); they were
+identified by drawing each one. Walls-only buckets carry `"symbol_free": true`
+in the manifest and get the heaviest mutation: never a clean view, a page warp
+on every sample at 1.5x strength, twice the added symbols with
+always-distorted shapes, a new drawing style per draw (scale, pen weight, ink,
+paper) and `mutate_linework` (thicker or thinner lines, scan dropouts, pen
+colour, ghosting, paper tint).
+
+In post-training (`run_phase2_train.sh`) real training-PDF pages stay the
+dominant composite background (350 pages). 150 walls-only pages give
+completely labelled composites: every symbol on them is one that was placed,
+so the rest is a true negative. 60 other dataset images stay positive-only
+unless listed in `<data root>/symbol_free_images.txt` (one path per line,
+relative to the data root), the hand-flag list. The SSL loader opens each source PDF lazily, caches at most
 three document handles and 96 tiny density thumbnails per worker, and renders
 only randomized crop rectangles at the selected training scale. It does **not**
 first rasterize each sheet at 150 DPI and downsample a 24 MP page to 512px.
@@ -487,19 +660,10 @@ Detect-head phase must merge independently verified real annotations and
 synthetic positives while enforcing completeness rules appropriate to
 detection; these SSL crop metadata are not exhaustive ground truth.
 
-Keep the approximately 100 reserved source PDFs outside the indexed input
-tree or list them in `../work/heldout_real_pdfs.json`:
-```json
-{"source_pdfs": ["1_blueprints/path/to/reserved.pdf"],
- "project_family_ids": []}
-```
-Both the indexer and SSL manifest exclude these, plus already locked
-detector-evaluation project IDs. The separate 10% group-hashed SSL validation
-monitor is **not** the final reserved evaluation set. The remote launcher
-**fails closed** unless this manifest exists or
-`SSL_RESERVED_PDFS_OUTSIDE_DATA=1` explicitly confirms the reserved PDFs are
-physically outside the input root. Do not fold the final held-out set into
-SSL checkpoint selection.
+Evaluation drawings (`1_blueprints/evaluation`) never enter pretraining, nor do
+pool renders or labelled crops of them. The separate 10% group-hashed SSL
+validation monitor is drawn from training drawings and is **not** the
+evaluation set.
 
 **Symbol augmentation:** When enabled, each selected crop receives a uniformly
 sampled *requested* count of 0–16 new symbols (actual placements may be lower

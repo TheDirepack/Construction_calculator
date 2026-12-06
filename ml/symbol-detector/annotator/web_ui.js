@@ -85,7 +85,18 @@ export function hitBox(box, x, y, scale, includeCorners, rotated = null) {
 }
 
 const ID_REGEX = /^[a-zA-Z0-9_.:-]{1,120}$/;
-const QUICK_FAMILIES = ["receptacle", "switch", "luminaire", "fire_alarm_device", "data_outlet", "junction_box"];
+function generateId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    try {
+      return crypto.randomUUID().slice(0, 8);
+    } catch (_) {}
+  }
+  return Math.random().toString(36).slice(2, 10);
+}
+const QUICK_FAMILIES = [
+  "receptacle", "switch", "luminaire", "fire_alarm_device", "data_outlet",
+  "junction_box", "sensor", "security_device", "disconnect",
+];
 const VIEW_FILTERS = [
   { name: "Normal", css: "none" },
   { name: "Dim", css: "brightness(0.72) contrast(1.08)" },
@@ -95,9 +106,13 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   token: null, page: 0, pageCount: 1, revision: null, doc: null,
-  image: null, mode: "pan", selectedId: null,
+  loadingPage: null, pendingPage: null, lastLoadError: "",
+  image: null, imageCache: new Map(), imagePreloads: new Map(),
+  preloadTimer: null, preloadRetryTimer: null, reviewLoading: false,
+  mode: "pan", selectedId: null,
   selectedIds: new Set(),
   pageCache: {},
+  conflictPage: null,
   scale: 1, x: 0, y: 0, space: false, drag: null, dirty: false,
   undo: [], redo: [], lastFamily: "receptacle", lastVariantByFamily: {}, customVariantsByFamily: {}, busy: false,
   showLabels: true, showLoupe: true, showWalls: true,
@@ -105,10 +120,13 @@ const state = {
   clipboard: null,
   qualityWarnings: [],
   warningCursor: 0,
-  activeAnchorName: "circle_center",
+  activeAnchorName: "auto",
+  anchorTargetId: null,
   pointerImg: null, pointerScreen: null,
   orientedDraft: null,
   snapPreview: null,
+  activeAnchorSnap: null,
+  snapSensitivity: "high",
   walls: [],
   familyDisciplines: {},
   variantsByFamily: {},
@@ -122,7 +140,18 @@ const state = {
   currentDocName: "",
   pdfMenuFilter: "all",
   pdfMenuQuery: "",
+  deviceCatalog: { categories: [], devices: [], summary: {} },
+  deviceCatalogQuery: "",
+  deviceCatalogCategory: "all",
+  deviceModalQuery: "",
+  deviceModalCategory: "all",
+  detectorInfo: null,
+  evalConfidenceManual: false,
+  evalConfidenceRecommended: false,
 };
+
+// Read by the browser tests (tests/test_annotator_long_documents.py).
+if (typeof window !== "undefined") window.__labelerState = state;
 
 const elements = typeof document === "undefined" ? null : {
   canvas: $("canvas"), viewport: $("viewport"), items: $("items"),
@@ -178,6 +207,30 @@ function notify(message, kind = "") {
   const target = $("message");
   target.textContent = message;
   target.className = kind;
+}
+
+// Native window.confirm() can be suppressed by the browser (mobile Chrome
+// offers "prevent additional dialogs"), after which it silently returns false.
+// Every confirmation goes through this in-page dialog instead.
+let pendingConfirm = null;
+function confirmAction(message, options = {}) {
+  const dialog = $("confirmDialog");
+  if (!dialog || typeof dialog.showModal !== "function") {
+    return Promise.resolve(window.confirm(message));
+  }
+  $("confirmTitle").textContent = options.title || "Confirm";
+  $("confirmMessage").textContent = message;
+  $("confirmOkBtn").textContent = options.confirmLabel || "Confirm";
+  $("confirmCancelBtn").textContent = options.cancelLabel || "Cancel";
+  dialog.showModal();
+  return new Promise((resolve) => { pendingConfirm = resolve; });
+}
+function settleConfirm(value) {
+  const dialog = $("confirmDialog");
+  if (dialog && dialog.open) dialog.close();
+  const resolve = pendingConfirm;
+  pendingConfirm = null;
+  if (resolve) resolve(value);
 }
 function updateDirtyIndicator() {
   const dirtyPages = new Set();
@@ -302,6 +355,33 @@ function itemCenter(item) {
   const b = item.bbox_xyxy;
   return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
 }
+
+function getBoxSnapPoints(item) {
+  if (!item) return [];
+  const points = [];
+  if (item.bbox_rotated && Math.abs(item.bbox_rotated.angle_deg || 0) > 1e-4) {
+    const { cx, cy, w, h, angle_deg } = item.bbox_rotated;
+    const a = (angle_deg * Math.PI) / 180;
+    const cosA = Math.cos(a), sinA = Math.sin(a);
+    const u = [cosA, sinA];
+    const n = [-sinA, cosA];
+    points.push({ name: "Center", key: "center", xy: [cx, cy] });
+    points.push({ name: "Top Edge", key: "top", xy: [cx - n[0] * (h / 2), cy - n[1] * (h / 2)] });
+    points.push({ name: "Bottom Edge", key: "bottom", xy: [cx + n[0] * (h / 2), cy + n[1] * (h / 2)] });
+    points.push({ name: "Left Edge", key: "left", xy: [cx - u[0] * (w / 2), cy - u[1] * (w / 2)] });
+    points.push({ name: "Right Edge", key: "right", xy: [cx + u[0] * (w / 2), cy + u[1] * (w / 2)] });
+  } else {
+    const [x0, y0, x1, y1] = item.bbox_xyxy;
+    const midX = (x0 + x1) / 2;
+    const midY = (y0 + y1) / 2;
+    points.push({ name: "Center", key: "center", xy: [midX, midY] });
+    points.push({ name: "Top Edge", key: "top", xy: [midX, y0] });
+    points.push({ name: "Bottom Edge", key: "bottom", xy: [midX, y1] });
+    points.push({ name: "Left Edge", key: "left", xy: [x0, midY] });
+    points.push({ name: "Right Edge", key: "right", xy: [x1, midY] });
+  }
+  return points;
+}
 function computeQualityWarnings() {
   if (!state.doc) return [];
   const warnings = [];
@@ -313,8 +393,9 @@ function computeQualityWarnings() {
     if (w < 6 || h < 6) {
       warnings.push({ id: a.instance_id, reason: `Tiny box (${w.toFixed(1)}×${h.toFixed(1)} px)` });
     }
-    if (a.symbol_family === "unknown_symbol" && a.review_status === "accepted") {
-      warnings.push({ id: a.instance_id, reason: "Verified box still marked unknown_symbol" });
+    if (a.review_status === "accepted" && incompleteReason(a)) {
+      // Saving refuses verified boxes that do not name a specific device.
+      warnings.push({ id: a.instance_id, reason: "Verified without a device type: pick it, or Unverify" });
     }
     for (let j = i + 1; j < list.length; j++) {
       const b = list[j];
@@ -395,6 +476,32 @@ function drawBadge(ctx, x, y, text, bg = "rgba(14,21,28,.9)", fg = "#e8f0f4") {
   ctx.restore();
 }
 
+// The loupe magnifies what is being placed or dragged: the anchor snap point,
+// the corner or edge handle of a box being resized, the far end of a box being
+// drawn. Only with nothing more specific does it fall back to the pointer.
+function loupeFocus() {
+  const d = state.drag;
+  if (state.mode === "anchor" && state.activeAnchorSnap) return state.activeAnchorSnap.xy;
+  if (d && d.current && (d.type === "draw" || d.type === "oriented" || d.type === "snap" ||
+                         d.type === "oriented-axis")) {
+    return d.current;
+  }
+  if (d && d.selected) {
+    const item = state.doc?.instances.find(x => x.instance_id === d.selected);
+    if (item) {
+      if (d.type.startsWith("rot-") && item.bbox_rotated) {
+        const corners = rotatedCorners(item.bbox_rotated);
+        const idx = { "rot-nw": 0, "rot-ne": 1, "rot-se": 2, "rot-sw": 3 }[d.type];
+        if (idx !== undefined) return corners[idx];
+      }
+      const [x0, y0, x1, y1] = item.bbox_xyxy;
+      const handle = { nw: [x0, y0], ne: [x1, y0], sw: [x0, y1], se: [x1, y1] }[d.type];
+      if (handle) return handle;
+    }
+  }
+  return state.pointerImg;
+}
+
 function drawLoupe(ctx, canvasW, canvasH) {
   if (!state.showLoupe || !state.image || !state.pointerImg) return;
   const activePrecision =
@@ -409,7 +516,7 @@ function drawLoupe(ctx, canvasW, canvasH) {
   if (lx < 160 || ly < 80) return;
 
   const zoom = Math.max(4, state.scale * 2.5);
-  const [ix, iy] = state.pointerImg;
+  const [ix, iy] = loupeFocus();
   const srcHalf = (size / 2) / zoom;
 
   ctx.save();
@@ -703,6 +810,23 @@ function draw() {
     ctx.strokeRect(x, y, (box[2] - box[0]) * state.scale, (box[3] - box[1]) * state.scale);
     ctx.setLineDash([]);
     drawBadge(ctx, x, Math.max(4, y - 24), `${(box[2] - box[0]).toFixed(1)} × ${(box[3] - box[1]).toFixed(1)} px`);
+  } else if (state.drag?.type === "oriented") {
+    const rot = computeOrientedFromDrag(state.drag.start, state.drag.current);
+    const corners = rotatedCorners(rot).map(pt => imageToScreen(pt[0], pt[1], viewport()));
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(corners[0][0], corners[0][1]);
+    for (let i = 1; i < 4; i++) ctx.lineTo(corners[i][0], corners[i][1]);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(103, 198, 255, 0.16)";
+    ctx.fill();
+    ctx.strokeStyle = "#33a7ff";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3]);
+    ctx.stroke();
+    ctx.restore();
+    drawBadge(ctx, corners[1][0] + 8, corners[1][1] - 10,
+              `${rot.w.toFixed(1)} × ${rot.h.toFixed(1)} px · ${rot.angle_deg.toFixed(1)}°`);
   } else if (state.drag?.type === "oriented-axis") {
     const [x0, y0] = imageToScreen(state.drag.start[0], state.drag.start[1], viewport());
     const [x1, y1] = imageToScreen(state.drag.current[0], state.drag.current[1], viewport());
@@ -750,6 +874,77 @@ function draw() {
     ctx.moveTo(0, py); ctx.lineTo(w, py);
     ctx.stroke();
     ctx.restore();
+  }
+
+  if (state.mode === "anchor") {
+    const item = anchorTargetItem();
+    if (item) {
+      const [hx0, hy0] = imageToScreen(item.bbox_xyxy[0], item.bbox_xyxy[1], viewport());
+      const [hx1, hy1] = imageToScreen(item.bbox_xyxy[2], item.bbox_xyxy[3], viewport());
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 159, 67, 0.9)";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 3]);
+      ctx.strokeRect(hx0 - 3, hy0 - 3, hx1 - hx0 + 6, hy1 - hy0 + 6);
+      ctx.restore();
+      const boxPts = getBoxSnapPoints(item);
+      ctx.save();
+      for (const bp of boxPts) {
+        const [sx, sy] = imageToScreen(bp.xy[0], bp.xy[1], viewport());
+        ctx.strokeStyle = "rgba(56, 232, 255, 0.7)";
+        ctx.fillStyle = "rgba(56, 232, 255, 0.25)";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    if (state.activeAnchorSnap) {
+      if (state.activeAnchorSnap.rays && state.activeAnchorSnap.rays.length) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(255, 159, 67, 0.3)";
+        ctx.lineWidth = 1;
+        for (const [r0, r1] of state.activeAnchorSnap.rays) {
+          const [s0x, s0y] = imageToScreen(r0[0], r0[1], viewport());
+          const [s1x, s1y] = imageToScreen(r1[0], r1[1], viewport());
+          ctx.beginPath();
+          ctx.moveTo(s0x, s0y);
+          ctx.lineTo(s1x, s1y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      const [sx, sy] = imageToScreen(state.activeAnchorSnap.xy[0], state.activeAnchorSnap.xy[1], viewport());
+      const [cx, cy] = state.pointerScreen || [sx, sy];
+      ctx.save();
+      ctx.strokeStyle = "rgba(255, 159, 67, 0.85)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(sx, sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.strokeStyle = "#ff9f43";
+      ctx.fillStyle = "rgba(255, 159, 67, 0.35)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(sx - 4.5, sy); ctx.lineTo(sx, sy - 4.5);
+      ctx.lineTo(sx + 4.5, sy); ctx.lineTo(sx, sy + 4.5);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+
+      drawBadge(ctx, sx + 10, sy - 10, `Snap: ${state.activeAnchorSnap.label}`);
+    }
   }
 
   drawLoupe(ctx, w, h);
@@ -806,6 +1001,68 @@ function snapAngleToWallsOrCardinals(rawAng, startPt) {
   return rawAng;
 }
 
+function findNearestWallAngle(pt, maxDist = 80) {
+  if (!state.walls || !state.walls.length) return null;
+  let minDist = maxDist;
+  let nearestAng = null;
+  for (let i = 0; i < state.walls.length; i++) {
+    const w = state.walls[i];
+    const sx = w.start[0], sy = w.start[1], ex = w.end[0], ey = w.end[1];
+    const wx = ex - sx, wy = ey - sy;
+    const wlen2 = wx * wx + wy * wy;
+    if (wlen2 < 1e-6) continue;
+    const u = clamp(((pt[0] - sx) * wx + (pt[1] - sy) * wy) / wlen2, 0, 1);
+    const px = sx + u * wx, py = sy + u * wy;
+    const d = Math.hypot(pt[0] - px, pt[1] - py);
+    if (d < minDist) {
+      minDist = d;
+      nearestAng = Math.atan2(wy, wx) * 180 / Math.PI;
+    }
+  }
+  return nearestAng;
+}
+
+function computeOrientedFromDrag(p0, p1) {
+  const dx = p1[0] - p0[0];
+  const dy = p1[1] - p0[1];
+  const dist = Math.hypot(dx, dy);
+
+  if (dist < 3) {
+    const wallAng = findNearestWallAngle(p0, 80);
+    const angle_deg = wallAng !== null ? Math.round(wallAng * 10) / 10 : 0;
+    return {
+      cx: p0[0],
+      cy: p0[1],
+      w: 28,
+      h: 28,
+      angle_deg,
+    };
+  }
+
+  const rawAng = Math.atan2(dy, dx) * 180 / Math.PI;
+  const snappedAng = snapAngleToWallsOrCardinals(rawAng, p0);
+  const rad = snappedAng * Math.PI / 180;
+  const ux = Math.cos(rad), uy = Math.sin(rad);
+  const nx = -Math.sin(rad), ny = Math.cos(rad);
+
+  const projU = dx * ux + dy * uy;
+  const projN = dx * nx + dy * ny;
+
+  const w = Math.max(4, Math.abs(projU));
+  const h = Math.max(4, Math.abs(projN));
+
+  const cx = p0[0] + ux * (projU / 2) + nx * (projN / 2);
+  const cy = p0[1] + uy * (projU / 2) + ny * (projN / 2);
+
+  return {
+    cx: Math.round(cx * 1000) / 1000,
+    cy: Math.round(cy * 1000) / 1000,
+    w: Math.round(w * 1000) / 1000,
+    h: Math.round(h * 1000) / 1000,
+    angle_deg: Math.round(snappedAng * 1000) / 1000,
+  };
+}
+
 let edgeSnapCanvas = null;
 let edgeSnapCtx = null;
 function getEdgeSnapCtx() {
@@ -816,23 +1073,205 @@ function getEdgeSnapCtx() {
   return edgeSnapCtx;
 }
 
-function snapBoxToContrastEdges(box, rotated = null) {
-  if (!state.image || !state.doc) return { box, rotated };
-  const [x0, y0, x1, y1] = box;
-  const w = x1 - x0, h = y1 - y0;
-  if (w < 6 || h < 6) return { box, rotated };
+function getSnapThreshold(maxContrast, sensitivity = state.snapSensitivity) {
+  if (sensitivity === "max") {
+    return Math.max(6, Math.min(16, Math.round(maxContrast * 0.15)));
+  } else if (sensitivity === "normal") {
+    return Math.max(16, Math.min(30, Math.round(maxContrast * 0.32)));
+  } else {
+    // "high" (default)
+    return Math.max(10, Math.min(22, Math.round(maxContrast * 0.22)));
+  }
+}
 
-  if (!rotated || Math.abs(rotated.angle_deg || 0) < 1e-4) {
-    const padX = Math.max(3, Math.round(w * 0.12));
-    const padY = Math.max(3, Math.round(h * 0.12));
-    const sx0 = Math.max(0, Math.floor(x0 - padX));
-    const sy0 = Math.max(0, Math.floor(y0 - padY));
-    const sx1 = Math.min(state.doc.image_width, Math.ceil(x1 + padX));
-    const sy1 = Math.min(state.doc.image_height, Math.ceil(y1 + padY));
+function setSnapSensitivity(val) {
+  state.snapSensitivity = val;
+  const sel = $("snapSensitivity");
+  if (sel) sel.value = val;
+  const labels = {
+    normal: "Normal (standard contrast)",
+    high: "High (ceiling grid & faint lines)",
+    max: "Max Edge (ultra-sensitive outer contour)",
+  };
+  notify(`Snap sensitivity: ${labels[val] || val}`, "info");
+}
+
+function cycleSnapSensitivity() {
+  const current = state.snapSensitivity || "high";
+  const order = ["normal", "high", "max"];
+  const next = order[(order.indexOf(current) + 1) % order.length];
+  setSnapSensitivity(next);
+}
+
+function snapBoxToContrastEdges(box, rotated = null) {
+  try {
+    if (!state.image || !state.doc) return { box, rotated };
+    const [x0, y0, x1, y1] = box;
+    const w = x1 - x0, h = y1 - y0;
+    if (w < 6 || h < 6) return { box, rotated };
+
+    const ctx = getEdgeSnapCtx();
+    const density = (state.snapSensitivity === "max") ? 2.5 : (state.snapSensitivity === "high" ? 2.0 : 1.5);
+
+    if (!rotated || Math.abs(rotated.angle_deg || 0) < 1e-4) {
+      // Axis-aligned box: spawn vectors from the 4 outer sides of the drawn box
+      // and march inward toward the center to shrink in all directions. Never expand.
+      const sx0 = Math.max(0, Math.floor(x0));
+      const sy0 = Math.max(0, Math.floor(y0));
+      const sx1 = Math.min(state.doc.image_width, Math.ceil(x1));
+      const sy1 = Math.min(state.doc.image_height, Math.ceil(y1));
+      const sw = sx1 - sx0, sh = sy1 - sy0;
+      if (sw < 6 || sh < 6) return { box, rotated };
+
+      edgeSnapCanvas.width = sw;
+      edgeSnapCanvas.height = sh;
+      ctx.drawImage(state.image, sx0, sy0, sw, sh, 0, 0, sw, sh);
+      const imgData = ctx.getImageData(0, 0, sw, sh);
+      const d = imgData.data;
+
+      // Sample border pixels to estimate local background luminance
+      let borderLSum = 0, borderCount = 0;
+      for (let x = 0; x < sw; x += 2) {
+        const iTop = x * 4, iBot = ((sh - 1) * sw + x) * 4;
+        borderLSum += 0.299 * d[iTop] + 0.587 * d[iTop + 1] + 0.114 * d[iTop + 2];
+        borderLSum += 0.299 * d[iBot] + 0.587 * d[iBot + 1] + 0.114 * d[iBot + 2];
+        borderCount += 2;
+      }
+      for (let y = 0; y < sh; y += 2) {
+        const iLeft = y * sw * 4, iRight = (y * sw + (sw - 1)) * 4;
+        borderLSum += 0.299 * d[iLeft] + 0.587 * d[iLeft + 1] + 0.114 * d[iLeft + 2];
+        borderLSum += 0.299 * d[iRight] + 0.587 * d[iRight + 1] + 0.114 * d[iRight + 2];
+        borderCount += 2;
+      }
+      const bgL = borderCount ? borderLSum / borderCount : 255;
+      const isLightBg = bgL >= 128;
+
+      let maxContrast = 0;
+      for (let y = 0; y < sh; y += 2) {
+        const row = y * sw * 4;
+        for (let x = 0; x < sw; x += 2) {
+          const idx = row + x * 4;
+          const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+          const c = isLightBg ? (bgL - lum) : (lum - bgL);
+          if (c > maxContrast) maxContrast = c;
+        }
+      }
+
+      const contrastThresh = getSnapThreshold(maxContrast, state.snapSensitivity);
+      const fallbackThresh = Math.max(6, Math.round(contrastThresh * 0.65));
+
+      function isInkAt(px, py, thresh = contrastThresh) {
+        if (px < 0 || px >= sw || py < 0 || py >= sh) return false;
+        const idx = (py * sw + px) * 4;
+        const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+        const contrast = isLightBg ? (bgL - lum) : (lum - bgL);
+        return contrast >= thresh;
+      }
+
+      // Ray counts are strictly dependent on each side's pixel size
+      const numRaysX = Math.max(32, Math.min(240, Math.round(sw * density)));
+      const numRaysY = Math.max(32, Math.min(240, Math.round(sh * density)));
+      const maxTravelX = Math.floor(Math.min(sw * 0.46, (sw - 4) / 2));
+      const maxTravelY = Math.floor(Math.min(sh * 0.46, (sh - 4) / 2));
+
+      function computeSideHits(numRays, maxTravel, testCoord) {
+        let hits = [];
+        for (let i = 0; i < numRays; i++) {
+          const t = (numRays === 1) ? 0.5 : (0.01 + 0.98 * (i / (numRays - 1)));
+          for (let dist = 0; dist <= maxTravel; dist++) {
+            if (testCoord(t, dist, contrastThresh)) { hits.push(dist); break; }
+          }
+        }
+        const minExpected = Math.max(2, Math.min(6, Math.round(numRays * 0.04)));
+        if (hits.length < minExpected && fallbackThresh < contrastThresh) {
+          const retryHits = [];
+          for (let i = 0; i < numRays; i++) {
+            const t = (numRays === 1) ? 0.5 : (0.01 + 0.98 * (i / (numRays - 1)));
+            for (let dist = 0; dist <= maxTravel; dist++) {
+              if (testCoord(t, dist, fallbackThresh)) { retryHits.push(dist); break; }
+            }
+          }
+          if (retryHits.length >= minExpected) hits = retryHits;
+        }
+        return hits;
+      }
+
+      function computeSideShrink(hits, numRays) {
+        const minExpected = Math.max(2, Math.min(6, Math.round(numRays * 0.04)));
+        if (hits.length < minExpected) return 0;
+        hits.sort((a, b) => a - b);
+        const clusterSize = Math.max(2, Math.min(5, Math.round(numRays * 0.035)));
+        for (let i = 0; i <= hits.length - clusterSize; i++) {
+          if (hits[i + clusterSize - 1] - hits[i] <= 2.2) {
+            return hits[i];
+          }
+        }
+        const idx = Math.min(Math.floor(hits.length * 0.05), hits.length - 1);
+        return hits[idx];
+      }
+
+      // Left side: vectors from x = 0 marching rightward
+      const hitsLeft = computeSideHits(numRaysY, maxTravelX, (t, dist, thresh) => {
+        const py = Math.floor(t * (sh - 1));
+        return isInkAt(dist, py, thresh);
+      });
+
+      // Right side: vectors from x = sw - 1 marching leftward
+      const hitsRight = computeSideHits(numRaysY, maxTravelX, (t, dist, thresh) => {
+        const py = Math.floor(t * (sh - 1));
+        return isInkAt(sw - 1 - dist, py, thresh);
+      });
+
+      // Top side: vectors from y = 0 marching downward
+      const hitsTop = computeSideHits(numRaysX, maxTravelY, (t, dist, thresh) => {
+        const px = Math.floor(t * (sw - 1));
+        return isInkAt(px, dist, thresh);
+      });
+
+      // Bottom side: vectors from y = sh - 1 marching upward
+      const hitsBottom = computeSideHits(numRaysX, maxTravelY, (t, dist, thresh) => {
+        const px = Math.floor(t * (sw - 1));
+        return isInkAt(px, sh - 1 - dist, thresh);
+      });
+
+      const sLeft = computeSideShrink(hitsLeft, numRaysY);
+      const sRight = computeSideShrink(hitsRight, numRaysY);
+      const sTop = computeSideShrink(hitsTop, numRaysX);
+      const sBottom = computeSideShrink(hitsBottom, numRaysX);
+
+      const newX0 = x0 + sLeft;
+      const newX1 = x1 - sRight;
+      const newY0 = y0 + sTop;
+      const newY1 = y1 - sBottom;
+
+      if (newX1 - newX0 >= 4 && newY1 - newY0 >= 4) {
+        return {
+          box: [
+            Math.round(newX0 * 10) / 10,
+            Math.round(newY0 * 10) / 10,
+            Math.round(newX1 * 10) / 10,
+            Math.round(newY1 * 10) / 10,
+          ],
+          rotated: null,
+        };
+      }
+      return { box, rotated };
+    }
+
+    // Rotated box: spawn vectors from -U, +U, -V, +V sides of the drawn box
+    // and march inward toward the center to shrink in all directions. Never expand.
+    const { cx, cy, angle_deg } = rotated;
+    const rad = angle_deg * Math.PI / 180;
+    const cosA = Math.cos(rad), sinA = Math.sin(rad);
+
+    const radius = Math.ceil(Math.hypot(rotated.w, rotated.h) / 2) + 2;
+    const sx0 = Math.max(0, Math.floor(cx - radius));
+    const sy0 = Math.max(0, Math.floor(cy - radius));
+    const sx1 = Math.min(state.doc.image_width, Math.ceil(cx + radius));
+    const sy1 = Math.min(state.doc.image_height, Math.ceil(cy + radius));
     const sw = sx1 - sx0, sh = sy1 - sy0;
     if (sw < 6 || sh < 6) return { box, rotated };
 
-    const ctx = getEdgeSnapCtx();
     edgeSnapCanvas.width = sw;
     edgeSnapCanvas.height = sh;
     ctx.drawImage(state.image, sx0, sy0, sw, sh, 0, 0, sw, sh);
@@ -840,96 +1279,173 @@ function snapBoxToContrastEdges(box, rotated = null) {
     const d = imgData.data;
 
     let borderLSum = 0, borderCount = 0;
-    for (let cx = 0; cx < sw; cx += 2) {
-      const iTop = cx * 4, iBot = ((sh - 1) * sw + cx) * 4;
-      borderLSum += 0.299 * d[iTop] + 0.587 * d[iTop + 1] + 0.114 * d[iTop + 2];
-      borderLSum += 0.299 * d[iBot] + 0.587 * d[iBot + 1] + 0.114 * d[iBot + 2];
+    for (let x = 0; x < sw; x += 2) {
+      const t = x * 4, b = ((sh - 1) * sw + x) * 4;
+      borderLSum += 0.299 * d[t] + 0.587 * d[t + 1] + 0.114 * d[t + 2];
+      borderLSum += 0.299 * d[b] + 0.587 * d[b + 1] + 0.114 * d[b + 2];
+      borderCount += 2;
+    }
+    for (let y = 0; y < sh; y += 2) {
+      const l = y * sw * 4, r = (y * sw + (sw - 1)) * 4;
+      borderLSum += 0.299 * d[l] + 0.587 * d[l + 1] + 0.114 * d[l + 2];
+      borderLSum += 0.299 * d[r] + 0.587 * d[r + 1] + 0.114 * d[r + 2];
       borderCount += 2;
     }
     const bgL = borderCount ? borderLSum / borderCount : 255;
     const isLightBg = bgL >= 128;
-    const contrastThresh = 28;
 
-    const relX0 = x0 - sx0, relX1 = x1 - sx0;
-    const relY0 = y0 - sy0, relY1 = y1 - sy0;
-
-    const histX = new Int32Array(sw);
-    const histY = new Int32Array(sh);
-
-    const searchMinY = Math.max(0, Math.floor(relY0 - padX * 0.5));
-    const searchMaxY = Math.min(sh - 1, Math.ceil(relY1 + padX * 0.5));
-    const searchMinX = Math.max(0, Math.floor(relX0 - padY * 0.5));
-    const searchMaxX = Math.min(sw - 1, Math.ceil(relX1 + padY * 0.5));
-
-    for (let cy = searchMinY; cy <= searchMaxY; cy++) {
-      const rowOffset = cy * sw * 4;
-      for (let cx = searchMinX; cx <= searchMaxX; cx++) {
-        const idx = rowOffset + cx * 4;
+    let maxContrast = 0;
+    for (let y = 0; y < sh; y += 2) {
+      const row = y * sw * 4;
+      for (let x = 0; x < sw; x += 2) {
+        const idx = row + x * 4;
         const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
-        const contrast = isLightBg ? (bgL - lum) : (lum - bgL);
-        if (contrast >= contrastThresh) {
-          histX[cx]++;
-          histY[cy]++;
+        const c = isLightBg ? (bgL - lum) : (lum - bgL);
+        if (c > maxContrast) maxContrast = c;
+      }
+    }
+    const contrastThresh = getSnapThreshold(maxContrast, state.snapSensitivity);
+    const fallbackThresh = Math.max(6, Math.round(contrastThresh * 0.65));
+
+    function isInkLocal(u, v, thresh = contrastThresh) {
+      const imgX = cx + u * cosA - v * sinA;
+      const imgY = cy + u * sinA + v * cosA;
+      const px = Math.round(imgX - sx0);
+      const py = Math.round(imgY - sy0);
+      if (px < 0 || px >= sw || py < 0 || py >= sh) return false;
+      const idx = (py * sw + px) * 4;
+      const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+      const contrast = isLightBg ? (bgL - lum) : (lum - bgL);
+      return contrast >= thresh;
+    }
+
+    const rotW = rotated.w;
+    const rotH = rotated.h;
+    const numRaysU = Math.max(32, Math.min(240, Math.round(rotW * density)));
+    const numRaysV = Math.max(32, Math.min(240, Math.round(rotH * density)));
+    const maxTravelU = Math.floor(Math.min(rotW * 0.46, (rotW - 4) / 2));
+    const maxTravelV = Math.floor(Math.min(rotH * 0.46, (rotH - 4) / 2));
+
+    function computeSideHitsRot(numRays, maxTravel, testCoord) {
+      let hits = [];
+      for (let i = 0; i < numRays; i++) {
+        const t = (numRays === 1) ? 0.5 : (0.01 + 0.98 * (i / (numRays - 1)));
+        for (let dist = 0; dist <= maxTravel; dist++) {
+          if (testCoord(t, dist, contrastThresh)) { hits.push(dist); break; }
         }
       }
-    }
-
-    const minDensX = Math.max(1, Math.round(h * 0.04));
-    const minDensY = Math.max(1, Math.round(w * 0.04));
-
-    let firstX = -1, lastX = -1, firstY = -1, lastY = -1;
-    for (let cx = 0; cx < sw; cx++) {
-      if (histX[cx] >= minDensX) {
-        if (firstX === -1) firstX = cx;
-        lastX = cx;
+      const minExpected = Math.max(2, Math.min(6, Math.round(numRays * 0.04)));
+      if (hits.length < minExpected && fallbackThresh < contrastThresh) {
+        const retryHits = [];
+        for (let i = 0; i < numRays; i++) {
+          const t = (numRays === 1) ? 0.5 : (0.01 + 0.98 * (i / (numRays - 1)));
+          for (let dist = 0; dist <= maxTravel; dist++) {
+            if (testCoord(t, dist, fallbackThresh)) { retryHits.push(dist); break; }
+          }
+        }
+        if (retryHits.length >= minExpected) hits = retryHits;
       }
+      return hits;
     }
-    for (let cy = 0; cy < sh; cy++) {
-      if (histY[cy] >= minDensY) {
-        if (firstY === -1) firstY = cy;
-        lastY = cy;
+
+    function computeSideShrinkRot(hits, numRays) {
+      const minExpected = Math.max(2, Math.min(6, Math.round(numRays * 0.04)));
+      if (hits.length < minExpected) return 0;
+      hits.sort((a, b) => a - b);
+      const clusterSize = Math.max(2, Math.min(5, Math.round(numRays * 0.035)));
+      for (let i = 0; i <= hits.length - clusterSize; i++) {
+        if (hits[i + clusterSize - 1] - hits[i] <= 2.2) {
+          return hits[i];
+        }
       }
+      const idx = Math.min(Math.floor(hits.length * 0.05), hits.length - 1);
+      return hits[idx];
     }
 
-    if (firstX === -1 || lastX === -1 || firstY === -1 || lastY === -1 ||
-        (lastX - firstX < 4) || (lastY - firstY < 4)) {
-      return { box, rotated };
+    // -U side: rays starting at u = -rotW/2 marching along +u (spanning rotH -> numRaysV)
+    const hitsMinU = computeSideHitsRot(numRaysV, maxTravelU, (t, dist, thresh) => {
+      const v = -rotH / 2 + t * rotH;
+      return isInkLocal(-rotW / 2 + dist, v, thresh);
+    });
+
+    // +U side: rays starting at u = +rotW/2 marching along -u (spanning rotH -> numRaysV)
+    const hitsMaxU = computeSideHitsRot(numRaysV, maxTravelU, (t, dist, thresh) => {
+      const v = -rotH / 2 + t * rotH;
+      return isInkLocal(rotW / 2 - dist, v, thresh);
+    });
+
+    // -V side: rays starting at v = -rotH/2 marching along +v (spanning rotW -> numRaysU)
+    const hitsMinV = computeSideHitsRot(numRaysU, maxTravelV, (t, dist, thresh) => {
+      const u = -rotW / 2 + t * rotW;
+      return isInkLocal(u, -rotH / 2 + dist, thresh);
+    });
+
+    // +V side: rays starting at v = +rotH/2 marching along -v (spanning rotW -> numRaysU)
+    const hitsMaxV = computeSideHitsRot(numRaysU, maxTravelV, (t, dist, thresh) => {
+      const u = -rotW / 2 + t * rotW;
+      return isInkLocal(u, rotH / 2 - dist, thresh);
+    });
+
+    const sMinU = computeSideShrinkRot(hitsMinU, numRaysV);
+    const sMaxU = computeSideShrinkRot(hitsMaxU, numRaysV);
+    const sMinV = computeSideShrinkRot(hitsMinV, numRaysU);
+    const sMaxV = computeSideShrinkRot(hitsMaxV, numRaysU);
+
+    const newRotW = rotW - (sMinU + sMaxU);
+    const newRotH = rotH - (sMinV + sMaxV);
+
+    if (newRotW >= 4 && newRotH >= 4) {
+      const deltaU = (sMinU - sMaxU) / 2;
+      const deltaV = (sMinV - sMaxV) / 2;
+      const newCx = clamp(cx + deltaU * cosA - deltaV * sinA, 0, state.doc.image_width);
+      const newCy = clamp(cy + deltaU * sinA + deltaV * cosA, 0, state.doc.image_height);
+      const nextRot = {
+        cx: Math.round(newCx * 10) / 10,
+        cy: Math.round(newCy * 10) / 10,
+        w: Math.round(newRotW * 10) / 10,
+        h: Math.round(newRotH * 10) / 10,
+        angle_deg: rotated.angle_deg,
+      };
+      const aabb = rotatedAabb(nextRot.cx, nextRot.cy, nextRot.w, nextRot.h, nextRot.angle_deg);
+      return { box: aabb.map(v => Math.round(v * 10) / 10), rotated: nextRot };
     }
+    return { box, rotated };
+  } catch (err) {
+    console.warn("Contrast edge snap error:", err);
+    return { box, rotated };
+  }
+}
 
-    let newW = (lastX - firstX + 1);
-    let newH = (lastY - firstY + 1);
-
-    if (newW < w * 0.5) newW = Math.round(w * 0.55);
-    if (newH < h * 0.5) newH = Math.round(h * 0.55);
-    if (newW > w * 1.35) newW = Math.round(w * 1.35);
-    if (newH > h * 1.35) newH = Math.round(h * 1.35);
-
-    const midX = sx0 + (firstX + lastX) / 2;
-    const midY = sy0 + (firstY + lastY) / 2;
-
-    let nx0 = clamp(midX - newW / 2 - 1.5, 0, state.doc.image_width - 4);
-    let ny0 = clamp(midY - newH / 2 - 1.5, 0, state.doc.image_height - 4);
-    let nx1 = clamp(midX + newW / 2 + 1.5, nx0 + 4, state.doc.image_width);
-    let ny1 = clamp(midY + newH / 2 + 1.5, ny0 + 4, state.doc.image_height);
-
-    return {
-      box: [Math.round(nx0 * 10) / 10, Math.round(ny0 * 10) / 10, Math.round(nx1 * 10) / 10, Math.round(ny1 * 10) / 10],
-      rotated: null,
-    };
+function findFeatureTipInArea(probePt, item, searchRadius = 24) {
+  if (!state.image || !item || !state.doc) return null;
+  const ctr = itemCenter(item);
+  let px, py, useOmni = false;
+  if (!probePt) {
+    useOmni = true;
+    px = ctr[0];
+    py = ctr[1];
+  } else {
+    px = probePt[0];
+    py = probePt[1];
   }
 
-  const { cx, cy, angle_deg } = rotated;
-  const rad = angle_deg * Math.PI / 180;
-  const cosA = Math.cos(rad), sinA = Math.sin(rad);
+  const dx = px - ctr[0], dy = py - ctr[1];
+  const distCtr = Math.hypot(dx, dy);
+  if (distCtr < 3 && !probePt) {
+    useOmni = true;
+  }
+  const probeAngle = distCtr > 1e-4 ? Math.atan2(dy, dx) : 0;
+  const dirX = distCtr > 1e-4 ? dx / distCtr : 0;
+  const dirY = distCtr > 1e-4 ? dy / distCtr : -1;
 
-  const pad = Math.max(6, Math.round(Math.max(w, h) * 0.15));
-  const radius = Math.ceil(Math.hypot(rotated.w, rotated.h) / 2 + pad);
-  const sx0 = Math.max(0, Math.floor(cx - radius));
-  const sy0 = Math.max(0, Math.floor(cy - radius));
-  const sx1 = Math.min(state.doc.image_width, Math.ceil(cx + radius));
-  const sy1 = Math.min(state.doc.image_height, Math.ceil(cy + radius));
+  const bb = item.bbox_xyxy;
+  const margin = 6;
+  const sx0 = Math.max(0, Math.floor(Math.max(bb[0] - margin, useOmni ? bb[0] - margin : px - searchRadius)));
+  const sy0 = Math.max(0, Math.floor(Math.max(bb[1] - margin, useOmni ? bb[1] - margin : py - searchRadius)));
+  const sx1 = Math.min(state.doc.image_width, Math.ceil(Math.min(bb[2] + margin, useOmni ? bb[2] + margin : px + searchRadius + 1)));
+  const sy1 = Math.min(state.doc.image_height, Math.ceil(Math.min(bb[3] + margin, useOmni ? bb[3] + margin : py + searchRadius + 1)));
   const sw = sx1 - sx0, sh = sy1 - sy0;
-  if (sw < 6 || sh < 6) return { box, rotated };
+  if (sw < 3 || sh < 3) return null;
 
   const ctx = getEdgeSnapCtx();
   edgeSnapCanvas.width = sw;
@@ -945,57 +1461,102 @@ function snapBoxToContrastEdges(box, rotated = null) {
     borderLSum += 0.299 * d[b] + 0.587 * d[b + 1] + 0.114 * d[b + 2];
     borderCount += 2;
   }
+  for (let y = 0; y < sh; y += 2) {
+    const l = y * sw * 4, r = (y * sw + (sw - 1)) * 4;
+    borderLSum += 0.299 * d[l] + 0.587 * d[l + 1] + 0.114 * d[l + 2];
+    borderLSum += 0.299 * d[r] + 0.587 * d[r + 1] + 0.114 * d[r + 2];
+    borderCount += 2;
+  }
   const bgL = borderCount ? borderLSum / borderCount : 255;
   const isLightBg = bgL >= 128;
-  const contrastThresh = 28;
 
-  let minU = 99999, maxU = -99999, minV = 99999, maxV = -99999;
-  let inkCount = 0;
-  const maxUAllowed = rotated.w / 2 + pad * 0.8;
-  const maxVAllowed = rotated.h / 2 + pad * 0.8;
-
-  for (let py = 0; py < sh; py++) {
-    const imgY = sy0 + py;
-    const rowOffset = py * sw * 4;
-    for (let px = 0; px < sw; px++) {
-      const idx = rowOffset + px * 4;
+  let maxContrast = 0;
+  for (let y = 0; y < sh; y += 2) {
+    const row = y * sw * 4;
+    for (let x = 0; x < sw; x += 2) {
+      const idx = row + x * 4;
       const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
-      const contrast = isLightBg ? (bgL - lum) : (lum - bgL);
-      if (contrast >= contrastThresh) {
-        const imgX = sx0 + px;
-        const dx = imgX - cx, dy = imgY - cy;
-        const u = dx * cosA + dy * sinA;
-        const v = -dx * sinA + dy * cosA;
-        if (Math.abs(u) <= maxUAllowed && Math.abs(v) <= maxVAllowed) {
-          inkCount++;
-          if (u < minU) minU = u;
-          if (u > maxU) maxU = u;
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
-        }
+      const c = isLightBg ? (bgL - lum) : (lum - bgL);
+      if (c > maxContrast) maxContrast = c;
+    }
+  }
+  const contrastThresh = getSnapThreshold(maxContrast, state.snapSensitivity);
+
+  function isInk(ix, iy) {
+    const lx = Math.round(ix - sx0);
+    const ly = Math.round(iy - sy0);
+    if (lx < 0 || lx >= sw || ly < 0 || ly >= sh) return false;
+    const idx = (ly * sw + lx) * 4;
+    const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+    const contrast = isLightBg ? (bgL - lum) : (lum - bgL);
+    return contrast >= contrastThresh;
+  }
+
+  // Cast rays scaled with feature size/radius
+  const featureSpan = useOmni ? Math.hypot(bb[2] - bb[0], bb[3] - bb[1]) : searchRadius * 2;
+  const density = (state.snapSensitivity === "max") ? 3.5 : (state.snapSensitivity === "high" ? 2.8 : 2.0);
+  const numRays = useOmni
+    ? Math.max(90, Math.min(260, Math.round(featureSpan * density)))
+    : Math.max(50, Math.min(180, Math.round(featureSpan * density)));
+
+  const arcSpan = useOmni ? Math.PI * 2 : (Math.PI * 0.75);
+  const startAngle = useOmni ? 0 : (probeAngle - arcSpan / 2);
+  const angleStep = arcSpan / (numRays - 1 || 1);
+
+  const rays = [];
+  const candidateTips = [];
+  let maxProj = -999999;
+  const maxRayLen = useOmni ? Math.hypot(bb[2] - bb[0], bb[3] - bb[1]) * 0.85 : (distCtr + searchRadius + 6);
+  const minRayLen = useOmni ? 2 : Math.max(2, distCtr - searchRadius);
+
+  for (let i = 0; i < numRays; i++) {
+    const ang = startAngle + i * angleStep;
+    const cosA = Math.cos(ang), sinA = Math.sin(ang);
+    const rayStart = [ctr[0] + cosA * minRayLen, ctr[1] + sinA * minRayLen];
+    let outermostInk = null;
+
+    for (let r = minRayLen; r <= maxRayLen; r += 0.5) {
+      const rx = ctr[0] + cosA * r;
+      const ry = ctr[1] + sinA * r;
+      if (rx < sx0 || rx >= sx1 || ry < sy0 || ry >= sy1) break;
+      if (isInk(rx, ry)) {
+        outermostInk = [rx, ry];
+      }
+    }
+
+    const rayEnd = outermostInk || [ctr[0] + cosA * maxRayLen, ctr[1] + sinA * maxRayLen];
+    rays.push([rayStart, rayEnd]);
+
+    if (outermostInk) {
+      const proj = useOmni ? Math.hypot(outermostInk[0] - ctr[0], outermostInk[1] - ctr[1])
+                           : (outermostInk[0] - ctr[0]) * dirX + (outermostInk[1] - ctr[1]) * dirY;
+      if (proj > maxProj + 0.01) {
+        maxProj = proj;
+        candidateTips.length = 0;
+        candidateTips.push(outermostInk);
+      } else if (Math.abs(proj - maxProj) <= 0.75) {
+        candidateTips.push(outermostInk);
       }
     }
   }
 
-  if (inkCount < 6 || minU >= maxU || minV >= maxV) return { box, rotated };
+  if (!candidateTips.length) {
+    return null;
+  }
 
-  let newRotW = Math.max(rotated.w * 0.5, Math.min(rotated.w * 1.35, (maxU - minU) + 3));
-  let newRotH = Math.max(rotated.h * 0.5, Math.min(rotated.h * 1.35, (maxV - minV) + 3));
+  let avgX = 0, avgY = 0;
+  for (const pt of candidateTips) {
+    avgX += pt[0];
+    avgY += pt[1];
+  }
+  avgX /= candidateTips.length;
+  avgY /= candidateTips.length;
 
-  const shiftU = (minU + maxU) / 2;
-  const shiftV = (minV + maxV) / 2;
-  const newCx = clamp(cx + shiftU * cosA - shiftV * sinA, 0, state.doc.image_width);
-  const newCy = clamp(cy + shiftU * sinA + shiftV * cosA, 0, state.doc.image_height);
-
-  const nextRot = {
-    cx: Math.round(newCx * 10) / 10,
-    cy: Math.round(newCy * 10) / 10,
-    w: Math.round(newRotW * 10) / 10,
-    h: Math.round(newRotH * 10) / 10,
-    angle_deg: rotated.angle_deg,
-  };
-  const aabb = rotatedAabb(nextRot.cx, nextRot.cy, nextRot.w, nextRot.h, nextRot.angle_deg);
-  return { box: aabb.map(v => Math.round(v * 10) / 10), rotated: nextRot };
+  const res = [Math.round(avgX * 10) / 10, Math.round(avgY * 10) / 10];
+  res.xy = [res[0], res[1]];
+  res.rays = rays;
+  res.label = "Feature Tip";
+  return res;
 }
 
 function snapContrastEdgesSelected() {
@@ -1026,10 +1587,12 @@ function snapContrastEdgesSelected() {
   }
   editState();
   refresh();
-  notify(`Snapped ${snappedCount} box${snappedCount > 1 ? "es" : ""} to symbol contrast edges.`, "saved");
+  const sensLabel = { normal: "Normal", high: "High", max: "Max Edge" }[state.snapSensitivity] || state.snapSensitivity;
+  notify(`Snapped ${snappedCount} box${snappedCount > 1 ? "es" : ""} to symbol contrast edges [${sensLabel}].`, "saved");
 }
 
 function refreshControls() {
+  if ($("snapSensitivity")) $("snapSensitivity").value = state.snapSensitivity || "high";
   if ($("currentDocBadge")) {
     $("currentDocBadge").textContent = state.currentDocName || "Document";
     $("currentDocBadge").title = state.currentDocPath || "";
@@ -1037,8 +1600,15 @@ function refreshControls() {
   $("pageIndicator").textContent = (state.pageCount === 1 && state.doc?.page_index > 0)
     ? "Source p" + (state.doc.page_index + 1)
     : "Page " + (state.page + 1) + " / " + state.pageCount;
-  $("prevPage").disabled = state.page === 0 || state.busy;
-  $("nextPage").disabled = state.page >= state.pageCount - 1 || state.busy;
+  const navBase = state.pendingPage ?? state.loadingPage ?? state.page;
+  $("prevPage").disabled = navBase <= 0;
+  $("nextPage").disabled = navBase >= state.pageCount - 1;
+  const jump = $("pageJump");
+  if (jump) {
+    jump.max = String(state.pageCount);
+    jump.placeholder = state.pageCount > 1 ? `Go to (1-${state.pageCount})` : "Go to";
+    jump.disabled = state.pageCount <= 1;
+  }
   for (const name of ["pan", "select", "draw", "oriented", "anchor", "snap"]) {
     const el = $(name + "Tool");
     if (el) el.setAttribute("aria-pressed", String(state.mode === name));
@@ -1046,9 +1616,45 @@ function refreshControls() {
   $("undo").disabled = state.undo.length === 0;
   $("redo").disabled = state.redo.length === 0;
   $("save").disabled = (!state.dirty && state.revision !== null) || state.busy;
+  const evalBtn = $("evaluatePageBtn");
+  const evalConf = $("evalConfidence");
+  if (evalBtn) {
+    const det = state.detectorInfo;
+    const avail = Boolean(det?.available);
+    evalBtn.disabled = !avail || !state.doc || state.busy;
+    if (evalConf) evalConf.disabled = !avail || !state.doc || state.busy;
+    if (!avail) {
+      evalBtn.title = "No trained model found under work/models/latest (run remote/pull_best_model.sh)";
+    } else {
+      const epochTxt = det.epoch != null ? ` (epoch ${det.epoch})` : "";
+      const fitTxt = typeof det.best_fitness === "number" ? `, fitness ${det.best_fitness.toFixed(3)}` : "";
+      evalBtn.title = `Evaluate current page deterministically with ${det.model_name || "detector"}${epochTxt}${fitTxt} and add pending bounding boxes`;
+    }
+  }
+  const samBtn = $("sam3SimilarBtn");
+  if (samBtn) {
+    const ok = Boolean(state.sam3Info?.available);
+    samBtn.disabled = !ok || !state.doc || state.busy;
+    const samSel = $("sam3Threshold");
+    if (samSel) samSel.disabled = samBtn.disabled;
+    if (!ok) samBtn.title = "Local SAM 3 is not set up (see sam3_local/README.md)";
+  }
   $("verifiedNoSymbols").checked = state.doc?.verified_no_symbols === true;
+  const triageHint = $("triageHint");
+  if (triageHint) {
+    const text = state.doc ? formatTriage(state.triage) : "";
+    triageHint.hidden = !text;
+    triageHint.textContent = text;
+  }
+  const pending = (state.doc?.instances || []).filter(x => x.review_status !== "accepted").length;
+  $("pageComplete").checked = state.doc?.page_complete === true;
+  $("pageComplete").disabled = !state.doc || state.doc.verified_no_symbols === true ||
+    (pending > 0 && state.doc.page_complete !== true);
+  $("pageComplete").parentElement.title = pending
+    ? `Verify or remove the ${pending} pending box${pending > 1 ? "es" : ""} first`
+    : "Every electrical symbol on the page has a verified box: usable for validation/testing and as verified background";
+  $("verifiedNoSymbols").disabled = !state.doc || state.doc.page_complete === true;
   $("toggleLabels").setAttribute("aria-pressed", String(state.showLabels));
-  $("toggleLoupe").setAttribute("aria-pressed", String(state.showLoupe));
   $("toggleWalls").hidden = !state.walls.length;
   $("toggleWalls").setAttribute("aria-pressed", String(state.showWalls));
   $("cycleViewFilter").textContent = "View: " + VIEW_FILTERS[state.viewFilterIdx].name;
@@ -1065,25 +1671,17 @@ function refreshControls() {
   const banner = $("modeBanner");
   if (state.mode === "oriented") {
     banner.hidden = false;
-    banner.textContent = state.orientedDraft
-      ? "Oriented box (step 2/2): move perpendicular to set thickness, then click to finish (Esc to cancel)"
-      : "Oriented box (step 1/2): drag along symbol axis (hold Shift for 15° snap · Esc to exit)";
+    banner.textContent = "Oriented box: drag or tap to spawn rotated box auto-aligned to walls (Esc to exit)";
   } else if (state.mode === "anchor") {
     banner.hidden = false;
-    banner.textContent = `Anchor mode: click canvas to place "${state.activeAnchorName}" (Esc to exit)`;
+    const named = state.activeAnchorName && state.activeAnchorName !== "auto"
+      ? `"${state.activeAnchorName}"` : "anchors (auto-named: centre / wall_attachment)";
+    banner.textContent = `Anchor mode: click on or beside any box to place ${named}; it attaches to the nearest box and stays on for the next one (snaps to Center, Edges, Feature Tip · Esc to exit)`;
   } else if (state.mode === "snap") {
     banner.hidden = false;
     banner.textContent = "Snap vector mode: drag from origin toward wall (Shift snaps 15° · Esc to exit)";
   } else {
     banner.hidden = true;
-  }
-
-  const badge = $("fileBadge");
-  if (state.jsonFilename) {
-    badge.hidden = false;
-    badge.textContent = state.jsonFilename;
-  } else {
-    badge.hidden = true;
   }
 
   const switcher = $("fileSwitcher");
@@ -1112,8 +1710,10 @@ function sortedItems(list = state.doc.instances) {
 
 function itemSearchText(item) {
   const attrs = Array.isArray(item.attributes_from_text) ? item.attributes_from_text.join(" ") : "";
+  const cat = catalogEntryFor(item.symbol_family, item.symbol_variant);
+  const catText = cat ? `${cat.label} ${cat.category}` : "";
   return (item.symbol_family + " " + item.symbol_variant + " " +
-    item.instance_id + " " + disciplineFor(item.symbol_family) + " " + attrs).toLowerCase();
+    item.instance_id + " " + disciplineFor(item.symbol_family) + " " + attrs + " " + catText).toLowerCase();
 }
 
 function refreshList() {
@@ -1145,7 +1745,8 @@ function refreshList() {
       btn.className = "item-btn";
       const txt = document.createElement("span");
       txt.className = "item-label";
-      txt.textContent = item.symbol_family + " / " + item.symbol_variant;
+      txt.textContent = deviceLabel(item);
+      txt.title = item.symbol_family + " / " + item.symbol_variant;
       const tag = document.createElement("span");
       tag.className = "tag rejected";
       tag.textContent = "Rejected";
@@ -1174,7 +1775,8 @@ function refreshList() {
     btn.className = "item-btn" + (item.instance_id === state.selectedId ? " chosen" : "");
     const txt = document.createElement("span");
     txt.className = "item-label";
-    txt.textContent = item.symbol_family + " / " + item.symbol_variant;
+    txt.textContent = deviceLabel(item);
+    txt.title = item.symbol_family + " / " + item.symbol_variant;
     const tag = document.createElement("span");
     if (item.review_status === "accepted") {
       tag.className = "tag accepted";
@@ -1184,7 +1786,12 @@ function refreshList() {
       tag.textContent = "Existing";
     } else {
       tag.className = "tag";
-      tag.textContent = "Pending";
+      tag.textContent = (item.review_source === "model" && typeof item.model_confidence === "number")
+        ? `Pending · ${Math.round(item.model_confidence * 100)}%${item.model_review_required ? " · check" : ""}`
+        : "Pending";
+      if (item.review_source === "model" && Array.isArray(item.model_review_reasons) && item.model_review_reasons.length) {
+        tag.title = "Model flags: " + item.model_review_reasons.join(", ");
+      }
     }
     btn.append(txt, tag);
     btn.addEventListener("click", () => select(item.instance_id, true));
@@ -1209,23 +1816,6 @@ function subtypesForFamily(family) {
   return merged;
 }
 
-function renderQuickSubtypes(item) {
-  const bar = $("quickSubtypeBar");
-  if (!bar) return;
-  bar.replaceChildren();
-  const subtypes = subtypesForFamily(item.symbol_family).slice(0, 10);
-  subtypes.forEach((sub, idx) => {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "chip";
-    btn.setAttribute("aria-pressed", String(item.symbol_variant === sub));
-    btn.textContent = (idx < 6 ? `⇧${idx + 1} ` : "") + sub.replace(/_/g, " ");
-    btn.title = idx < 6 ? `Hotkey Shift+${idx + 1}: set subtype to ${sub}` : `Set subtype to ${sub}`;
-    btn.addEventListener("click", () => applyQuickSubtype(sub));
-    bar.append(btn);
-  });
-}
-
 function applyQuickSubtype(subtype) {
   if (!subtype) return;
   const item = chosen();
@@ -1235,16 +1825,6 @@ function applyQuickSubtype(subtype) {
     x.symbol_variant = subtype;
   });
   notify(`Set subtype to ${subtype}.`, "saved");
-}
-
-function updateVariantDatalist(family) {
-  const list = $("variants");
-  list.replaceChildren();
-  for (const v of subtypesForFamily(family)) {
-    const opt = document.createElement("option");
-    opt.value = v;
-    list.append(opt);
-  }
 }
 
 function renderTextAttributes(item) {
@@ -1452,170 +2032,81 @@ function renderDeviceAttributes(item) {
   }
 }
 
-function renderAnchorsAndSnap(item) {
+function renderAnchors(item) {
   const list = $("anchorList");
   list.replaceChildren();
-  const anchors = item.anchors || {};
-  const entries = Object.entries(anchors);
+  const entries = Object.entries(item.anchors || {});
   if (!entries.length) {
-    const p = document.createElement("p");
-    p.className = "small";
-    p.textContent = "No anchors placed yet.";
-    list.append(p);
-  } else {
-    for (const [name, anchor] of entries) {
-      const row = document.createElement("div");
-      row.className = "anchor-row";
-      const label = document.createElement("span");
-      label.textContent = `${name} (${anchor.xy[0].toFixed(1)}, ${anchor.xy[1].toFixed(1)})`;
-      const controls = document.createElement("span");
-      controls.style.display = "flex";
-      controls.style.gap = "6px";
-      controls.style.alignItems = "center";
-
-      const visLabel = document.createElement("label");
-      visLabel.className = "checkbox";
-      const visCb = document.createElement("input");
-      visCb.type = "checkbox";
-      visCb.checked = anchor.visible !== false;
-      visCb.addEventListener("change", () => modifySelection(x => {
-        if (x.anchors?.[name]) x.anchors[name].visible = visCb.checked;
-      }));
-      visLabel.append(visCb, "vis");
-
-      const rm = document.createElement("button");
-      rm.type = "button";
-      rm.className = "ghost";
-      rm.textContent = "×";
-      rm.title = "Remove anchor";
-      rm.addEventListener("click", () => modifySelection(x => {
-        if (x.anchors) {
-          delete x.anchors[name];
-          if (!Object.keys(x.anchors).length) delete x.anchors;
-        }
-      }));
-      controls.append(visLabel, rm);
-      row.append(label, controls);
-      list.append(row);
-    }
+    const none = document.createElement("span");
+    none.className = "small";
+    none.textContent = "none";
+    list.append(none);
+    return;
   }
-
-  const svActions = $("snapVectorActions");
-  const svInfo = $("snapVectorInfo");
-  $("testWallSnap").hidden = !state.walls.length;
-  if (item.snap_vector) {
-    svActions.hidden = false;
-    const o = item.snap_vector.origin, d = item.snap_vector.direction;
-    const deg = Math.atan2(d[1], d[0]) * 180 / Math.PI;
-    svInfo.textContent = `Snap vector: origin (${o[0].toFixed(1)}, ${o[1].toFixed(1)}) · dir (${d[0].toFixed(3)}, ${d[1].toFixed(3)}) · ${deg.toFixed(1)}°`;
-  } else {
-    svActions.hidden = !state.walls.length;
-    svInfo.textContent = "No extra snap vector set.";
-  }
-
-  const sp = $("snapPreviewInfo");
-  if (state.snapPreview) {
-    sp.textContent = `Snap preview: ${state.snapPreview.kind} at (${state.snapPreview.point[0]}, ${state.snapPreview.point[1]}) [${state.snapPreview.quality}]`;
-  } else if (item.snap?.kind) {
-    sp.textContent = `Stored snap: ${item.snap.kind}`;
-  } else {
-    sp.textContent = "";
+  for (const [name] of entries) {
+    const tag = document.createElement("span");
+    tag.className = "attr-tag";
+    tag.textContent = name.replace(/_/g, " ");
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.title = "Remove anchor";
+    rm.addEventListener("click", () => modifySelection(x => {
+      if (x.anchors) {
+        delete x.anchors[name];
+        if (!Object.keys(x.anchors).length) delete x.anchors;
+      }
+    }));
+    tag.append(rm);
+    list.append(tag);
   }
 }
 
-function fillSheetMetadata() {
-  if (!state.doc) return;
-  $("sheetInfo").textContent =
-    `${state.doc.image_width} × ${state.doc.image_height} px · ${state.doc.source_type || "manual"} · ${state.doc.image_path || ""}`;
-  $("metaSourceId").value = state.doc.source_id || "";
-  $("metaProjectFamilyId").value = state.doc.project_family_id || "";
-  $("metaDocumentId").value = state.doc.document_id || "";
-  $("metaNotes").value = state.doc.notes || "";
+// A box can be verified only once it names one specific device.
+function incompleteReason(item) {
+  const family = String(item?.symbol_family || "");
+  const variant = String(item?.symbol_variant || "");
+  if (!family || family === "unknown_symbol" || family === "unmapped") return "Pick the device in the list below.";
+  if (!variant || variant === "unspecified") return "Pick the exact device type below before verifying.";
+  return null;
+}
+
+function deviceLabel(item) {
+  const entry = catalogEntryFor(item.symbol_family, item.symbol_variant);
+  return entry ? entry.label : `${item.symbol_family} / ${item.symbol_variant}`;
 }
 
 function fillSelection() {
   const count = state.selectedIds?.size || (chosen() ? 1 : 0);
-  const multiCard = $("multiSelectionCard");
-  if (multiCard) {
-    if (count > 1) {
-      multiCard.hidden = false;
-      $("multiSelectionTitle").textContent = `${count} symbols selected`;
-    } else {
-      multiCard.hidden = true;
-    }
+  $("multiSelectionCard").hidden = count <= 1;
+  if (count > 1) {
+    const ready = chosenList().filter(x => !incompleteReason(x)).length;
+    $("multiSelectionTitle").textContent = `${count} symbols selected` +
+      (ready < count ? ` · ${count - ready} need a device before verifying` : "");
   }
-
   const item = chosen();
   $("emptySelection").hidden = count > 0;
-  $("selectionDetails").hidden = count === 0 || count > 1;
-  if (!item || count > 1) return;
-  $("selectedId").textContent = item.instance_id;
-  $("instanceIdInput").value = item.instance_id;
-  $("disciplineBadge").textContent = disciplineFor(item.symbol_family);
-  $("family").value = item.symbol_family;
-  for (const btn of document.querySelectorAll(".quick-family")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.family === item.symbol_family));
-  }
-  updateVariantDatalist(item.symbol_family);
-  renderQuickSubtypes(item);
-  $("variant").value = item.symbol_variant;
-  ["x0", "y0", "x1", "y1"].forEach((id, i) => $(id).value = item.bbox_xyxy[i].toFixed(1));
+  $("selectionDetails").hidden = count !== 1 || !item;
+  if (!item || count !== 1) return;
+
+  $("selectedLabel").textContent = deviceLabel(item);
+  $("selectedLabel").title = `${item.symbol_family} / ${item.symbol_variant}`;
+  const status = $("selectedStatus");
+  const verified = item.review_status === "accepted";
+  status.textContent = verified ? "Verified" : "Pending";
+  status.className = "tag" + (verified ? " accepted" : "");
+  const missing = incompleteReason(item);
+  $("verifyHint").hidden = !missing || verified;
+  $("verifyHint").textContent = missing || "";
+  $("accept").disabled = Boolean(missing) || verified;
+  $("accept").title = missing ? missing : "Verify selected box (A)";
+  $("unverify").hidden = !verified;
   $("angle").value = item.bbox_rotated?.angle_deg ?? (item.rotation_degrees || 0);
-  if (item.bbox_rotated) {
-    $("orientedDims").hidden = false;
-    $("rotW").value = item.bbox_rotated.w.toFixed(1);
-    $("rotH").value = item.bbox_rotated.h.toFixed(1);
-  } else {
-    $("orientedDims").hidden = true;
-  }
   $("occluded").checked = Boolean(item.is_occluded);
   $("truncated").checked = Boolean(item.is_truncated);
-  $("unverify").hidden = item.review_status !== "accepted";
-
-  const score = typeof item.proposal_score === "number" ? "score " + item.proposal_score.toFixed(3) : "";
-  if (item.review_status === "accepted") {
-    $("proposalHint").textContent = "Human-verified positive. Page completeness remains unknown.";
-  } else if (item.review_status == null && !item.uncertain) {
-    $("proposalHint").textContent = "Loaded from existing JSON. Press A to mark human-verified or edit freely.";
-  } else {
-    $("proposalHint").textContent =
-      "Unverified " + (item.review_source || "candidate") + " proposal " + score + ". Inspect before verifying.";
-  }
-
   renderTextAttributes(item);
   renderDeviceAttributes(item);
-  renderAnchorsAndSnap(item);
-
-  const alternatives = Array.isArray(item.proposal_alternative_labels)
-    ? item.proposal_alternative_labels : [];
-  const evidence = Boolean(item.proposal_score != null || item.proposal_neca_symbol_id ||
-                           item.proposal_visual_group || alternatives.length);
-  $("modelEvidence").hidden = !evidence;
-  $("proposalAlternatives").replaceChildren();
-  if (evidence) {
-    const info = [];
-    if (item.proposal_neca_symbol_id) info.push("NECA " + item.proposal_neca_symbol_id);
-    if (item.proposal_visual_group) info.push("Group " + item.proposal_visual_group);
-    if (typeof item.proposal_score === "number") info.push("Score " + item.proposal_score.toFixed(3));
-    $("modelSource").textContent = info.join(" · ");
-    for (const alt of alternatives.slice(0, 12)) {
-      const family = String(alt?.device_type || "");
-      const variant = String(alt?.subtype || "unspecified");
-      if (!family) continue;
-      const button = document.createElement("button");
-      button.textContent = "Use " + family + " / " + variant +
-        (typeof alt.score === "number" ? " (" + alt.score.toFixed(2) + ")" : "");
-      button.title = "Apply this proposed class without marking the symbol verified";
-      button.addEventListener("click", () => modifySelection(x => {
-        x.symbol_family = family;
-        x.symbol_variant = variant;
-        x.discipline = disciplineFor(family);
-        x.device_type = family;
-        state.lastFamily = family;
-      }));
-      $("proposalAlternatives").append(button);
-    }
-  }
+  renderAnchors(item);
 }
 
 function refresh() {
@@ -1624,7 +2115,8 @@ function refresh() {
   refreshControls();
   refreshList();
   fillSelection();
-  fillSheetMetadata();
+  updateActiveDevicePill();
+  renderInlineDeviceCatalog();
   draw();
 }
 
@@ -1662,9 +2154,17 @@ function toggleSelect(id) {
 
 function setMode(mode) {
   if (state.busy) return;
-  if ((mode === "anchor" || mode === "snap") && !chosen()) {
-    notify("Select a box first before placing an anchor or snap vector.", "warning");
+  if (mode === "snap" && !chosen()) {
+    notify("Select a box first before drawing a snap vector.", "warning");
     return;
+  }
+  if (mode === "anchor" && !state.doc?.instances?.length) {
+    notify("Draw a box first; anchors attach to boxes.", "warning");
+    return;
+  }
+  if (mode !== "anchor") {
+    state.anchorTargetId = null;
+    state.activeAnchorSnap = null;
   }
   state.orientedDraft = null;
   state.mode = mode;
@@ -1707,14 +2207,18 @@ function applyQuickFamily(family) {
 }
 
 function newInstance(box, rotated = null) {
-  const snapped = snapBoxToContrastEdges(box, rotated);
-  if (checkBox(snapped.box)) {
-    box = snapped.box;
-    if (snapped.rotated) rotated = snapped.rotated;
+  try {
+    const snapped = snapBoxToContrastEdges(box, rotated);
+    if (snapped && checkBox(snapped.box)) {
+      box = snapped.box;
+      if (snapped.rotated) rotated = snapped.rotated;
+    }
+  } catch (err) {
+    console.warn("Auto edge snap skipped:", err);
   }
   const family = state.lastFamily;
   const item = {
-    instance_id: "manual_p" + (state.page + 1) + "_" + crypto.randomUUID().slice(0, 8),
+    instance_id: "manual_p" + (state.page + 1) + "_" + generateId(),
     symbol_family: family,
     symbol_variant: state.lastVariantByFamily[family] || "unspecified",
     discipline: disciplineFor(family),
@@ -1800,15 +2304,20 @@ function flushPendingInputs() {
     updateSelectedFields();
     updateAngle();
   }
-  updateSheetMetadata();
 }
 
 function verifySelected() {
   flushPendingInputs();
   const list = chosenList();
   if (!list.length) return;
+  const ready = list.filter(item => !incompleteReason(item));
+  const skipped = list.length - ready.length;
+  if (!ready.length) {
+    notify(incompleteReason(list[0]), "warning");
+    return;
+  }
   remember();
-  for (const item of list) {
+  for (const item of ready) {
     item.review_status = "accepted";
     item.review_source = "human";
     item.verified_ground_truth = true;
@@ -1816,8 +2325,9 @@ function verifySelected() {
   }
   editState();
   refresh();
-  notify(`Verified ${list.length} symbol${list.length > 1 ? "s" : ""}.`, "saved");
-  nextPending(false);
+  notify(`Verified ${ready.length} symbol${ready.length > 1 ? "s" : ""}.` +
+         (skipped ? ` ${skipped} skipped: pick their device type first.` : ""), skipped ? "warning" : "saved");
+  if (!skipped) nextPending(false);
 }
 
 function unverifySelected() {
@@ -1896,7 +2406,7 @@ function cloneInstanceAt(item, targetCenter = null) {
   const dy = ny0 - item.bbox_xyxy[1];
 
   const copy = JSON.parse(JSON.stringify(item));
-  copy.instance_id = "manual_p" + (state.page + 1) + "_" + crypto.randomUUID().slice(0, 8);
+  copy.instance_id = "manual_p" + (state.page + 1) + "_" + generateId();
   copy.bbox_xyxy = [
     Math.round((item.bbox_xyxy[0] + dx) * 1000) / 1000,
     Math.round((item.bbox_xyxy[1] + dy) * 1000) / 1000,
@@ -1988,6 +2498,7 @@ function nudgeSelected(dx, dy) {
     const tx = clamp(dx, -item.bbox_xyxy[0], state.doc.image_width - item.bbox_xyxy[2]);
     const ty = clamp(dy, -item.bbox_xyxy[1], state.doc.image_height - item.bbox_xyxy[3]);
     if (Math.abs(tx) < 1e-6 && Math.abs(ty) < 1e-6) continue;
+    const before = reviewEvidenceKey(item);
     item.bbox_xyxy = [
       Math.round((item.bbox_xyxy[0] + tx) * 1000) / 1000,
       Math.round((item.bbox_xyxy[1] + ty) * 1000) / 1000,
@@ -1998,6 +2509,7 @@ function nudgeSelected(dx, dy) {
       item.bbox_rotated.cx = Math.round((item.bbox_rotated.cx + tx) * 1000) / 1000;
       item.bbox_rotated.cy = Math.round((item.bbox_rotated.cy + ty) * 1000) / 1000;
     }
+    invalidateReviewOnChange(item, before);       // a moved box needs a fresh check
   }
   editState();
   refresh();
@@ -2105,31 +2617,87 @@ function pointerDown(event) {
       };
     }
   } else if (state.mode === "draw") {
-    state.drag = { type: "draw", start: pt, current: pt };
+    const hit = currentPageMouseHit(pt);
+    if (hit) {
+      select(hit.item.instance_id);
+      remember();
+      const bb = hit.item.bbox_xyxy;
+      const rotBase = hit.item.bbox_rotated
+        ? { ...hit.item.bbox_rotated }
+        : { cx: (bb[0] + bb[2]) / 2, cy: (bb[1] + bb[3]) / 2, w: bb[2] - bb[0], h: bb[3] - bb[1], angle_deg: 0 };
+      state.drag = {
+        type: hit.action,
+        start: pt,
+        box: [...bb],
+        boxes: { [hit.item.instance_id]: [...bb] },
+        originalRotation: hit.item.bbox_rotated ? { ...hit.item.bbox_rotated } : null,
+        originalRotations: { [hit.item.instance_id]: hit.item.bbox_rotated ? { ...hit.item.bbox_rotated } : null },
+        rotBase,
+        moved: false,
+        selected: hit.item.instance_id,
+        selectedIds: [hit.item.instance_id],
+        reviewEvidence: reviewEvidenceKey(hit.item),
+      };
+    } else {
+      state.drag = { type: "draw", start: pt, current: pt };
+    }
   } else if (state.mode === "oriented") {
-    if (state.orientedDraft) {
-      const rot = buildOrientedFromDraft(state.orientedDraft, pt);
-      const aabb = rotatedAabb(rot.cx, rot.cy, rot.w, rot.h, rot.angle_deg);
-      state.orientedDraft = null;
-      if (checkBox(aabb)) {
-        remember();
-        newInstance(aabb, rot);
-        setMode("select");
-      } else {
-        notify("Oriented box extends outside image bounds.", "error");
-      }
-      refreshControls();
-      draw();
+    const hit = currentPageMouseHit(pt);
+    if (hit) {
+      select(hit.item.instance_id);
+      remember();
+      const bb = hit.item.bbox_xyxy;
+      const rotBase = hit.item.bbox_rotated
+        ? { ...hit.item.bbox_rotated }
+        : { cx: (bb[0] + bb[2]) / 2, cy: (bb[1] + bb[3]) / 2, w: bb[2] - bb[0], h: bb[3] - bb[1], angle_deg: 0 };
+      state.drag = {
+        type: hit.action,
+        start: pt,
+        box: [...bb],
+        boxes: { [hit.item.instance_id]: [...bb] },
+        originalRotation: hit.item.bbox_rotated ? { ...hit.item.bbox_rotated } : null,
+        originalRotations: { [hit.item.instance_id]: hit.item.bbox_rotated ? { ...hit.item.bbox_rotated } : null },
+        rotBase,
+        moved: false,
+        selected: hit.item.instance_id,
+        selectedIds: [hit.item.instance_id],
+        reviewEvidence: reviewEvidenceKey(hit.item),
+      };
+    } else {
+      const clampedPt = [clamp(pt[0], 0, state.doc.image_width), clamp(pt[1], 0, state.doc.image_height)];
+      state.drag = { type: "oriented", start: clampedPt, current: clampedPt };
+    }
+  } else if (state.mode === "anchor") {
+    updateAnchorSnap(pt);
+    const item = anchorTargetItem();
+    if (!item) {
+      notify("No box near the pointer; move onto or next to the box to anchor.", "warning");
       return;
     }
-    const clampedPt = [clamp(pt[0], 0, state.doc.image_width), clamp(pt[1], 0, state.doc.image_height)];
-    state.drag = { type: "oriented-axis", start: clampedPt, current: clampedPt };
-  } else if (state.mode === "anchor") {
-    const item = chosen();
-    if (!item) { setMode("select"); return; }
-    const ax = clamp(pt[0], 0, state.doc.image_width);
-    const ay = clamp(pt[1], 0, state.doc.image_height);
-    const name = state.activeAnchorName || "circle_center";
+    let ax = clamp(pt[0], 0, state.doc.image_width);
+    let ay = clamp(pt[1], 0, state.doc.image_height);
+    let snapLabel = "manual";
+    let snapKey = null;
+
+    if (state.activeAnchorSnap) {
+      ax = state.activeAnchorSnap.xy[0];
+      ay = state.activeAnchorSnap.xy[1];
+      snapLabel = state.activeAnchorSnap.label;
+      snapKey = state.activeAnchorSnap.key || state.activeAnchorSnap.kind;
+    } else {
+      const tip = findFeatureTipInArea(pt, item, 22 / state.scale);
+      if (tip) {
+        ax = tip.xy ? tip.xy[0] : tip[0];
+        ay = tip.xy ? tip.xy[1] : tip[1];
+        snapLabel = "Feature Tip";
+        snapKey = "tip";
+      }
+    }
+
+    const name = resolveAnchorName(item, snapKey);
+    // Attach to the box under the pointer without a separate select step; the
+    // tool stays active so a whole page can be anchored box after box.
+    if (state.selectedId !== item.instance_id) select(item.instance_id);
     modifySelection(x => {
       x.anchors ||= {};
       x.anchors[name] = {
@@ -2138,8 +2706,10 @@ function pointerDown(event) {
         annotated: true,
       };
     });
-    notify(`Placed anchor "${name}" at (${ax.toFixed(1)}, ${ay.toFixed(1)}).`, "saved");
-    setMode("select");
+    notify(`Anchor "${name}" on ${item.instance_id} at (${ax.toFixed(1)}, ${ay.toFixed(1)}) [${snapLabel}].`, "saved");
+    state.activeAnchorSnap = null;
+    updateAnchorSnap(pt);
+    draw();
     return;
   } else if (state.mode === "snap") {
     const item = chosen();
@@ -2181,6 +2751,82 @@ function pointerDown(event) {
   draw();
 }
 
+const CIRCULAR_ANCHOR_FAMILIES = ["receptacle", "luminaire", "junction_box", "fire_alarm_device",
+                                  "sprinkler_head", "sensor"];
+
+// "auto" names the anchor by where it lands: the centre becomes circle_center
+// (round symbols) or visual_center, an edge or ink tip becomes wall_attachment.
+function resolveAnchorName(item, snapKey) {
+  const chosenName = state.activeAnchorName;
+  if (chosenName && chosenName !== "auto") return chosenName;
+  if (snapKey === "center" || snapKey == null) {
+    return CIRCULAR_ANCHOR_FAMILIES.includes(item.symbol_family) ? "circle_center" : "visual_center";
+  }
+  return "wall_attachment";
+}
+
+function anchorTargetItem() {
+  if (!state.anchorTargetId || !state.doc) return null;
+  return state.doc.instances.find(x => x.instance_id === state.anchorTargetId) || null;
+}
+
+// The box an anchor click attaches to: the box the pointer is inside or
+// closest to (within a margin that grows with box size), preferring the
+// selected box on ties and the smaller box when boxes nest.
+function findAnchorTarget(pt) {
+  if (!state.doc || !pt) return null;
+  let best = null, bestScore = Infinity;
+  for (const item of state.doc.instances) {
+    const [x0, y0, x1, y1] = item.bbox_xyxy;
+    const size = Math.max(x1 - x0, y1 - y0);
+    const margin = Math.max(18 / state.scale, size * 0.35);
+    const dx = Math.max(x0 - pt[0], 0, pt[0] - x1);
+    const dy = Math.max(y0 - pt[1], 0, pt[1] - y1);
+    const dist = Math.hypot(dx, dy);
+    if (dist > margin) continue;
+    const area = (x1 - x0) * (y1 - y0);
+    const score = dist * 1000 + area * 1e-3 - (item.instance_id === state.selectedId ? 0.5 : 0);
+    if (score < bestScore) { bestScore = score; best = item; }
+  }
+  return best;
+}
+
+function updateAnchorSnap(pt) {
+  const item = findAnchorTarget(pt);
+  state.anchorTargetId = item ? item.instance_id : null;
+  if (!item || !pt) {
+    state.activeAnchorSnap = null;
+    return;
+  }
+  const snapDist = 16 / state.scale;
+  let closestSnap = null;
+  let minD = snapDist;
+
+  // 1. Check box snap points: Center, Top, Bottom, Left, Right
+  const boxPoints = getBoxSnapPoints(item);
+  for (const sp of boxPoints) {
+    const d = Math.hypot(pt[0] - sp.xy[0], pt[1] - sp.xy[1]);
+    if (d < minD) {
+      minD = d;
+      closestSnap = { xy: [...sp.xy], label: sp.name, kind: "box", key: sp.key };
+    }
+  }
+
+  // 2. Check feature tip snap if not directly locked onto a box snap point
+  if (!closestSnap || minD > 8 / state.scale) {
+    const tip = findFeatureTipInArea(pt, item, 22 / state.scale);
+    if (tip) {
+      const dTip = Math.hypot(pt[0] - tip[0], pt[1] - tip[1]);
+      if (dTip < minD) {
+        minD = dTip;
+        closestSnap = { xy: tip.xy || tip, rays: tip.rays, label: "Feature Tip", kind: "tip" };
+      }
+    }
+  }
+
+  state.activeAnchorSnap = closestSnap;
+}
+
 function pointerMove(event) {
   const xy = coordinate(event), pt = screenToImage(...xy, viewport());
   state.pointerScreen = xy;
@@ -2189,6 +2835,11 @@ function pointerMove(event) {
     $("cursorCoords").textContent = `x:${pt[0].toFixed(0)} y:${pt[1].toFixed(0)}`;
   }
   if (!state.drag) {
+    if (state.mode === "anchor") {
+      updateAnchorSnap(pt);
+    } else {
+      state.activeAnchorSnap = null;
+    }
     if (state.mode === "draw" || state.mode === "oriented" || state.mode === "anchor" ||
         state.mode === "snap" || state.orientedDraft) {
       draw();
@@ -2201,7 +2852,7 @@ function pointerMove(event) {
     state.y = d.y + xy[1] - d.at[1];
   } else if (d.type === "marquee") {
     d.current = pt;
-  } else if (d.type === "draw") {
+  } else if (d.type === "draw" || d.type === "oriented") {
     d.current = pt;
   } else if (d.type === "oriented-axis") {
     let cur = [clamp(pt[0], 0, state.doc.image_width), clamp(pt[1], 0, state.doc.image_height)];
@@ -2333,22 +2984,43 @@ function pointerUp(event) {
       }
     }
   } else if (d.type === "draw") {
-    const box = normalizedBox(d.start, d.current, state.doc.image_width, state.doc.image_height);
+    let box = normalizedBox(d.start, d.current, state.doc.image_width, state.doc.image_height);
+    const bw = box[2] - box[0], bh = box[3] - box[1];
+    if (bw < 3 || bh < 3) {
+      const cx = (d.start[0] + d.current[0]) / 2;
+      const cy = (d.start[1] + d.current[1]) / 2;
+      box = normalizedBox([cx - 14, cy - 14], [cx + 14, cy + 14], state.doc.image_width, state.doc.image_height);
+    }
     if (checkBox(box)) {
       remember();
       newInstance(box);
-      setMode("select");
+    }
+  } else if (d.type === "oriented") {
+    const rot = computeOrientedFromDrag(d.start, d.current);
+    const aabb = rotatedAabb(rot.cx, rot.cy, rot.w, rot.h, rot.angle_deg);
+    if (checkBox(aabb)) {
+      remember();
+      newInstance(aabb, rot);
+    } else {
+      const clampedBox = [
+        clamp(aabb[0], 0, state.doc.image_width - 4),
+        clamp(aabb[1], 0, state.doc.image_height - 4),
+        clamp(aabb[2], 4, state.doc.image_width),
+        clamp(aabb[3], 4, state.doc.image_height),
+      ];
+      if (checkBox(clampedBox)) {
+        remember();
+        newInstance(clampedBox, rot);
+      } else {
+        notify("Box extends outside page bounds.", "warning");
+      }
     }
   } else if (d.type === "oriented-axis") {
-    const len = Math.hypot(d.current[0] - d.start[0], d.current[1] - d.start[1]);
-    if (len >= 4) {
-      const rawAng = Math.atan2(d.current[1] - d.start[1], d.current[0] - d.start[0]) * 180 / Math.PI;
-      const ang = Math.round(snapAngleToWallsOrCardinals(rawAng, d.start) * 10) / 10;
-      state.orientedDraft = { p1: d.start, p2: d.current, angleDeg: ang, w: len };
-      refreshControls();
-      notify("Oriented (step 2/2): move cursor to top/bottom side for depth, then click to finish (Esc to cancel).", "saved");
-    } else {
-      notify("Drag along the symbol's main axis (at least 4 px).", "warning");
+    const rot = computeOrientedFromDrag(d.start, d.current);
+    const aabb = rotatedAabb(rot.cx, rot.cy, rot.w, rot.h, rot.angle_deg);
+    if (checkBox(aabb)) {
+      remember();
+      newInstance(aabb, rot);
     }
   } else if (d.type === "snap") {
     const dx = d.current[0] - d.start[0];
@@ -2394,7 +3066,7 @@ function cancelDrag() {
     if (drag.type === "pan") {
       state.x = drag.x; state.y = drag.y;
     }
-  } else if (drag.type !== "draw" && drag.type !== "snap" && drag.type !== "oriented-axis") {
+  } else if (drag.type !== "draw" && drag.type !== "oriented" && drag.type !== "snap" && drag.type !== "oriented-axis") {
     if (drag.selectedIds && drag.selectedIds.length > 1) {
       for (const id of drag.selectedIds) {
         const item = state.doc.instances.find(x => x.instance_id === id);
@@ -2432,95 +3104,11 @@ function updateSelectedFields() {
   if (state.busy) return;
   const item = chosen();
   if (!item) return;
-
-  const newId = $("instanceIdInput").value.trim();
-  if (!ID_REGEX.test(newId)) {
-    notify("Instance ID must be 1–120 alphanumeric/._:- characters.", "error");
-    fillSelection();
-    return;
-  }
-  if (newId !== item.instance_id) {
-    const allIds = new Set([
-      ...state.doc.instances.map(x => x.instance_id),
-      ...(state.doc.rejected_proposals || []).map(x => x.instance_id),
-    ]);
-    if (allIds.has(newId)) {
-      notify(`Instance ID "${newId}" is already used on this page.`, "error");
-      fillSelection();
-      return;
-    }
-  }
-
-  const box = ["x0", "y0", "x1", "y1"].map(id => Number($(id).value));
-  if (!checkBox(box) || box.some(x => !Number.isFinite(x))) {
-    notify("Invalid box dimensions; coordinates must stay on the page.", "error");
-    fillSelection();
-    return;
-  }
-  const family = $("family").value.trim(), enteredVariant = $("variant").value.trim();
-  const variant = family !== item.symbol_family && enteredVariant === item.symbol_variant
-    ? subtypeForChangedFamily(family, enteredVariant)
-    : enteredVariant;
-  if (!family || family.length > 100 || !variant || variant.length > 160) {
-    notify("Enter a valid family and variant.", "error");
-    fillSelection();
-    return;
-  }
-
-  const changed =
-    newId !== item.instance_id ||
-    family !== item.symbol_family ||
-    variant !== item.symbol_variant ||
-    box.some((v, i) => Math.abs(v - item.bbox_xyxy[i]) > 0.051) ||
-    $("occluded").checked !== Boolean(item.is_occluded) ||
-    $("truncated").checked !== Boolean(item.is_truncated);
-  if (!changed) return;
-
+  const occluded = $("occluded").checked, truncated = $("truncated").checked;
+  if (occluded === Boolean(item.is_occluded) && truncated === Boolean(item.is_truncated)) return;
   modifySelection(x => {
-    const changedBox = box.some((v, i) => Math.abs(v - x.bbox_xyxy[i]) > 0.051);
-    x.instance_id = newId;
-    state.selectedId = newId;
-    x.symbol_family = family;
-    x.symbol_variant = variant;
-    x.discipline = disciplineFor(family);
-    x.device_type = family;
-    if (changedBox) {
-      x.bbox_xyxy = box;
-      delete x.bbox_rotated;
-      x.rotation_degrees = 0;
-    }
-    x.is_occluded = $("occluded").checked;
-    x.is_truncated = $("truncated").checked;
-    state.lastFamily = family;
-    state.lastVariantByFamily[family] = variant;
-    if (variant !== "unspecified" && !(state.variantsByFamily[family] || []).includes(variant)) {
-      state.customVariantsByFamily[family] ||= [];
-      if (!state.customVariantsByFamily[family].includes(variant)) state.customVariantsByFamily[family].unshift(variant);
-    }
-  });
-}
-
-function updateOrientedDims() {
-  if (state.busy) return;
-  const item = chosen();
-  if (!item || !item.bbox_rotated) return;
-  const w = Number($("rotW").value), h = Number($("rotH").value);
-  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 2 || h < 2) {
-    notify("Oriented width and height must be at least 2 px.", "error");
-    fillSelection();
-    return;
-  }
-  const { cx, cy, angle_deg } = item.bbox_rotated;
-  const aabb = rotatedAabb(cx, cy, w, h, angle_deg);
-  if (!checkBox(aabb)) {
-    notify("Oriented dimensions extend outside the image.", "error");
-    fillSelection();
-    return;
-  }
-  modifySelection(x => {
-    x.bbox_rotated.w = Math.round(w * 1000) / 1000;
-    x.bbox_rotated.h = Math.round(h * 1000) / 1000;
-    x.bbox_xyxy = aabb.map(v => Math.round(v * 1000) / 1000);
+    x.is_occluded = occluded;
+    x.is_truncated = truncated;
   });
 }
 
@@ -2558,24 +3146,6 @@ function updateAngle() {
   setSelectedAngle(Number($("angle").value));
 }
 
-function updateSheetMetadata() {
-  if (!state.doc || state.busy) return;
-  const next = {
-    source_id: $("metaSourceId").value.trim(),
-    project_family_id: $("metaProjectFamilyId").value.trim(),
-    document_id: $("metaDocumentId").value.trim(),
-    notes: $("metaNotes").value.trim(),
-  };
-  if (next.source_id === (state.doc.source_id || "") &&
-      next.project_family_id === (state.doc.project_family_id || "") &&
-      next.document_id === (state.doc.document_id || "") &&
-      next.notes === (state.doc.notes || "")) return;
-  remember();
-  Object.assign(state.doc, next);
-  editState();
-  refreshControls();
-}
-
 function addTextAttribute() {
   const inp = $("textAttrInput");
   const val = inp.value.trim();
@@ -2608,114 +3178,32 @@ function addCustomDeviceAttribute() {
   $("customAttrVal").value = "";
 }
 
-function autoPlaceCenterAnchor() {
-  const item = chosen();
-  if (!item) return;
-  const cx = item.bbox_rotated ? item.bbox_rotated.cx : (item.bbox_xyxy[0] + item.bbox_xyxy[2]) / 2;
-  const cy = item.bbox_rotated ? item.bbox_rotated.cy : (item.bbox_xyxy[1] + item.bbox_xyxy[3]) / 2;
-  const circular = ["receptacle", "luminaire", "junction_box", "fire_alarm_device", "sprinkler_head", "sensor"];
-  const name = circular.includes(item.symbol_family) ? "circle_center" : "visual_center";
-  modifySelection(x => {
-    x.anchors ||= {};
-    x.anchors[name] = {
+function anchorAllBoxes() {
+  if (state.busy || !state.doc) return;
+  const selected = chosenList();
+  const targets = selected.length > 1 ? selected : state.doc.instances;
+  const todo = targets.filter(x => !(x.anchors?.circle_center || x.anchors?.visual_center));
+  if (!todo.length) {
+    notify("Every box already has a centre anchor.", "info");
+    return;
+  }
+  remember();
+  for (const item of todo) {
+    const before = reviewEvidenceKey(item);
+    const [cx, cy] = getBoxSnapPoints(item).find(p => p.key === "center").xy;
+    const name = CIRCULAR_ANCHOR_FAMILIES.includes(item.symbol_family) ? "circle_center" : "visual_center";
+    item.anchors ||= {};
+    item.anchors[name] = {
       xy: [Math.round(cx * 1000) / 1000, Math.round(cy * 1000) / 1000],
       visible: true,
       annotated: true,
     };
-  });
-  notify(`Placed ${name} at box center (${cx.toFixed(1)}, ${cy.toFixed(1)}).`, "saved");
-}
-
-function autoSnapFromBoxAngle() {
-  const item = chosen();
-  if (!item) return;
-  const origin = itemCenter(item);
-  const rad = ((item.bbox_rotated?.angle_deg ?? (item.rotation_degrees || 0)) * Math.PI) / 180;
-  modifySelection(x => {
-    x.snap_vector = {
-      origin: [Math.round(origin[0] * 1000) / 1000, Math.round(origin[1] * 1000) / 1000],
-      direction: [Math.round(Math.cos(rad) * 10000) / 10000, Math.round(Math.sin(rad) * 10000) / 10000],
-    };
-  });
-  notify("Created snap vector from box center & orientation angle.", "saved");
-}
-
-function autoSnapFromWallAnchor() {
-  const item = chosen();
-  if (!item) return;
-  const wall = item.anchors?.wall_attachment?.xy;
-  if (!wall) {
-    notify("Place a wall_attachment anchor first to auto-compute the vector.", "warning");
-    return;
+    invalidateReviewOnChange(item, before);
   }
-  const origin = itemCenter(item);
-  const dx = wall[0] - origin[0], dy = wall[1] - origin[1];
-  const len = Math.hypot(dx, dy);
-  if (len < 1e-4) {
-    notify("Center and wall_attachment coincide; drag a custom snap vector instead.", "warning");
-    return;
-  }
-  modifySelection(x => {
-    x.snap_vector = {
-      origin: [Math.round(origin[0] * 1000) / 1000, Math.round(origin[1] * 1000) / 1000],
-      direction: [Math.round((dx / len) * 10000) / 10000, Math.round((dy / len) * 10000) / 10000],
-    };
-  });
-  notify("Computed snap vector from center toward wall_attachment.", "saved");
-}
-
-function rotateSnapVector(deltaDeg) {
-  const item = chosen();
-  if (!item?.snap_vector) return;
-  const [dx, dy] = item.snap_vector.direction;
-  const ang = Math.atan2(dy, dx) + (deltaDeg * Math.PI) / 180;
-  modifySelection(x => {
-    x.snap_vector.direction = [
-      Math.round(Math.cos(ang) * 10000) / 10000,
-      Math.round(Math.sin(ang) * 10000) / 10000,
-    ];
-  });
-}
-
-function alignBoxToSnapVector() {
-  const item = chosen();
-  if (!item?.snap_vector) return;
-  const [dx, dy] = item.snap_vector.direction;
-  const deg = Math.round((Math.atan2(dy, dx) * 180 / Math.PI) * 10) / 10;
-  setSelectedAngle(deg);
-  notify(`Aligned box rotation to snap vector (${deg}°).`, "saved");
-}
-
-async function runWallSnapPreview() {
-  if (state.busy) return;
-  flushPendingInputs();
-  const item = chosen();
-  if (!item) return;
-  const request = {
-    page: state.page, revision: state.revision,
-    jsonPath: state.jsonPath, instanceId: item.instance_id,
-    evidence: reviewEvidenceKey(item),
-  };
-  try {
-    const res = await api("/api/snap?page=" + request.page, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
-      body: JSON.stringify({ instance: JSON.parse(JSON.stringify(item)) }),
-    });
-    const current = chosen();
-    if (state.page !== request.page || state.revision !== request.revision ||
-        state.jsonPath !== request.jsonPath || !current ||
-        current.instance_id !== request.instanceId ||
-        reviewEvidenceKey(current) !== request.evidence) {
-      notify("Discarded stale wall snap: selection or geometry changed.", "warning");
-      return;
-    }
-    state.snapPreview = res.snap;
-    modifySelection(x => { x.snap = res.snap; });
-    notify(`Wall snap resolved: ${res.snap.kind}.`, "saved");
-  } catch (error) {
-    notify("Wall snap failed: " + (error.message || error), "error");
-  }
+  editState();
+  refresh();
+  notify(`Placed centre anchors on ${todo.length} box${todo.length === 1 ? "" : "es"}` +
+         (selected.length > 1 ? " in the selection." : " on this page."), "saved");
 }
 
 async function snapRefineSelected() {
@@ -2729,7 +3217,7 @@ async function snapRefineSelected() {
 
   let snapRes = null;
   try {
-    const res = await api("/api/snap?page=" + state.page, {
+    const res = await api("/api/snap?page=" + state.page + docQuery(), {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
       body: JSON.stringify({ instance: JSON.parse(JSON.stringify(item)) }),
@@ -2828,109 +3316,600 @@ async function snapRefineSelected() {
   }
 }
 
-async function importJsonFromFile(file) {
-  if (!file || !state.doc) return;
-  const source = {
-    page: state.page, revision: state.revision, jsonPath: state.jsonPath,
-    image_sha256: state.doc.image_sha256,
+// Every page request names the PDF this tab is editing, so another tab (or an
+// agent) opening a different drawing never redirects this tab's reads or saves.
+function docQuery() {
+  return state.modeKind === "pdf" && state.currentDocPath
+    ? "&doc=" + encodeURIComponent(state.currentDocPath) : "";
+}
+function isCurrentDoc(doc) {
+  return state.currentDocPath ? doc.path === state.currentDocPath : Boolean(doc.is_current);
+}
+
+// Pages kept in memory besides unsaved ones. A long drawing set visited page
+// by page would otherwise keep every page (with 80 undo snapshots each).
+const CLEAN_PAGES_KEPT = 12;
+
+function cachePage(page) {
+  state.pageCache[page] = {
+    doc: JSON.parse(JSON.stringify(state.doc)),
+    dirty: Boolean(state.dirty),
+    revision: state.revision,
+    proposalsVersion: state.proposalsVersion ?? null,
+    undo: [...state.undo],
+    redo: [...state.redo],
+    selectedIds: new Set(state.selectedIds),
+    selectedId: state.selectedId,
+    visited: Date.now() + (state.visitSeq = (state.visitSeq || 0) + 1) / 1e6,
   };
-  const sourceUnchanged = () => state.page === source.page &&
-    state.revision === source.revision && state.jsonPath === source.jsonPath &&
-    state.doc?.image_sha256 === source.image_sha256;
-  try {
-    const text = await file.text();
-    if (!sourceUnchanged()) throw new Error("Active page changed during import; import cancelled.");
-    const imported = JSON.parse(text);
-    if (!imported || typeof imported !== "object" || !Array.isArray(imported.instances)) {
-      throw new Error("JSON file must contain an instances array.");
+  trimPageCache(page);
+}
+
+function trimPageCache(keep) {
+  const clean = Object.entries(state.pageCache)
+    .filter(([p, c]) => !c.dirty && Number(p) !== keep)
+    .sort((a, b) => (b[1].visited || 0) - (a[1].visited || 0));
+  const keepIsClean = state.pageCache[keep] && !state.pageCache[keep].dirty;
+  for (const [p] of clean.slice(CLEAN_PAGES_KEPT - (keepIsClean ? 1 : 0))) delete state.pageCache[p];
+}
+
+const MAX_IMAGE_CACHE = 4;
+
+function imageCacheKey(docPath, page) {
+  return `${docPath || ""}::${page}`;
+}
+
+function clearImageCache() {
+  if (state.preloadTimer) { clearTimeout(state.preloadTimer); state.preloadTimer = null; }
+  if (state.preloadRetryTimer) { clearTimeout(state.preloadRetryTimer); state.preloadRetryTimer = null; }
+  if (state.imageCache instanceof Map) {
+    for (const entry of state.imageCache.values()) {
+      if (entry?.objectUrl) {
+        try { URL.revokeObjectURL(entry.objectUrl); } catch (_) {}
+      }
     }
-    if (imported.image_width && imported.image_height &&
-        (Number(imported.image_width) !== state.doc.image_width ||
-         Number(imported.image_height) !== state.doc.image_height)) {
-      throw new Error(
-        `Imported JSON dimensions (${imported.image_width}×${imported.image_height}) ` +
-        `do not match current page (${state.doc.image_width}×${state.doc.image_height}).`
-      );
+    state.imageCache.clear();
+  }
+  if (state.imagePreloads instanceof Map) state.imagePreloads.clear();
+}
+
+function putImageCache(key, entry) {
+  if (!(state.imageCache instanceof Map)) state.imageCache = new Map();
+  const prev = state.imageCache.get(key);
+  if (prev?.objectUrl && prev.objectUrl !== entry.objectUrl) {
+    try { URL.revokeObjectURL(prev.objectUrl); } catch (_) {}
+  }
+  state.imageCache.delete(key);
+  state.imageCache.set(key, entry);
+  const currentKey = imageCacheKey(state.currentDocPath, state.page);
+  while (state.imageCache.size > MAX_IMAGE_CACHE) {
+    let evictKey = null;
+    for (const candidate of state.imageCache.keys()) {
+      if (candidate !== key && candidate !== currentKey) {
+        evictKey = candidate;
+        break;
+      }
     }
-    if (imported.coordinate_system && imported.coordinate_system !== state.doc.coordinate_system) {
-      throw new Error("Imported coordinates use a different coordinate system.");
+    if (!evictKey) break;
+    const evicted = state.imageCache.get(evictKey);
+    state.imageCache.delete(evictKey);
+    if (evicted?.objectUrl) {
+      try { URL.revokeObjectURL(evicted.objectUrl); } catch (_) {}
     }
-    // Matching dimensions alone cannot establish label alignment or human review
-    // provenance. A backup of the exact raster is safe; a different or
-    // unidentified source requires confirmation and new human verification.
-    const sameImage = Boolean(imported.image_sha256 && state.doc.image_sha256 &&
-      imported.image_sha256 === state.doc.image_sha256);
-    if (!sameImage && !window.confirm(
-      "This JSON does not identify the exact current image. Import as UNVERIFIED " +
-      "proposals and discard previous rejected marks? Review every box before accepting."
-    )) return;
-    const preparedInstances = imported.instances.map((raw, idx) => {
-      const fam = String(raw.symbol_family || raw.device_type || "unknown_symbol");
-      return {
-        ...raw,
-        instance_id: String(raw.instance_id || `imported_${idx + 1}`),
-        symbol_family: fam,
-        symbol_variant: String(raw.symbol_variant || "unspecified"),
-        discipline: disciplineFor(fam),
-        device_type: fam,
-        attributes_from_text: Array.isArray(raw.attributes_from_text) ? raw.attributes_from_text : [],
-        is_occluded: Boolean(raw.is_occluded),
-        is_truncated: Boolean(raw.is_truncated),
-        ...(!sameImage ? {
-          review_status: "unreviewed", review_source: "import",
-          verified_ground_truth: false, uncertain: true,
-        } : {}),
-      };
-    });
-    const preparedRejected = sameImage && Array.isArray(imported.rejected_proposals)
-      ? imported.rejected_proposals : [];
-    // Check the same geometry, review, and attribute gates used by Save before
-    // mutating the current annotations. A failed import preserves editor state.
-    await api("/api/validate?page=" + source.page, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
-      body: JSON.stringify({
-        revision: source.revision, instances: preparedInstances,
-        rejected_proposals: preparedRejected,
-        metadata: {verified_no_symbols: false},
-      }),
-    });
-    if (!sourceUnchanged()) throw new Error("Active page changed during import; import cancelled.");
-    remember();
-    state.doc.instances = preparedInstances;
-    state.doc.rejected_proposals = preparedRejected;
-    state.doc.verified_no_symbols = false;
-    state.selectedId = null;
-    editState();
-    refresh();
-    notify(`Imported ${state.doc.instances.length} labels from ${file.name}. Review and press Save.`, "saved");
-  } catch (error) {
-    notify("Import failed: " + (error.message || error), "error");
-  } finally {
-    $("importJsonFile").value = "";
   }
 }
 
-function downloadJsonBackup() {
-  if (!state.doc) return;
-  flushPendingInputs();
-  const payload = JSON.stringify(state.doc, null, 2) + "\n";
-  const blob = new Blob([payload], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = state.jsonFilename || `annotations_p${state.page + 1}.json`;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  notify("Exported JSON backup.", "saved");
+function loadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = async () => {
+      if (typeof img.decode === "function") {
+        try { await img.decode(); } catch (_) {}
+      }
+      resolve(img);
+    };
+    img.onerror = () => reject(new Error("Could not render source drawing image"));
+    img.src = url;
+  });
 }
 
-async function api(path, options = {}) {
+async function getPageImage(docPath, page, imageUrl, expectedSha, force) {
+  const key = imageCacheKey(docPath, page);
+  if (!force && state.imageCache instanceof Map) {
+    const cached = state.imageCache.get(key);
+    if (cached && (!expectedSha || cached.sha === expectedSha || cached.url === imageUrl)) {
+      cached.usedAt = Date.now();
+      state.imageCache.delete(key);
+      state.imageCache.set(key, cached);
+      return cached.img;
+    }
+    const inflight = state.imagePreloads instanceof Map ? state.imagePreloads.get(key) : null;
+    if (inflight) {
+      try {
+        const entry = await inflight;
+        if (entry && typeof entry === "object" && entry.img &&
+            (!expectedSha || entry.sha === expectedSha || entry.url === imageUrl)) {
+          entry.usedAt = Date.now();
+          return entry.img;
+        }
+      } catch (_) {}
+    }
+  } else if (force && state.imageCache instanceof Map) {
+    const old = state.imageCache.get(key);
+    if (old?.objectUrl) {
+      try { URL.revokeObjectURL(old.objectUrl); } catch (_) {}
+    }
+    state.imageCache.delete(key);
+  }
+  const img = await loadImageElement(imageUrl);
+  putImageCache(key, { sha: expectedSha || null, url: imageUrl, img, objectUrl: null, usedAt: Date.now() });
+  return img;
+}
+
+async function preloadCachedPageImage(docPath, page) {
+  if (state.modeKind !== "pdf" || !docPath) return "stop";
+  const key = imageCacheKey(docPath, page);
+  if (state.imageCache.has(key)) return "cached";
+  if (state.imagePreloads.has(key)) {
+    const existing = await state.imagePreloads.get(key).catch(() => null);
+    if (existing === "pending") return "pending";
+    return state.imageCache.has(key) ? "cached" : "failed";
+  }
+  const qDoc = "&doc=" + encodeURIComponent(docPath);
+  const task = (async () => {
+    const resp = await fetch(`/api/image?page=${page}${qDoc}&cached=1`, { cache: "no-store" });
+    if (resp.status === 202) return "pending";
+    if (!resp.ok) return null;
+    const sha = resp.headers.get("X-Image-Sha256") || null;
+    const blob = await resp.blob();
+    if (state.currentDocPath !== docPath) return null;
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const img = await loadImageElement(objectUrl);
+      if (state.currentDocPath !== docPath) {
+        URL.revokeObjectURL(objectUrl);
+        return null;
+      }
+      const entry = { sha, url: null, img, objectUrl, usedAt: Date.now() };
+      putImageCache(key, entry);
+      return entry;
+    } catch (_) {
+      URL.revokeObjectURL(objectUrl);
+      return null;
+    }
+  })();
+  state.imagePreloads.set(key, task);
+  try {
+    const res = await task;
+    if (res === "pending") return "pending";
+    return res ? "loaded" : "failed";
+  } finally {
+    if (state.imagePreloads.get(key) === task) state.imagePreloads.delete(key);
+  }
+}
+
+function scheduleImagePreload(page, retryAttempt = 0) {
+  if (state.modeKind !== "pdf" || !state.currentDocPath) return;
+  if (state.preloadTimer) { clearTimeout(state.preloadTimer); state.preloadTimer = null; }
+  if (state.preloadRetryTimer) { clearTimeout(state.preloadRetryTimer); state.preloadRetryTimer = null; }
+  const docAtSchedule = state.currentDocPath;
+  state.preloadTimer = setTimeout(async () => {
+    state.preloadTimer = null;
+    if (state.modeKind !== "pdf" || state.currentDocPath !== docAtSchedule || state.page !== page || state.busy) return;
+    const candidates = [page + 1, page + 2, page - 1].filter(p => p >= 0 && p < state.pageCount);
+    for (const targetPage of candidates) {
+      if (state.currentDocPath !== docAtSchedule || state.page !== page) return;
+      if (state.imageCache.has(imageCacheKey(docAtSchedule, targetPage))) continue;
+      const outcome = await preloadCachedPageImage(docAtSchedule, targetPage);
+      if (outcome === "pending") {
+        if (retryAttempt < 6 && state.currentDocPath === docAtSchedule && state.page === page) {
+          state.preloadRetryTimer = setTimeout(() => {
+            state.preloadRetryTimer = null;
+            scheduleImagePreload(page, retryAttempt + 1);
+          }, 900);
+        }
+        return;
+      }
+      if (targetPage === page + 1 && (outcome === "loaded" || outcome === "cached")) {
+        const deeper = [page + 3, page + 4].filter(p => p >= 0 && p < state.pageCount);
+        if (deeper.length && state.token && state.currentDocPath === docAtSchedule && state.page === page) {
+          api("/api/prefetch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+            body: JSON.stringify({ path: docAtSchedule, pages: deeper }),
+          }).catch(() => {});
+        }
+      }
+    }
+  }, retryAttempt === 0 ? 150 : 0);
+}
+
+// Page navigation for long documents: a request made while a page is loading
+// is remembered (latest wins) and opened as soon as that load finishes, and
+// steps count from the page being opened, so three quick "next" clicks move
+// three pages instead of one.
+function goToPage(page) {
+  if (!Number.isInteger(page)) return;
+  const last = Math.max(0, state.pageCount - 1);
+  if (page < 0 || page > last) {
+    notify(page < 0 ? "Already on the first page." : `Already on the last page (${state.pageCount}).`, "warning");
+    return;
+  }
+  if (state.busy || state.drag) {
+    if (state.drag) { notify("Finish drawing or moving the box first.", "warning"); return; }
+    state.pendingPage = page;
+    notify(`Going to page ${page + 1} / ${state.pageCount}...`);
+    refreshControls();
+    return;
+  }
+  if (page === state.page && state.doc) return;
+  loadPage(page);
+}
+
+// The next page with pending boxes after the one shown (wrapping), from the
+// server's overview of saved pages and unopened proposal pages, corrected by
+// this tab's unsaved edits.
+async function nextReviewPage() {
+  if (state.reviewLoading) return;
+  const btn = $("nextReviewPage");
+  const docAtStart = state.currentDocPath;
+  state.reviewLoading = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Finding...";
+  }
+  notify("Finding next page to review...");
+  try {
+    let overview;
+    try {
+      const q = docQuery();
+      overview = await api("/api/overview" + (q ? "?" + q.slice(1) : ""));
+    } catch (error) {
+      if (state.currentDocPath === docAtStart) {
+        notify("Could not read the page overview: " + (error.message || error), "error");
+      }
+      return;
+    }
+    if (state.currentDocPath !== docAtStart) return;
+    const pendingIn = (doc) => (doc?.instances || []).filter(x => x.review_status !== "accepted").length;
+    const pending = new Map((overview.pages || []).map(row => [row.page, row.pending]));
+    for (const [p, cached] of Object.entries(state.pageCache)) {
+      if (cached?.dirty) pending.set(Number(p), pendingIn(cached.doc));
+    }
+    if (state.doc) pending.set(state.page, pendingIn(state.doc));
+    const from = state.pendingPage ?? state.loadingPage ?? state.page;
+    const pages = [...pending].filter(([, n]) => n > 0).map(([p]) => p).sort((a, b) => a - b);
+    const next = pages.find(p => p > from) ?? pages[0];
+    if (next === undefined) {
+      notify("No page in this document has pending boxes.", "saved");
+    } else if (next === from) {
+      notify("Only this page has pending boxes.", "warning");
+      if (state.page === from && !state.busy) nextPending(true);
+    } else {
+      const afterNext = pages.find(p => p > next);
+      if (afterNext !== undefined && state.modeKind === "pdf" && state.token) {
+        api("/api/prefetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+          body: JSON.stringify({ path: state.currentDocPath || undefined, pages: [afterNext] }),
+        }).catch(() => {});
+      }
+      notify(`Page ${next + 1}: ${pending.get(next)} pending (${pages.length} page${pages.length === 1 ? "" : "s"} to review).`);
+      goToPage(next);
+    }
+  } finally {
+    state.reviewLoading = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Review ›";
+    }
+  }
+}
+
+// document.json "targets" reason -> one readable line. The page screener writes
+// "openrouter_decisions:symbols=true;p=0.831;type=electrical_plan;density=sparse;cats=lighting,fire_alarm";
+// other triage sources ("text:electrical", DEVICES boxes) are shown as written.
+function formatTriage(reason) {
+  if (!reason) return "";
+  return String(reason).split(" | ").map(part => {
+    const m = part.match(/^openrouter_decisions:(.*)$/);
+    if (!m) return "Triage: " + part;
+    const f = Object.fromEntries(m[1].split(";").map(kv => kv.split("=")));
+    const verdict = f.symbols === "true" ? "likely symbols" : "maybe symbols";
+    const words = s => String(s || "").replace(/_/g, " ");
+    const bits = [`Screener: ${verdict}` + (f.p ? ` (${Number(f.p).toFixed(2)})` : "")];
+    if (f.type && f.type !== "unknown") bits.push(words(f.type));
+    if (f.cats && f.cats !== "none") bits.push(f.cats.split(",").map(words).join(", "));
+    return bits.join(" · ");
+  }).join("\n");
+}
+
+// The next page with a triage target (page screener, DEVICES, text hits) that
+// is not marked complete or symbol-free, after the one shown (wrapping).
+async function nextFlaggedPage() {
+  if (state.reviewLoading) return;
+  const btn = $("nextFlaggedPage");
+  const docAtStart = state.currentDocPath;
+  state.reviewLoading = true;
+  if (btn) btn.disabled = true;
+  try {
+    let overview;
+    try {
+      const q = docQuery();
+      overview = await api("/api/overview" + (q ? "?" + q.slice(1) : ""));
+    } catch (error) {
+      if (state.currentDocPath === docAtStart) notify("Could not read the page overview: " + (error.message || error), "error");
+      return;
+    }
+    if (state.currentDocPath !== docAtStart) return;
+    const done = new Set((overview.pages || []).filter(r => r.complete || r.no_symbols).map(r => r.page));
+    if (state.doc && (state.doc.page_complete === true || state.doc.verified_no_symbols === true)) done.add(state.page);
+    const triage = overview.triage || {};
+    const strength = reason => {
+      const m = String(reason).match(/openrouter_decisions:symbols=(\w+);p=([\d.]+)/);
+      return m ? Number(m[2]) : 1;
+    };
+    const pages = Object.keys(triage).map(Number).filter(p => !done.has(p)).sort((a, b) => a - b);
+    const from = state.pendingPage ?? state.loadingPage ?? state.page;
+    const next = pages.find(p => p > from) ?? pages[0];
+    if (next === undefined) {
+      notify("No flagged page left in this document (all flagged pages are marked done).", "saved");
+    } else if (next === from) {
+      notify("Only this page is flagged and not yet done.", "warning");
+    } else {
+      notify(`Page ${next + 1}: flagged (${pages.length} flagged page${pages.length === 1 ? "" : "s"} not done` +
+        `, ${pages.filter(p => strength(triage[p]) >= 0.2).length} likely).`);
+      goToPage(next);
+    }
+  } finally {
+    state.reviewLoading = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+function stepPage(delta) {
+  const base = state.pendingPage ?? state.loadingPage ?? state.page;
+  goToPage(base + delta);
+}
+
+// "PDF done": progress bookmark only (does not control training). Training
+// uses saved pages marked "Every symbol on this page is labeled" or "No target symbols on this page".
+async function setTrainingReady(event) {
+  const box = event.target;
+  const ready = box.checked;
+  if (ready && isAnyPageDirty()) {
+    box.checked = false;
+    notify("Save your changes first (Ctrl+S): training reads saved pages only.", "warning");
+    return;
+  }
+  box.disabled = true;
+  try {
+    const result = await api("/api/training_ready?" + docQuery().slice(1), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+      body: JSON.stringify({ ready }),
+    });
+    box.checked = Boolean(result.training_ready);
+    notify(result.training_ready
+      ? `PDF marked done (bookmark only): ${result.usable_pages.length} complete/empty page(s) of ${result.saved_pages} saved are eligible for training.`
+      : "PDF unmarked (bookmark only; page completeness checkboxes still control training).", result.training_ready && !result.usable_pages.length ? "warning" : "info");
+    const doc = (state.documents || []).find(isCurrentDoc);
+    if (doc) doc.training_ready = Boolean(result.training_ready);
+  } catch (error) {
+    box.checked = !ready;
+    notify(String(error.message || error), "error");
+  } finally {
+    box.disabled = state.modeKind !== "pdf";
+  }
+}
+
+function isAnyPageDirty() {
+  return Boolean(state.dirty || Object.values(state.pageCache || {}).some(c => c.dirty));
+}
+
+async function evaluateCurrentPage() {
+  if (!state.doc || state.busy) return;
+  if (state.drag) {
+    notify("Finish drawing or moving the box before evaluating.", "warning");
+    return;
+  }
+  if (state.detectorInfo && !state.detectorInfo.available) {
+    notify("No trained model available locally.", "warning");
+    return;
+  }
+  const pageAtStart = state.page;
+  const docAtStart = state.currentDocPath;
+  const confidence = Number($("evalConfidence")?.value || 0.50);
+  const evalBtn = $("evaluatePageBtn");
+  state.busy = true;
+  if (evalBtn) evalBtn.textContent = "Evaluating...";
+  refreshControls();
+  notify(`Evaluating page ${pageAtStart + 1} across full sheet...`);
+  try {
+    const res = await api(`/api/evaluate_page?page=${pageAtStart}${docQuery()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+      body: JSON.stringify({
+        confidence,
+        confidence_source: state.evalConfidenceManual ? "manual"
+          : (state.evalConfidenceRecommended ? "recommended" : "default"),
+      }),
+    });
+    if (!state.doc || state.page !== pageAtStart || state.currentDocPath !== docAtStart) return;
+    const existing = state.doc.instances || [];
+    const kept = existing.filter(x => !(x.review_source === "model" && x.review_status !== "accepted"));
+    const replaced = existing.length - kept.length;
+    const rejected = state.doc.rejected_proposals || [];
+    const usedIds = new Set([
+      ...kept.map(x => String(x.instance_id)),
+      ...rejected.map(x => String(x.instance_id)),
+    ]);
+    const toAdd = [];
+    let skippedOverlap = 0;
+    let skippedRejected = 0;
+    for (const rawItem of (res.instances || [])) {
+      const bb = rawItem?.bbox_xyxy;
+      if (!Array.isArray(bb) || bb.length !== 4) continue;
+      if (rejected.some(r => Array.isArray(r.bbox_xyxy) && boxIoU(bb, r.bbox_xyxy) >= 0.45)) {
+        skippedRejected++;
+        continue;
+      }
+      if (kept.some(k => Array.isArray(k.bbox_xyxy) && boxIoU(bb, k.bbox_xyxy) >= 0.45) ||
+          toAdd.some(k => boxIoU(bb, k.bbox_xyxy) >= 0.45)) {
+        skippedOverlap++;
+        continue;
+      }
+      const item = JSON.parse(JSON.stringify(rawItem));
+      let id = String(item.instance_id || "m_det_1");
+      if (usedIds.has(id)) {
+        let n = 1;
+        while (usedIds.has(`${id}_${n}`)) n++;
+        id = `${id}_${n}`;
+      }
+      usedIds.add(id);
+      item.instance_id = id;
+      toAdd.push(item);
+    }
+    if (replaced > 0 || toAdd.length > 0) {
+      remember();
+      state.doc.instances = [...kept, ...toAdd];
+      if (state.selectedId && !state.doc.instances.some(x => x.instance_id === state.selectedId)) {
+        state.selectedId = null;
+      }
+      if (state.selectedIds) {
+        const validIds = new Set(state.doc.instances.map(x => x.instance_id));
+        state.selectedIds = new Set([...state.selectedIds].filter(id => validIds.has(id)));
+      }
+      if (toAdd.length > 0) {
+        state.doc.verified_no_symbols = false;
+        state.doc.page_complete = false;
+      }
+      editState();
+      refresh();
+    }
+    const secs = typeof res.elapsed_ms === "number" ? ` in ${(res.elapsed_ms / 1000).toFixed(1)}s` : "";
+    const tilesTxt = res.tiles ? ` across ${res.tiles} tiles` : "";
+    const extras = [];
+    if (replaced) extras.push(`${replaced} prior model replaced`);
+    if (skippedOverlap) extras.push(`${skippedOverlap} overlapped existing`);
+    if (skippedRejected) extras.push(`${skippedRejected} skipped rejected`);
+    const gate = res.sheet_gate;
+    if (gate && gate.action === "skip") extras.push(`sheet ${gate.sheet?.sheet_number || ""} non-electrical: skipped`);
+    if (gate && gate.action === "raise") extras.push(`sheet ${gate.sheet?.sheet_number || ""} non-electrical: cutoff ${gate.confidence}`);
+    if (res.review_required) extras.push(`${res.review_required} flagged to check`);
+    const extraTxt = extras.length ? ` (${extras.join(", ")})` : "";
+    notify(
+      `Evaluated page ${pageAtStart + 1}${tilesTxt}${secs}: added ${toAdd.length} box${toAdd.length === 1 ? "" : "es"}${extraTxt}. Ctrl+Z to undo · Ctrl+S to save.`,
+      toAdd.length ? "saved" : "warning"
+    );
+  } catch (error) {
+    notify("Page evaluation failed: " + (error.message || error), "error");
+  } finally {
+    if (evalBtn) evalBtn.textContent = "Evaluate page";
+    state.busy = false;
+    refreshControls();
+  }
+}
+
+// Local SAM 3 exemplar search. The selected box picks the device class; every
+// verified box of that class on this page is a positive example and every
+// rejected proposal of that class is a negative example.
+async function findSimilarSam3() {
+  flushPendingInputs();
+  if (state.busy || !state.doc) return;
+  const target = chosen();
+  if (!target) {
+    notify("Select one box of the device you want to find more of first.", "warning");
+    return;
+  }
+  const sameClass = (x) => x.symbol_family === target.symbol_family &&
+    (x.symbol_variant || "unspecified") === (target.symbol_variant || "unspecified");
+  let positives = (state.doc.instances || []).filter(x => sameClass(x) && x.review_status === "accepted");
+  if (!positives.length) positives = [target];
+  const negatives = (state.doc.rejected_proposals || []).filter(sameClass);
+  const threshold = Number($("sam3Threshold")?.value || 0.5);
+  const pageAtStart = state.page;
+  const docAtStart = state.currentDocPath;
+  const btn = $("sam3SimilarBtn");
+  state.busy = true;
+  if (btn) btn.textContent = "SAM 3 running...";
+  refreshControls();
+  notify(`SAM 3 searching page ${pageAtStart + 1} for ${target.symbol_variant || target.symbol_family} ` +
+    `(${positives.length} example${positives.length === 1 ? "" : "s"}, ${negatives.length} counter-example${negatives.length === 1 ? "" : "s"}). ` +
+    "This can take a few minutes...");
+  try {
+    const res = await api(`/api/sam3_similar?page=${pageAtStart}${docQuery()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+      body: JSON.stringify({
+        symbol_family: target.symbol_family,
+        symbol_variant: target.symbol_variant || "unspecified",
+        positives: positives.map(x => x.bbox_xyxy),
+        negatives: negatives.map(x => x.bbox_xyxy),
+        threshold,
+      }),
+    });
+    if (!state.doc || state.page !== pageAtStart || state.currentDocPath !== docAtStart) return;
+    const existing = state.doc.instances || [];
+    // A new SAM 3 run replaces earlier unreviewed SAM 3 proposals only.
+    const kept = existing.filter(x => !(x.model_tag === "sam3_local" && x.review_status !== "accepted"));
+    const rejected = state.doc.rejected_proposals || [];
+    const usedIds = new Set([...kept, ...rejected].map(x => String(x.instance_id)));
+    const toAdd = [];
+    let skipped = 0;
+    for (const raw of (res.instances || [])) {
+      const bb = raw?.bbox_xyxy;
+      if (!Array.isArray(bb) || bb.length !== 4) continue;
+      if (rejected.some(r => Array.isArray(r.bbox_xyxy) && boxIoU(bb, r.bbox_xyxy) >= 0.45) ||
+          kept.some(k => Array.isArray(k.bbox_xyxy) && boxIoU(bb, k.bbox_xyxy) >= 0.45) ||
+          toAdd.some(k => boxIoU(bb, k.bbox_xyxy) >= 0.45)) {
+        skipped++;
+        continue;
+      }
+      const item = JSON.parse(JSON.stringify(raw));
+      let id = String(item.instance_id);
+      let n = 1;
+      while (usedIds.has(id)) id = `${item.instance_id}_${n++}`;
+      usedIds.add(id);
+      item.instance_id = id;
+      toAdd.push(item);
+    }
+    if (toAdd.length || kept.length !== existing.length) {
+      remember();
+      state.doc.instances = [...kept, ...toAdd];
+      if (toAdd.length) {
+        state.doc.verified_no_symbols = false;
+        state.doc.page_complete = false;
+      }
+      editState();
+      refresh();
+    }
+    const secs = typeof res.elapsed_ms === "number" ? ` in ${(res.elapsed_ms / 1000).toFixed(0)}s` : "";
+    notify(`SAM 3 checked ${res.tiles} tiles${secs}: added ${toAdd.length} pending box${toAdd.length === 1 ? "" : "es"}` +
+      `${skipped ? ` (${skipped} overlapped existing or rejected)` : ""}. Review each one. Ctrl+Z to undo · Ctrl+S to save.`,
+      toAdd.length ? "saved" : "warning");
+  } catch (error) {
+    notify("SAM 3 search failed: " + (error.message || error), "error");
+  } finally {
+    if (btn) btn.textContent = "Find similar (SAM 3)";
+    state.busy = false;
+    refreshControls();
+  }
+}
+
+const SESSION_LOST = "local session authorization required";
+
+async function api(path, options = {}, retried = false) {
   const response = await fetch(path, { cache: "no-store", ...options });
   const data = await response.json();
   if (!response.ok) {
+    // The server was restarted (new session token) while this tab stayed
+    // open: re-attach to it and retry once instead of failing every save.
+    if (response.status === 403 && data.error === SESSION_LOST && !retried &&
+        options.headers && "X-Labeler-Token" in options.headers) {
+      await reattachSession();
+      return api(path, { ...options, headers: { ...options.headers, "X-Labeler-Token": state.token } }, true);
+    }
     const err = new Error(data.error || "Request failed: HTTP " + response.status);
     err.status = response.status;
     throw err;
@@ -2938,39 +3917,95 @@ async function api(path, options = {}) {
   return data;
 }
 
-function populateFamilyDatalist(families) {
-  const list = $("families");
-  list.replaceChildren();
-  for (const label of families) {
-    const option = document.createElement("option");
-    option.value = label;
-    list.append(option);
+function applyRecommendedEvalConfidence(det) {
+  const sel = $("evalConfidence");
+  if (!sel || state.evalConfidenceManual) return;
+  const rec = det?.recommended_confidence;
+  if (typeof rec !== "number" || !Number.isFinite(rec)) return;
+  const opts = [...sel.options]
+    .map(opt => ({ value: opt.value, num: Number(opt.value) }))
+    .filter(opt => Number.isFinite(opt.num));
+  if (!opts.length) return;
+  let best = opts[0];
+  let bestDiff = Math.abs(opts[0].num - rec);
+  for (const opt of opts.slice(1)) {
+    const diff = Math.abs(opt.num - rec);
+    if (diff < bestDiff - 1e-9 || (Math.abs(diff - bestDiff) <= 1e-9 && opt.num > best.num)) {
+      best = opt;
+      bestDiff = diff;
+    }
   }
+  sel.value = best.value;
+  state.evalConfidenceRecommended = true;
+}
+
+async function reattachSession() {
+  const fresh = await (await fetch("/api/session", { cache: "no-store" })).json();
+  if (!fresh.token) throw new Error(fresh.error || "The labeling server did not accept this browser; reload the page.");
+  // Requests name this tab's PDF (?doc=), so a restarted server that opened
+  // another start-up PDF still reads and saves the right pages.
+  state.token = fresh.token;
+  if ("detector" in fresh) {
+    state.detectorInfo = fresh.detector || null;
+    if ("sam3" in fresh) state.sam3Info = fresh.sam3 || null;
+    applyRecommendedEvalConfidence(state.detectorInfo);
+  }
+  notify("Reconnected to the restarted labeling server.", "");
+}
+
+// Remember which PDF and page this browser had open, so a reload (or restarting
+// the server) returns to the same place. Per-browser convenience only: a missing
+// or unusable entry falls back to the server's start page.
+const NAV_KEY = "labeler.position.v1";
+function readNav() {
+  try {
+    const nav = JSON.parse(window.localStorage?.getItem(NAV_KEY) || "null");
+    if (nav && typeof nav === "object") {
+      return { last: typeof nav.last === "string" ? nav.last : "",
+               pages: nav.pages && typeof nav.pages === "object" ? nav.pages : {} };
+    }
+  } catch (_) {}
+  return { last: "", pages: {} };
+}
+function rememberPosition() {
+  if (state.modeKind !== "pdf" || !state.currentDocPath || !state.doc) return;
+  try {
+    const nav = readNav();
+    nav.last = state.currentDocPath;
+    nav.pages[state.currentDocPath] = state.page;
+    const keys = Object.keys(nav.pages);
+    if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete nav.pages[k];
+    window.localStorage?.setItem(NAV_KEY, JSON.stringify(nav));
+  } catch (_) {}
+}
+function rememberedPage(docPath) {
+  const page = readNav().pages[docPath];
+  return Number.isInteger(page) && page >= 0 ? page : 0;
 }
 
 async function loadPage(page, force = false) {
-  if (state.busy || state.drag || page < 0 || (page >= state.pageCount && state.doc)) return;
-  if (state.doc) {
-    state.pageCache[state.page] = {
-      doc: JSON.parse(JSON.stringify(state.doc)),
-      dirty: Boolean(state.dirty),
-      revision: state.revision,
-      undo: [...state.undo],
-      redo: [...state.redo],
-      selectedIds: new Set(state.selectedIds),
-      selectedId: state.selectedId,
-    };
+  if (state.busy || state.drag || page < 0 || (page >= state.pageCount && state.doc)) {
+    state.lastLoadError = state.busy || state.drag ? "the editor is busy; try again" : "no such page";
+    return false;
   }
+  if (state.preloadTimer) { clearTimeout(state.preloadTimer); state.preloadTimer = null; }
+  if (state.preloadRetryTimer) { clearTimeout(state.preloadRetryTimer); state.preloadRetryTimer = null; }
+  // force means "take this page from disk". Never seed the cache with the
+  // in-memory copy of that same page, and never read it back afterwards:
+  // otherwise "Reload from disk" returns the stale revision that caused the
+  // save conflict and the conflict can never be cleared.
+  const reloadingCurrent = force && page === state.page;
+  if (state.doc && !reloadingCurrent) cachePage(state.page);
   state.busy = true;
+  state.loadingPage = page;
+  if (state.pendingPage === page) state.pendingPage = null;
   refreshControls();
+  if (state.doc) notify(`Loading page ${page + 1} / ${state.pageCount}...`);
+  const docAtStart = state.currentDocPath;
   try {
-    const result = await api("/api/page?page=" + page);
-    const img = new Image();
-    await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = () => reject(new Error("Could not render source drawing image"));
-      img.src = result.image_url;
-    });
+    const result = await api("/api/page?page=" + page + docQuery());
+    const docPath = result.current_doc_path || state.currentDocPath || "";
+    const img = await getPageImage(docPath, page, result.image_url, result.document?.image_sha256 || null, force);
     if (img.naturalWidth !== result.document.image_width ||
         img.naturalHeight !== result.document.image_height) {
       throw new Error("Image dimensions do not match annotation metadata");
@@ -2989,26 +4024,27 @@ async function loadPage(page, force = false) {
     if ($("docSelect") && state.currentDocPath) $("docSelect").value = state.currentDocPath;
     state.siblingFiles = result.sibling_files || [];
     state.walls = Array.isArray(result.walls) ? result.walls : [];
-    if (Array.isArray(result.families)) populateFamilyDatalist(result.families);
-
-    const presence = result.page_presence_suggestion;
-    const presenceHint = $("pagePresenceHint");
-    if (presenceHint) {
-      presenceHint.hidden = !presence;
-      if (presence) {
-        const labels = {
-          possible_symbols: "Possible symbols; inspect and label all target devices.",
-          review_required: "Unable to exclude symbols; visually inspect the entire page.",
-          blank_candidate: "No PDF content stream detected; still requires explicit full-page review.",
-        };
-        const terms = Array.isArray(presence.risk_terms) && presence.risk_terms.length
-          ? " Signals: " + presence.risk_terms.join(", ") : "";
-        presenceHint.textContent = "Automated suggestion (unverified): " +
-          (labels[presence.suggestion] || labels.review_required) + terms;
-      }
+    state.triage = typeof result.triage === "string" ? result.triage : null;
+    const trainingBox = $("trainingReady");
+    if (trainingBox) {
+      trainingBox.checked = Boolean(result.training_ready);
+      trainingBox.disabled = state.modeKind !== "pdf";
     }
 
-    const cached = state.pageCache[page];
+    let cached = force ? null : state.pageCache[page];
+    if (force) delete state.pageCache[page];
+    // The page was saved elsewhere (an agent, another tab) since this tab kept
+    // it: a copy without edits is simply replaced by the new one; edits are
+    // kept, and the conflict is shown now instead of at the next save.
+    // An unsaved page changes when its machine proposals do (an edited
+    // DEVICES.json), so that version is compared too.
+    const changedOnDisk = Boolean(cached) && (cached.revision !== result.revision ||
+      (cached.proposalsVersion ?? null) !== (result.proposals_version ?? null));
+    state.proposalsVersion = result.proposals_version ?? null;
+    if (changedOnDisk && !cached.dirty) {
+      delete state.pageCache[page];
+      cached = null;
+    }
     if (cached) {
       state.doc = JSON.parse(JSON.stringify(cached.doc));
       state.dirty = Boolean(cached.dirty);
@@ -3033,15 +4069,39 @@ async function loadPage(page, force = false) {
     $("filter").value = "all";
     updateDirtyIndicator();
     $("conflictBanner").hidden = true;
-    checkLocalDraft();
+    if (changedOnDisk && cached) {
+      state.conflictPage = page;
+      $("conflictText").textContent =
+        `Page ${page + 1} changed on disk since you edited it. Reload it (your edits here are lost) or save to see the conflict.`;
+      $("conflictBanner").hidden = false;
+    }
+    // A page kept in memory already holds this tab's edits (the draft is a
+    // copy of them); only a page loaded from disk can have a draft to restore.
+    if (cached) $("draftBanner").hidden = true;
+    else checkLocalDraft();
     fit();
     refresh();
     notify(`Loaded ${state.jsonFilename || ("page " + (page + 1))}.`);
+    rememberPosition();
+    prefetchAhead();
+    scheduleImagePreload(page);
+    return true;
   } catch (error) {
-    notify(String(error.message || error), "error");
+    state.lastLoadError = String(error.message || error);
+    notify(state.lastLoadError, "error");
+    state.pendingPage = null;          // do not run on into more failing loads
+    return false;
   } finally {
     state.busy = false;
+    state.loadingPage = null;
     refreshControls();
+    const next = state.pendingPage;
+    if (next !== null && state.currentDocPath === docAtStart) {
+      state.pendingPage = null;
+      if (next !== state.page) setTimeout(() => goToPage(next), 0);
+    } else if (state.currentDocPath !== docAtStart) {
+      state.pendingPage = null;
+    }
   }
 }
 
@@ -3051,6 +4111,7 @@ async function loadDocumentsList() {
     const res = await api("/api/documents");
     const docs = res.documents || [];
     state.documents = docs;
+    if (state.doc) prefetchAhead();
     if (select) {
       select.replaceChildren();
       if (!docs.length) {
@@ -3062,10 +4123,11 @@ async function loadDocumentsList() {
           const opt = document.createElement("option");
           opt.value = doc.path;
           let badge = "• ";
-          if (doc.has_annotations) badge = "★ [Annotated] ";
+          if (doc.training_ready) badge = "✔ [Done] ";
+          else if (doc.has_annotations) badge = "★ [Annotated] ";
           else if (doc.has_proposals) badge = "◆ [Proposals] ";
           opt.textContent = `${badge}${doc.name} (${doc.rel_path})`;
-          if (doc.is_current || doc.path === state.currentDocPath) {
+          if (isCurrentDoc(doc)) {
             opt.selected = true;
           }
           select.appendChild(opt);
@@ -3077,6 +4139,268 @@ async function loadDocumentsList() {
     }
   } catch (err) {
     notify("Could not list documents: " + (err.message || err), "error");
+  }
+}
+
+function catalogDevices() {
+  return Array.isArray(state.deviceCatalog?.devices) ? state.deviceCatalog.devices : [];
+}
+
+function catalogCategories() {
+  return Array.isArray(state.deviceCatalog?.categories) ? state.deviceCatalog.categories : [];
+}
+
+function catalogEntryFor(family, variant) {
+  return catalogDevices().find(d => d.symbol_family === family && d.symbol_variant === variant) || null;
+}
+
+function deviceMatchesQuery(dev, query) {
+  const q = (query || "").trim().toLowerCase();
+  if (!q) return true;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const sample = Array.isArray(dev.sample_legend_texts) ? dev.sample_legend_texts.join(" ") : "";
+  const hay = `${dev.label} ${dev.category} ${dev.symbol_family} ${dev.symbol_variant} ${sample}`.toLowerCase();
+  return tokens.every(tok => hay.includes(tok));
+}
+
+function filteredCatalogDevices(category, query) {
+  return catalogDevices().filter(d => {
+    if (category && category !== "all" && d.category !== category) return false;
+    return deviceMatchesQuery(d, query);
+  });
+}
+
+function activeTargetPair() {
+  const item = chosen();
+  if (item) return [item.symbol_family, item.symbol_variant || "unspecified"];
+  const fam = state.lastFamily || "receptacle";
+  return [fam, state.lastVariantByFamily[fam] || "unspecified"];
+}
+
+function populateDeviceCategorySelect() {
+  const sel = $("deviceCategorySelect");
+  if (!sel) return;
+  const allDevs = catalogDevices();
+  const counts = {};
+  for (const d of allDevs) {
+    counts[d.category] = (counts[d.category] || 0) + 1;
+  }
+  sel.replaceChildren();
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = `All categories (${allDevs.length})`;
+  sel.append(allOpt);
+  for (const cat of catalogCategories()) {
+    const opt = document.createElement("option");
+    opt.value = cat;
+    opt.textContent = `${cat} (${counts[cat] || 0})`;
+    sel.append(opt);
+  }
+  sel.value = state.deviceCatalogCategory || "all";
+}
+
+function updateActiveDevicePill() {
+  const pill = $("activeDevicePill");
+  if (!pill) return;
+  const [fam, varName] = activeTargetPair();
+  const entry = catalogEntryFor(fam, varName);
+  pill.textContent = entry ? entry.label : `${fam} / ${varName}`;
+  pill.title = `${fam} / ${varName}`;
+}
+
+function applyCatalogDevice(dev) {
+  if (!dev) return;
+  const fam = dev.symbol_family;
+  const varName = dev.symbol_variant || "unspecified";
+  state.lastFamily = fam;
+  state.lastVariantByFamily[fam] = varName;
+  const list = chosenList();
+  if (!list.length) {
+    updateActiveDevicePill();
+    renderInlineDeviceCatalog();
+    notify(`Next drawn box set to ${dev.label} (${fam} / ${varName}).`, "saved");
+    return;
+  }
+  flushPendingInputs();
+  remember();
+  for (const item of list) {
+    const before = reviewEvidenceKey(item);
+    item.symbol_family = fam;
+    item.symbol_variant = varName;
+    item.discipline = disciplineFor(fam);
+    item.device_type = fam;
+    invalidateReviewOnChange(item, before);
+  }
+  editState();
+  refresh();
+  notify(`Set ${list.length} symbol${list.length > 1 ? "s" : ""} to ${dev.label} (${fam} / ${varName}).`, "saved");
+}
+
+function renderInlineDeviceCatalog() {
+  const listEl = $("deviceCatalogList");
+  const countEl = $("deviceCatalogCount");
+  if (!listEl) return;
+  listEl.replaceChildren();
+
+  const allDevs = catalogDevices();
+  const filtered = filteredCatalogDevices(state.deviceCatalogCategory, state.deviceCatalogQuery);
+  if (countEl) {
+    countEl.textContent = filtered.length === allDevs.length
+      ? String(allDevs.length)
+      : `${filtered.length}/${allDevs.length}`;
+  }
+  if (!filtered.length) {
+    const empty = document.createElement("span");
+    empty.className = "small";
+    empty.textContent = allDevs.length ? "No matching devices." : "Loading devices...";
+    listEl.append(empty);
+    return;
+  }
+
+  const [activeFam, activeVar] = activeTargetPair();
+  const byCat = new Map();
+  for (const cat of catalogCategories()) byCat.set(cat, []);
+  for (const d of filtered) {
+    if (!byCat.has(d.category)) byCat.set(d.category, []);
+    byCat.get(d.category).push(d);
+  }
+
+  for (const [cat, devs] of byCat.entries()) {
+    if (!devs.length) continue;
+    if (state.deviceCatalogCategory === "all") {
+      const hdr = document.createElement("div");
+      hdr.className = "catalog-cat-header";
+      hdr.textContent = `${cat} (${devs.length})`;
+      listEl.append(hdr);
+    }
+    for (const dev of devs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "catalog-device-btn";
+      btn.textContent = dev.label;
+      btn.dataset.family = dev.symbol_family;
+      btn.dataset.variant = dev.symbol_variant;
+      const sample = Array.isArray(dev.sample_legend_texts) && dev.sample_legend_texts.length
+        ? `\nLegend examples: ${dev.sample_legend_texts.join(" | ")}`
+        : "";
+      btn.title = `${dev.category} · ${dev.symbol_family} / ${dev.symbol_variant} (${dev.source_count} PDFs)${sample}`;
+      btn.setAttribute("aria-pressed", String(activeFam === dev.symbol_family && activeVar === dev.symbol_variant));
+      btn.addEventListener("click", () => applyCatalogDevice(dev));
+      listEl.append(btn);
+    }
+  }
+}
+
+function openDeviceCatalogModal() {
+  const modal = $("deviceCatalogModal");
+  if (!modal) return;
+  modal.hidden = false;
+  if ($("deviceModalSearch")) {
+    $("deviceModalSearch").value = state.deviceModalQuery || "";
+    $("deviceModalSearch").focus();
+  }
+  renderDeviceCatalogModal();
+}
+
+function closeDeviceCatalogModal() {
+  const modal = $("deviceCatalogModal");
+  if (modal) modal.hidden = true;
+}
+
+function renderDeviceCatalogModal() {
+  const grid = $("deviceModalGrid");
+  const pillsEl = $("deviceModalCategoryPills");
+  const countEl = $("deviceModalCount");
+  if (!grid || !pillsEl) return;
+
+  const allDevs = catalogDevices();
+  const cats = catalogCategories();
+  const counts = {};
+  for (const d of allDevs) counts[d.category] = (counts[d.category] || 0) + 1;
+
+  pillsEl.replaceChildren();
+  const makePill = (val, labelText) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip";
+    btn.textContent = labelText;
+    btn.setAttribute("aria-pressed", String((state.deviceModalCategory || "all") === val));
+    btn.addEventListener("click", () => {
+      state.deviceModalCategory = val;
+      renderDeviceCatalogModal();
+    });
+    return btn;
+  };
+  pillsEl.append(makePill("all", `All (${allDevs.length})`));
+  for (const cat of cats) {
+    pillsEl.append(makePill(cat, `${cat} (${counts[cat] || 0})`));
+  }
+
+  const filtered = filteredCatalogDevices(state.deviceModalCategory, state.deviceModalQuery);
+  if (countEl) {
+    countEl.textContent = filtered.length === allDevs.length
+      ? String(allDevs.length)
+      : `${filtered.length} / ${allDevs.length}`;
+  }
+
+  grid.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.style.cssText = "grid-column: 1 / -1; padding: 30px; text-align: center; color: var(--muted);";
+    empty.textContent = "No curated electrical devices match your search.";
+    grid.append(empty);
+    return;
+  }
+
+  const [activeFam, activeVar] = activeTargetPair();
+  const byCat = new Map();
+  for (const cat of cats) byCat.set(cat, []);
+  for (const d of filtered) {
+    if (!byCat.has(d.category)) byCat.set(d.category, []);
+    byCat.get(d.category).push(d);
+  }
+
+  for (const [cat, devs] of byCat.entries()) {
+    if (!devs.length) continue;
+    const card = document.createElement("div");
+    card.className = "device-cat-card";
+    const hdr = document.createElement("div");
+    hdr.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid #243542;padding-bottom:6px;";
+    const title = document.createElement("strong");
+    title.style.cssText = "font-size:13.5px;color:var(--accent);";
+    title.textContent = cat;
+    const badge = document.createElement("span");
+    badge.className = "pill";
+    badge.textContent = `${devs.length}`;
+    hdr.append(title, badge);
+    card.append(hdr);
+
+    const list = document.createElement("div");
+    list.style.cssText = "display:flex;flex-direction:column;gap:5px;";
+    for (const dev of devs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "device-modal-btn";
+      btn.setAttribute("aria-pressed", String(activeFam === dev.symbol_family && activeVar === dev.symbol_variant));
+      const sample = Array.isArray(dev.sample_legend_texts) && dev.sample_legend_texts.length
+        ? `Legend texts: ${dev.sample_legend_texts.join(" | ")}`
+        : "";
+      btn.title = sample;
+
+      const left = document.createElement("span");
+      left.textContent = dev.label;
+      const right = document.createElement("span");
+      right.className = "device-modal-meta";
+      right.textContent = `${dev.symbol_family} / ${dev.symbol_variant} · ${dev.source_count}`;
+      btn.append(left, right);
+      btn.addEventListener("click", () => {
+        applyCatalogDevice(dev);
+        closeDeviceCatalogModal();
+      });
+      list.append(btn);
+    }
+    card.append(list);
+    grid.append(card);
   }
 }
 
@@ -3126,7 +4450,7 @@ function renderPdfGrid() {
   }
 
   for (const doc of filtered) {
-    const isCurrent = doc.is_current || doc.path === state.currentDocPath;
+    const isCurrent = isCurrentDoc(doc);
     const card = document.createElement("div");
     card.style.cssText = `
       background: ${isCurrent ? "#162836" : "var(--panel)"};
@@ -3165,6 +4489,12 @@ function renderPdfGrid() {
     const tagsRow = document.createElement("div");
     tagsRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:auto;";
 
+    if (doc.training_ready) {
+      const tag = document.createElement("span");
+      tag.className = "tag accepted";
+      tag.textContent = "✔ Done → training";
+      tagsRow.appendChild(tag);
+    }
     if (doc.has_annotations) {
       const tag = document.createElement("span");
       tag.className = "tag accepted";
@@ -3195,139 +4525,109 @@ function renderPdfGrid() {
   }
 }
 
+// "Next PDF" walks the blueprints in a fixed folder/name order. The menu list
+// is regrouped (annotated first) as you work, so stepping through it would
+// jump back to documents already visited.
+function documentsInFolderOrder() {
+  return [...(state.documents || [])].sort((a, b) =>
+    String(a.rel_path || a.name).localeCompare(String(b.rel_path || b.name), undefined,
+                                                { numeric: true, sensitivity: "base" }));
+}
+
+// Ask the server to render what is likely opened next (the next pages of
+// this PDF first, then the first page of the next PDF) while the user works.
+function prefetchAhead() {
+  if (state.modeKind !== "pdf" || !state.token) return;
+  const post = (body) => api("/api/prefetch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+    body: JSON.stringify(body),
+  }).catch(() => {});
+  const ahead = [state.page + 1, state.page + 2].filter(p => p < state.pageCount);
+  if (ahead.length) post({ path: state.currentDocPath || undefined, pages: ahead });
+  const ordered = documentsInFolderOrder();
+  const cur = ordered.findIndex(isCurrentDoc);
+  const next = ordered.length > 1 ? ordered[(cur + 1) % ordered.length] : null;
+  if (next && next.path !== state.currentDocPath) post({ path: next.path, pages: [0] });
+}
+
 async function nextDocument() {
   if (!state.documents || !state.documents.length) {
     await loadDocumentsList();
   }
-  if (!state.documents.length) {
+  const ordered = documentsInFolderOrder();
+  if (!ordered.length) {
     notify("No blueprints found to cycle.", "warning");
     return;
   }
-  const curIdx = state.documents.findIndex(d => d.path === state.currentDocPath);
-  const nextIdx = (curIdx + 1) % state.documents.length;
-  const nextDoc = state.documents[nextIdx];
-  if (nextDoc) {
+  const curIdx = ordered.findIndex(isCurrentDoc);
+  const nextIdx = (curIdx + 1) % ordered.length;
+  const nextDoc = ordered[nextIdx];
+  if (nextDoc && nextDoc.path !== state.currentDocPath) {
     await switchDocument(nextDoc.path);
-    notify(`Switched to: ${nextDoc.name} (${nextIdx + 1} / ${state.documents.length})`, "saved");
+    if (state.currentDocPath === nextDoc.path) {
+      notify(`Switched to: ${nextDoc.name} (${nextIdx + 1} / ${ordered.length})`, "saved");
+    }
   }
 }
 
 async function switchDocument(path) {
   if (!path || path === state.currentDocPath) return;
-  const hasDirty = Object.values(state.pageCache || {}).some(c => c.dirty) || state.dirty;
-  if (hasDirty && !window.confirm("You have unsaved annotations across pages in this PDF. Discard them before switching documents?")) {
-    if ($("docSelect")) $("docSelect").value = state.currentDocPath;
+  if (state.busy || state.drag) {
+    notify("Finish the current action before switching documents.", "warning");
     return;
   }
-  state.busy = true;
-  refreshControls();
+  if (isAnyPageDirty()) {
+    const saveFirst = await confirmAction(
+      "You have unsaved annotations across this PDF. Save all pages before switching documents?",
+      { title: "Unsaved annotations", confirmLabel: "Save all pages", cancelLabel: "Discard changes" }
+    );
+    if (saveFirst) {
+      const saved = await saveEntirePdf();
+      if (!saved) {
+        if ($("docSelect")) $("docSelect").value = state.currentDocPath;
+        return;
+      }
+    }
+  }
+  const previous = { path: state.currentDocPath, page: state.page };
+  state.pendingPage = null;
   notify("Switching document...", "");
   try {
-    await api("/api/document", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
-      body: JSON.stringify({ path }),
-    });
     state.pageCache = {};
+    clearImageCache();
     state.currentDocPath = path;
     state.page = 0;
-    state.busy = false;
-    await loadDocumentsList();
-    await loadPage(0, true);
+    // loadPage() caches the in-memory document under state.page before it
+    // fetches the next one. Drop the previous PDF first, otherwise its labels
+    // are written into page 0 and restored as if they belonged to the new PDF.
+    state.doc = null;
+    state.dirty = false;
+    state.revision = null;
+    state.undo = [];
+    state.redo = [];
+    state.selectedIds = new Set();
+    state.selectedId = null;
+    const wanted = rememberedPage(path);
+    if (!(await loadPage(wanted, true)) && !(wanted !== 0 && await loadPage(0, true))) {
+      throw new Error(state.lastLoadError || "the PDF could not be opened");
+    }
+    loadDocumentsList();          // badges refresh in the background
   } catch (err) {
-    state.busy = false;
+    // Go back to the drawing this tab had open instead of an empty editor.
+    state.currentDocPath = previous.path;
+    if (previous.path) await loadPage(previous.page, true);
+    if ($("docSelect")) $("docSelect").value = state.currentDocPath;
     notify("Could not switch document: " + (err.message || err), "error");
-    refreshControls();
-  }
-}
-
-async function exportServer() {
-  state.busy = true;
-  refreshControls();
-  notify("Exporting annotations to server...", "");
-  try {
-    const res = await api("/api/server_export", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
-      body: JSON.stringify({}),
-    });
-    notify(`Exported to server: ${res.filename} (${res.total_instances} symbols, ${res.pages_count} pages)`, "saved");
-    alert(`Export complete on server!\n\nPath: ${res.path}\nTotal symbols: ${res.total_instances} (${res.verified_instances} verified)\nPages exported: ${res.pages_count}`);
-  } catch (err) {
-    notify("Server export failed: " + (err.message || err), "error");
-  } finally {
-    state.busy = false;
-    refreshControls();
-  }
-}
-
-async function openServerImportDialog() {
-  const dialog = $("serverImportDialog");
-  const list = $("serverSourceList");
-  if (!dialog || !list) return;
-  list.replaceChildren();
-  $("customServerPath").value = "";
-  dialog.showModal();
-  try {
-    const res = await api("/api/server_sources?page=" + state.page);
-    const sources = res.sources || [];
-    if (!sources.length) {
-      list.textContent = "No standard candidate proposal files found on server. Enter a custom server path below.";
-      return;
-    }
-    for (const src of sources) {
-      const row = document.createElement("div");
-      row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px;background:#121c24;border-radius:4px;";
-      const label = document.createElement("span");
-      label.style.cssText = "font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;";
-      label.textContent = (src.is_recommended ? "★ " : "") + src.name;
-      label.title = src.path;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "ghost";
-      btn.textContent = "Select";
-      btn.addEventListener("click", () => {
-        $("customServerPath").value = src.path;
-      });
-      row.appendChild(label);
-      row.appendChild(btn);
-      list.appendChild(row);
-    }
-  } catch (err) {
-    list.textContent = "Could not list server sources: " + (err.message || err);
-  }
-}
-
-async function confirmServerImport() {
-  const path = $("customServerPath").value.trim();
-  if (!path) {
-    notify("Select or enter a server file path first.", "warning");
-    return;
-  }
-  const dialog = $("serverImportDialog");
-  if (dialog) dialog.close();
-  state.busy = true;
-  refreshControls();
-  notify("Importing from server file...", "");
-  try {
-    const res = await api("/api/server_import?page=" + state.page, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
-      body: JSON.stringify({ path }),
-    });
-    notify(`Imported ${res.imported_count} symbols from server file: ${res.filename}`, "saved");
-    state.busy = false;
-    await loadPage(state.page, true);
-  } catch (err) {
-    state.busy = false;
-    notify("Server import failed: " + (err.message || err), "error");
-    refreshControls();
   }
 }
 
 async function switchSiblingFile(filename) {
   if (!filename || filename === state.jsonFilename) return;
-  if (state.dirty && !window.confirm("Discard unsaved annotations before switching JSON files?")) {
+  if (state.dirty && !(await confirmAction(
+    "Discard unsaved annotations before switching JSON files?",
+    { title: "Discard unsaved annotations", confirmLabel: "Discard", cancelLabel: "Keep editing" }
+  ))) {
     $("fileSwitcher").value = state.jsonFilename;
     return;
   }
@@ -3349,7 +4649,7 @@ async function switchSiblingFile(filename) {
   }
 }
 
-async function savePage() {
+async function saveEntirePdf() {
   if (state.drag) {
     notify("Finish drawing or moving the box before saving.", "warning");
     return false;
@@ -3357,56 +4657,50 @@ async function savePage() {
   flushPendingInputs();
   if (!state.doc || state.busy) return true;
 
-  if (state.doc) {
-    state.pageCache[state.page] = {
-      doc: JSON.parse(JSON.stringify(state.doc)),
-      dirty: Boolean(state.dirty),
-      revision: state.revision,
-      undo: [...state.undo],
-      redo: [...state.redo],
-      selectedIds: new Set(state.selectedIds),
-      selectedId: state.selectedId,
-    };
-  }
+  if (state.doc) cachePage(state.page);
 
   const dirtyPages = [];
   for (const [pStr, c] of Object.entries(state.pageCache)) {
     if (c.dirty) dirtyPages.push(Number(pStr));
   }
-  if (!dirtyPages.includes(state.page) && state.dirty) {
+  if (!dirtyPages.includes(state.page) && (state.dirty || !dirtyPages.length)) {
     dirtyPages.push(state.page);
-  }
-
-  if (!dirtyPages.length) {
-    notify("All pages are already saved.", "saved");
-    return true;
   }
 
   state.busy = true;
   refreshControls();
   let savedCount = 0;
+  let totalSavedSymbols = 0;
+  let conflictPage = null;
   try {
     for (const p of dirtyPages) {
       const cached = state.pageCache[p];
       const docToSave = (p === state.page) ? state.doc : (cached ? cached.doc : state.doc);
       const revToSave = (p === state.page) ? state.revision : (cached ? cached.revision : state.revision);
       const metadata = {
-        source_id: docToSave.source_id || "",
-        project_family_id: docToSave.project_family_id || "",
-        document_id: docToSave.document_id || "",
         verified_no_symbols: docToSave.verified_no_symbols === true,
+        page_complete: docToSave.page_complete === true &&
+          docToSave.instances.every(x => x.review_status === "accepted"),
       };
-      if (docToSave.notes) metadata.notes = docToSave.notes;
-      const result = await api("/api/save?page=" + p, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
-        body: JSON.stringify({
-          revision: revToSave,
-          instances: docToSave.instances,
-          rejected_proposals: docToSave.rejected_proposals || [],
-          metadata,
-        }),
-      });
+      let result;
+      try {
+        result = await api("/api/save?page=" + p + docQuery(), {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
+          body: JSON.stringify({
+            revision: revToSave,
+            instances: docToSave.instances,
+            rejected_proposals: docToSave.rejected_proposals || [],
+            metadata,
+          }),
+        });
+      } catch (error) {
+        // One stale page must not block every other page. Keep going, then
+        // name the conflicting page so it can be reloaded and re-applied.
+        if (error.status !== 409) throw error;
+        conflictPage = p;
+        continue;
+      }
       if (cached) {
         cached.revision = result.revision;
         cached.dirty = false;
@@ -3418,15 +4712,33 @@ async function savePage() {
         if (result.document) state.doc = result.document;
       }
       savedCount++;
+      totalSavedSymbols += (docToSave.instances?.length || 0);
     }
+    if (conflictPage !== null) {
+      state.conflictPage = conflictPage;
+      $("conflictBanner").hidden = false;
+      $("conflictText").textContent =
+        `Page ${conflictPage + 1} changed on disk and was not saved.`;
+      if (conflictPage !== state.page) clearLocalDraft();
+      updateDirtyIndicator();
+      notify(
+        `Saved ${savedCount} page${savedCount === 1 ? "" : "s"} (${totalSavedSymbols} symbols); ` +
+        `page ${conflictPage + 1} changed on disk. Reload that page, then re-apply your edits.`,
+        "warning"
+      );
+      return false;
+    }
+    for (const p of dirtyPages) {
+      if (state.pageCache[p]) {
+        state.pageCache[p].dirty = false;
+      }
+    }
+    state.conflictPage = null;
     savedState();
     refresh();
-    notify(`Saved ${savedCount} page${savedCount > 1 ? "s" : ""} to server.`, "saved");
+    notify(`Saved entire PDF: ${savedCount} page${savedCount > 1 ? "s" : ""} saved (${totalSavedSymbols} symbols).`, "saved");
     return true;
   } catch (error) {
-    if (error.status === 409) {
-      $("conflictBanner").hidden = false;
-    }
     notify("Save failed: " + (error.message || error), "error");
     return false;
   } finally {
@@ -3434,10 +4746,55 @@ async function savePage() {
     refreshControls();
   }
 }
+const savePage = saveEntirePdf;
 
 function wireEvents() {
   if ($("navPdfsBtn")) $("navPdfsBtn").addEventListener("click", openPdfMenu);
   if ($("nextPdfBtn")) $("nextPdfBtn").addEventListener("click", nextDocument);
+  if ($("openDeviceCatalogBtn")) $("openDeviceCatalogBtn").addEventListener("click", openDeviceCatalogModal);
+  if ($("closeDeviceCatalogBtn")) $("closeDeviceCatalogBtn").addEventListener("click", closeDeviceCatalogModal);
+  if ($("deviceCatalogSearch")) {
+    $("deviceCatalogSearch").addEventListener("input", (e) => {
+      state.deviceCatalogQuery = e.target.value;
+      renderInlineDeviceCatalog();
+    });
+    $("deviceCatalogSearch").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const matches = filteredCatalogDevices(state.deviceCatalogCategory, state.deviceCatalogQuery);
+        if (matches.length) applyCatalogDevice(matches[0]);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.deviceCatalogQuery) {
+          e.target.value = "";
+          state.deviceCatalogQuery = "";
+          renderInlineDeviceCatalog();
+        } else {
+          e.target.blur();
+        }
+      }
+    });
+  }
+  if ($("deviceCategorySelect")) {
+    $("deviceCategorySelect").addEventListener("change", (e) => {
+      state.deviceCatalogCategory = e.target.value;
+      renderInlineDeviceCatalog();
+    });
+  }
+  if ($("deviceModalSearch")) {
+    $("deviceModalSearch").addEventListener("input", (e) => {
+      state.deviceModalQuery = e.target.value;
+      renderDeviceCatalogModal();
+    });
+    $("deviceModalSearch").addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeDeviceCatalogModal();
+      }
+    });
+  }
   if ($("closePdfMenuBtn")) $("closePdfMenuBtn").addEventListener("click", closePdfMenu);
   if ($("pdfMenuSearch")) $("pdfMenuSearch").addEventListener("input", (e) => {
     state.pdfMenuQuery = e.target.value;
@@ -3472,27 +4829,35 @@ function wireEvents() {
 
   if ($("snapRefineBtn")) $("snapRefineBtn").addEventListener("click", snapContrastEdgesSelected);
   if ($("snapRefineInspectorBtn")) $("snapRefineInspectorBtn").addEventListener("click", snapContrastEdgesSelected);
+  if ($("snapSensitivity")) $("snapSensitivity").addEventListener("change", (e) => setSnapSensitivity(e.target.value));
 
   if ($("docSelect")) $("docSelect").addEventListener("change", (e) => switchDocument(e.target.value));
-  if ($("serverExportBtn")) $("serverExportBtn").addEventListener("click", exportServer);
-  if ($("serverImportBtn")) $("serverImportBtn").addEventListener("click", openServerImportDialog);
-  if ($("closeServerImportBtn")) $("closeServerImportBtn").addEventListener("click", () => $("serverImportDialog")?.close());
-  if ($("confirmServerImportBtn")) $("confirmServerImportBtn").addEventListener("click", confirmServerImport);
 
-  $("prevPage").addEventListener("click", () => loadPage(state.page - 1));
-  $("nextPage").addEventListener("click", () => loadPage(state.page + 1));
+  $("prevPage").addEventListener("click", () => stepPage(-1));
+  $("nextReviewPage").addEventListener("click", nextReviewPage);
+  $("nextFlaggedPage").addEventListener("click", nextFlaggedPage);
+  $("trainingReady").addEventListener("change", setTrainingReady);
+  $("nextPage").addEventListener("click", () => stepPage(1));
+  $("pageJump").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const wanted = Number.parseInt($("pageJump").value, 10);
+    if (!Number.isInteger(wanted)) { notify("Type a page number.", "warning"); return; }
+    $("pageJump").value = "";
+    $("pageJump").blur();
+    goToPage(wanted - 1);
+  });
   $("fileSwitcher").addEventListener("change", (e) => switchSiblingFile(e.target.value));
   $("selectTool").addEventListener("click", () => setMode("select"));
   $("drawTool").addEventListener("click", () => setMode("draw"));
   $("orientedTool").addEventListener("click", () => setMode("oriented"));
-  $("anchorTool").addEventListener("click", () => setMode("anchor"));
+  $("anchorTool").addEventListener("click", () => { state.activeAnchorName = "auto"; setMode("anchor"); });
   $("snapTool").addEventListener("click", () => setMode("snap"));
   $("panTool").addEventListener("click", () => setMode("pan"));
   $("fit").addEventListener("click", fit);
   $("zoomIn").addEventListener("click", () => zoomAt(elements.canvas.clientWidth / 2, elements.canvas.clientHeight / 2, 1.3));
   $("zoomOut").addEventListener("click", () => zoomAt(elements.canvas.clientWidth / 2, elements.canvas.clientHeight / 2, 1 / 1.3));
   $("toggleLabels").addEventListener("click", () => { state.showLabels = !state.showLabels; refreshControls(); draw(); });
-  $("toggleLoupe").addEventListener("click", () => { state.showLoupe = !state.showLoupe; refreshControls(); draw(); });
   $("toggleWalls").addEventListener("click", () => { state.showWalls = !state.showWalls; refreshControls(); draw(); });
   $("cycleViewFilter").addEventListener("click", () => {
     state.viewFilterIdx = (state.viewFilterIdx + 1) % VIEW_FILTERS.length;
@@ -3503,7 +4868,10 @@ function wireEvents() {
   $("undo").addEventListener("click", undo);
   $("redo").addEventListener("click", redo);
   $("save").addEventListener("click", savePage);
-  $("verifiedNoSymbols").addEventListener("change", (event) => {
+  if ($("evaluatePageBtn")) $("evaluatePageBtn").addEventListener("click", evaluateCurrentPage);
+  if ($("sam3SimilarBtn")) $("sam3SimilarBtn").addEventListener("click", findSimilarSam3);
+  if ($("evalConfidence")) $("evalConfidence").addEventListener("change", () => { state.evalConfidenceManual = true; });
+  $("verifiedNoSymbols").addEventListener("change", async (event) => {
     if (!state.doc || state.busy) return;
     const value = event.target.checked;
     if (value && state.doc.instances.length) {
@@ -3511,7 +4879,10 @@ function wireEvents() {
       notify("Reject or remove every active proposal before marking this page symbol-free.", "warning");
       return;
     }
-    if (value && !window.confirm("Have you reviewed the ENTIRE page and confirmed there are no target symbols? This creates negative training labels.")) {
+    if (value && !(await confirmAction(
+      "Have you reviewed the ENTIRE page and confirmed there are no target symbols? This creates negative training labels.",
+      { title: "Mark page symbol-free", confirmLabel: "Yes, no symbols on this page" }
+    ))) {
       event.target.checked = false;
       return;
     }
@@ -3520,7 +4891,18 @@ function wireEvents() {
     editState();
     refresh();
   });
-  $("reloadFromDisk").addEventListener("click", () => loadPage(state.page, true));
+  $("reloadFromDisk").addEventListener("click", async () => {
+    const target = Number.isInteger(state.conflictPage) ? state.conflictPage : state.page;
+    state.conflictPage = null;
+    $("conflictBanner").hidden = true;
+    await loadPage(target, true);
+  });
+  $("confirmOkBtn").addEventListener("click", () => settleConfirm(true));
+  $("confirmCancelBtn").addEventListener("click", () => settleConfirm(false));
+  $("confirmDialog").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    settleConfirm(false);
+  });
   $("restoreDraftBtn").addEventListener("click", async () => {
     try {
       const parsed = JSON.parse(window.localStorage?.getItem(draftStorageKey()) || "null");
@@ -3530,7 +4912,7 @@ function wireEvents() {
         return;
       }
       const source = { page: state.page, revision: state.revision, jsonPath: state.jsonPath };
-      await api("/api/validate?page=" + source.page, {
+      await api("/api/validate?page=" + source.page + docQuery(), {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Labeler-Token": state.token },
         body: JSON.stringify({
@@ -3556,9 +4938,6 @@ function wireEvents() {
     }
   });
   $("dismissDraftBtn").addEventListener("click", clearLocalDraft);
-  $("importJsonBtn").addEventListener("click", () => $("importJsonFile").click());
-  $("importJsonFile").addEventListener("change", (e) => importJsonFromFile(e.target.files?.[0]));
-  $("downloadJsonBtn").addEventListener("click", downloadJsonBackup);
 
   $("search").addEventListener("input", refreshList);
   $("filter").addEventListener("change", () => { refreshList(); draw(); });
@@ -3569,24 +4948,8 @@ function wireEvents() {
   $("duplicate").addEventListener("click", duplicateSelected);
   $("delete").addEventListener("click", deleteSelected);
 
-  for (const btn of document.querySelectorAll(".quick-family")) {
-    btn.addEventListener("click", () => applyQuickFamily(btn.dataset.family));
-  }
-  for (const id of ["instanceIdInput", "family", "variant", "x0", "y0", "x1", "y1", "occluded", "truncated"]) {
-    $(id).addEventListener("change", updateSelectedFields);
-  }
-  $("family").addEventListener("input", () => {
-    const fam = $("family").value.trim();
-    $("disciplineBadge").textContent = disciplineFor(fam);
-    updateVariantDatalist(fam);
-    if (chosen() && fam !== chosen().symbol_family) editState();
-  });
-  for (const id of ["instanceIdInput", "variant", "x0", "y0", "x1", "y1", "angle", "rotW", "rotH"]) {
-    $(id).addEventListener("input", () => { if (chosen()) editState(); });
-  }
+  for (const id of ["occluded", "truncated"]) $(id).addEventListener("change", updateSelectedFields);
   $("angle").addEventListener("change", updateAngle);
-  $("rotW").addEventListener("change", updateOrientedDims);
-  $("rotH").addEventListener("change", updateOrientedDims);
   for (const btn of document.querySelectorAll(".rot-step")) {
     btn.addEventListener("click", () => {
       const item = chosen();
@@ -3610,34 +4973,31 @@ function wireEvents() {
     if (e.key === "Enter") { e.preventDefault(); addCustomDeviceAttribute(); }
   });
 
-  $("placeCircleCenter").addEventListener("click", () => { state.activeAnchorName = "circle_center"; setMode("anchor"); });
-  $("placeVisualCenter").addEventListener("click", () => { state.activeAnchorName = "visual_center"; setMode("anchor"); });
-  $("placeWallAttach").addEventListener("click", () => { state.activeAnchorName = "wall_attachment"; setMode("anchor"); });
-  $("autoCenterAnchor").addEventListener("click", autoPlaceCenterAnchor);
-  $("placeCustomAnchor").addEventListener("click", () => {
-    const name = $("customAnchorName").value.trim();
-    if (!name) { notify("Enter a custom anchor name first.", "warning"); return; }
-    state.activeAnchorName = name;
-    $("customAnchorName").value = "";
-    setMode("anchor");
+  $("anchorAllBoxes").addEventListener("click", anchorAllBoxes);
+  $("placeAutoAnchor").addEventListener("click", () => { state.activeAnchorName = "auto"; setMode("anchor"); });
+  $("helpBtn").addEventListener("click", () => notify($("helpBtn").title, ""));
+  $("pageComplete").addEventListener("change", async (event) => {
+    if (!state.doc || state.busy) return;
+    const value = event.target.checked;
+    const pending = state.doc.instances.filter(x => x.review_status !== "accepted").length;
+    if (value && pending) {
+      event.target.checked = false;
+      notify(`Verify or remove the ${pending} pending box${pending > 1 ? "es" : ""} first.`, "warning");
+      return;
+    }
+    if (value && !(await confirmAction(
+      "Is EVERY electrical symbol on this page boxed and verified? The page will be used to test the model " +
+      "and anything unboxed will count as background.",
+      { title: "Page fully labeled", confirmLabel: "Yes, every symbol is labeled" }
+    ))) {
+      event.target.checked = false;
+      return;
+    }
+    remember();
+    state.doc.page_complete = value;
+    editState();
+    refresh();
   });
-  $("drawSnapVec").addEventListener("click", () => setMode("snap"));
-  $("autoSnapFromAngle").addEventListener("click", autoSnapFromBoxAngle);
-  $("autoSnapFromWallAnchor").addEventListener("click", autoSnapFromWallAnchor);
-  $("flipSnapVec").addEventListener("click", () => rotateSnapVector(180));
-  $("perpSnapVec").addEventListener("click", () => rotateSnapVector(90));
-  $("alignBoxToVec").addEventListener("click", alignBoxToSnapVector);
-  $("testWallSnap").addEventListener("click", runWallSnapPreview);
-  $("clearSnapVec").addEventListener("click", () => {
-    state.snapPreview = null;
-    modifySelection(x => { delete x.snap_vector; });
-  });
-
-  for (const id of ["metaSourceId", "metaProjectFamilyId", "metaDocumentId", "metaNotes"]) {
-    $(id).addEventListener("change", updateSheetMetadata);
-    $(id).addEventListener("input", () => { if (state.doc) editState(); });
-  }
-
   elements.canvas.addEventListener("pointerdown", pointerDown);
   elements.canvas.addEventListener("pointermove", pointerMove);
   elements.canvas.addEventListener("pointerup", pointerUp);
@@ -3654,12 +5014,17 @@ function wireEvents() {
   new ResizeObserver(draw).observe(elements.viewport);
 
   window.addEventListener("beforeunload", e => {
-    if (state.dirty) { e.preventDefault(); e.returnValue = ""; }
+    if (isAnyPageDirty()) { e.preventDefault(); e.returnValue = ""; }
   });
   window.addEventListener("keyup", event => {
     if (event.code === "Space") state.space = false;
   });
   window.addEventListener("keydown", event => {
+    if (event.key === "Escape" && $("deviceCatalogModal") && !$("deviceCatalogModal").hidden) {
+      event.preventDefault();
+      closeDeviceCatalogModal();
+      return;
+    }
     const form = event.target.matches?.("input,textarea,select,[contenteditable]");
     if (event.key.toLowerCase() === "s" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
@@ -3681,8 +5046,18 @@ function wireEvents() {
       event.preventDefault(); pasteAtCursor(); return;
     }
     if (event.code === "Space") { event.preventDefault(); state.space = true; return; }
-    if (event.repeat || state.busy) return;
+    if (event.repeat) return;
     const key = event.key.toLowerCase();
+    // Page keys work while a page loads: the request is queued (goToPage).
+    if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (key === "[") { stepPage(-1); return; }
+      if (key === "]") { stepPage(1); return; }
+      if (key === "home") { event.preventDefault(); goToPage(0); return; }
+      if (key === "n" && event.shiftKey) { nextReviewPage(); return; }
+      if (key === "f" && event.shiftKey) { nextFlaggedPage(); return; }
+      if (key === "end") { event.preventDefault(); goToPage(state.pageCount - 1); return; }
+    }
+    if (state.busy) return;
     if (key === "escape") {
       cancelDrag();
       setMode("select");
@@ -3697,7 +5072,7 @@ function wireEvents() {
       }
       return;
     }
-    if (!event.shiftKey && /^[1-6]$/.test(key)) {
+    if (!event.shiftKey && /^[1-9]$/.test(key)) {
       applyQuickFamily(QUICK_FAMILIES[Number(key) - 1]);
       return;
     }
@@ -3710,8 +5085,19 @@ function wireEvents() {
     else if (key === "o") setMode("oriented");
     else if (key === "v") setMode("select");
     else if (key === "h" || key === "p") setMode("pan");
-    else if (key === "k") setMode("anchor");
-    else if (key === "g") snapContrastEdgesSelected();
+    else if (key === "k") { state.activeAnchorName = "auto"; setMode("anchor"); }
+    else if (key === "c") {
+      if ($("deviceCatalogModal")?.hidden) openDeviceCatalogModal();
+      else closeDeviceCatalogModal();
+    }
+    else if (key === "g") {
+      if (event.shiftKey) {
+        event.preventDefault();
+        cycleSnapSensitivity();
+      } else {
+        snapContrastEdgesSelected();
+      }
+    }
     else if (key === "m") { state.showLoupe = !state.showLoupe; refreshControls(); draw(); }
     else if (key === "i") { state.viewFilterIdx = (state.viewFilterIdx + 1) % VIEW_FILTERS.length; refreshControls(); draw(); }
     else if (key === "a") verifySelected();
@@ -3720,8 +5106,6 @@ function wireEvents() {
     else if (key === "n") nextPending();
     else if (key === "l") { state.showLabels = !state.showLabels; refreshControls(); draw(); }
     else if (key === "delete" || key === "backspace") deleteSelected();
-    else if (key === "[") loadPage(state.page - 1);
-    else if (key === "]") loadPage(state.page + 1);
     else if (key === "0") fit();
     else if (key === "+" || key === "=") zoomAt(elements.canvas.clientWidth / 2, elements.canvas.clientHeight / 2, 1.3);
     else if (key === "-") zoomAt(elements.canvas.clientWidth / 2, elements.canvas.clientHeight / 2, 1 / 1.3);
@@ -3733,10 +5117,33 @@ async function init() {
   try {
     const response = await api("/api/session");
     state.token = response.token;
+    state.detectorInfo = response.detector || null;
+    state.sam3Info = response.sam3 || null;
+    applyRecommendedEvalConfidence(state.detectorInfo);
+    state.modeKind = response.mode || state.modeKind;
     state.currentDocName = response.current_doc_name || "";
     state.currentDocPath = response.current_doc_path || "";
-    await loadDocumentsList();
-    await loadPage(response.initial_page, true);
+    state.deviceCatalog = response.device_catalog || state.deviceCatalog;
+    populateDeviceCategorySelect();
+    updateActiveDevicePill();
+    renderInlineDeviceCatalog();
+    // Return to the PDF and page this browser had open. The server's start
+    // page is the fallback when nothing is remembered or it no longer opens.
+    const serverDoc = state.currentDocPath;
+    const nav = readNav();
+    let restored = false;
+    if (state.modeKind === "pdf" && nav.last && nav.last !== serverDoc) {
+      state.currentDocPath = nav.last;
+      const wanted = rememberedPage(nav.last);
+      restored = (await loadPage(wanted, true)) || (wanted !== 0 && await loadPage(0, true));
+      if (!restored) state.currentDocPath = serverDoc;
+    } else if (state.modeKind === "pdf" && nav.last === serverDoc && serverDoc) {
+      const wanted = rememberedPage(serverDoc);
+      restored = (await loadPage(wanted, true)) || (wanted !== 0 && await loadPage(0, true));
+    }
+    const docsReady = loadDocumentsList();
+    if (!restored) await loadPage(response.initial_page, true);
+    await docsReady;
   } catch (error) {
     notify("Could not start editor: " + (error.message || error), "error");
   }

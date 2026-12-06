@@ -10,6 +10,8 @@ import android.net.Uri
 import android.util.LruCache
 import android.util.Xml
 import androidx.core.graphics.PathParser
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -24,10 +26,15 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserException
 import java.io.File
 import java.io.IOException
 import java.io.StringReader
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.min
 
 data class PlanSymbol(val id: String, val name: String, val svg: String)
@@ -41,52 +48,102 @@ data class SymbolLibraryMeta(
     val isEmpty: Boolean get() = sets.isEmpty() && favorites.isEmpty() && recents.isEmpty()
 }
 
-/** Stores SVGs independently of projects. A placed symbol carries its own SVG. */
+/** Stores SVGs independently of projects. A drawing keeps a copy of each one placed on it (PlanDrawing.customSymbols). */
 class PlanSymbols internal constructor(
     private val directory: File,
     private val context: Context? = null,
     private val validateSvg: (String) -> Unit = { parseSvg(it) },
+    private val writeFile: (File, String, ByteArray) -> Unit = { target, prefix, payload ->
+        AtomicFiles.write(target, payload, prefix)
+    },
 ) {
     constructor(context: Context) : this(File(context.filesDir, "plan-symbols"), context.applicationContext)
+
+    private val metaQueue: SerializedQueue = metaQueueFor(directory)
+
+    internal fun cleanupOrphanedTemps(olderThanMs: Long = Long.MAX_VALUE): Int =
+        cleanupOrphanedTemps(directory, olderThanMs)
 
     fun list(): List<PlanSymbol> = directory.listFiles().orEmpty().mapNotNull { file ->
         if (!file.isFile || file.extension != "json") return@mapNotNull null
         val id = file.nameWithoutExtension
         if (!isValidUuid(id)) return@mapNotNull null
-        runCatching {
+        try {
             val raw = file.inputStream().use { it.readBounded(MAX_SVG_BYTES * 2).decodeToString() }
             val data = Json.parseToJsonElement(raw) as? JsonObject ?: return@mapNotNull null
             val name = data["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val svg = data["svg"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             PlanSymbol(id, name, svg)
-        }.getOrNull()
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
     }.sortedBy { it.name.lowercase() }
 
-    fun readMeta(): SymbolLibraryMeta {
-        val file = File(directory, META_FILE_NAME)
-        if (!file.isFile) return SymbolLibraryMeta()
-        return runCatching {
-            val raw = file.inputStream().use { it.readBounded(MAX_SVG_BYTES).decodeToString() }
-            decodeMeta(Json.parseToJsonElement(raw))
-        }.getOrDefault(SymbolLibraryMeta())
-    }
+    fun readMeta(): SymbolLibraryMeta = metaQueue.enqueueSync { readMetaUnlocked() }
 
     fun writeMeta(meta: SymbolLibraryMeta) {
-        val clean = sanitizeMeta(meta)
+        metaQueue.enqueueSync { writeMetaUnlocked(meta) }
+    }
+
+    fun enqueueMetaUpdate(
+        transform: (SymbolLibraryMeta) -> SymbolLibraryMeta,
+    ): Deferred<SymbolLibraryMeta> = metaQueue.enqueueAsync {
+        val current = readMetaUnlocked()
+        writeMetaUnlocked(transform(current))
+    }
+
+    private fun readMetaUnlocked(): SymbolLibraryMeta {
+        val file = File(directory, META_FILE_NAME)
+        if (!file.isFile) return SymbolLibraryMeta()
+        return try {
+            val raw = file.inputStream().use { it.readBounded(MAX_META_BYTES).decodeToString() }
+            decodeMeta(Json.parseToJsonElement(raw))
+        } catch (_: IOException) {
+            SymbolLibraryMeta()
+        } catch (_: IllegalArgumentException) {
+            SymbolLibraryMeta()
+        }
+    }
+
+    private fun encodeMetaPayload(meta: SymbolLibraryMeta): ByteArray {
+        val payload = encodeMeta(meta).toString().encodeToByteArray()
+        if (payload.size > MAX_META_BYTES) {
+            throw IOException("Symbol settings exceed the supported size limit.")
+        }
+        return payload
+    }
+
+    private fun writeMetaPayloadUnlocked(payload: ByteArray) {
+        if (payload.size > MAX_META_BYTES) {
+            throw IOException("Symbol settings exceed the supported size limit.")
+        }
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
             throw IOException("Couldn't save symbol settings.")
         }
         val target = File(directory, META_FILE_NAME)
-        val payload = encodeMeta(clean).toString().encodeToByteArray()
         atomicWrite(target, "sym-meta-", payload)
+    }
+
+    private fun writeMetaUnlocked(meta: SymbolLibraryMeta): SymbolLibraryMeta {
+        val clean = sanitizeMeta(meta)
+        val payload = encodeMetaPayload(clean)
+        writeMetaPayloadUnlocked(payload)
+        return clean
     }
 
     suspend fun import(uri: Uri): PlanSymbol = withContext(Dispatchers.IO) {
         val appContext = requireNotNull(context) { "Context is required to import from a Uri." }
         val input = appContext.contentResolver.openInputStream(uri) ?: throw IOException("Couldn't open the SVG.")
         val svg = input.use { it.readBounded(MAX_SVG_BYTES).decodeToString().removePrefix("\uFEFF") }
-        val valid = runCatching { validateSvg(svg) }
-        if (valid.isFailure) throw IOException(valid.exceptionOrNull()?.message ?: "Couldn't read this SVG.")
+        try {
+            validateSvg(svg)
+        } catch (error: IllegalArgumentException) {
+            throw IOException(error.message ?: "Couldn't read this SVG.", error)
+        } catch (error: XmlPullParserException) {
+            throw IOException(error.message ?: "Couldn't read this SVG.", error)
+        }
         val symbol = PlanSymbol(UUID.randomUUID().toString(), displayName(appContext, uri, "Symbol.svg"), svg)
         writeSymbol(symbol)
         symbol
@@ -94,16 +151,18 @@ class PlanSymbols internal constructor(
 
     fun remove(id: String) {
         if (isValidUuid(id)) {
-            File(directory, "$id.json").delete()
-            if (File(directory, META_FILE_NAME).isFile) {
-                val meta = readMeta()
-                val updatedSets = meta.sets.mapValues { (_, ids) -> ids.filterNot { it == id } }
-                val updated = meta.copy(
-                    sets = updatedSets,
-                    favorites = meta.favorites - id,
-                    recents = meta.recents.filterNot { it == id },
-                )
-                if (updated != meta) writeMeta(updated)
+            AtomicFiles.delete(File(directory, "$id.json"))
+            metaQueue.enqueueSync {
+                if (File(directory, META_FILE_NAME).isFile) {
+                    val meta = readMetaUnlocked()
+                    val updatedSets = meta.sets.mapValues { (_, ids) -> ids.filterNot { it == id } }
+                    val updated = meta.copy(
+                        sets = updatedSets,
+                        favorites = meta.favorites - id,
+                        recents = meta.recents.filterNot { it == id },
+                    )
+                    if (updated != meta) writeMetaUnlocked(updated)
+                }
             }
         }
     }
@@ -137,8 +196,13 @@ class PlanSymbols internal constructor(
                 else -> throw IllegalArgumentException("Unsupported symbols backup format.")
             }
             val importedMeta = (data as? JsonObject)?.get("meta")?.let {
-                runCatching { decodeMeta(it) }.getOrNull()
+                try {
+                    decodeMeta(it)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
             }
+            val validatedMetaPayload = importedMeta?.let(::encodeMetaPayload)
             val validated = mutableListOf<PlanSymbol>()
             for (item in array) {
                 val obj = item as? JsonObject ?: continue
@@ -147,33 +211,47 @@ class PlanSymbols internal constructor(
                 val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.take(240)?.ifBlank { null } ?: continue
                 val svg = obj["svg"]?.jsonPrimitive?.contentOrNull?.removePrefix("\uFEFF") ?: continue
                 if (svg.isBlank() || svg.encodeToByteArray().size > MAX_SVG_BYTES) continue
-                if (runCatching { validateSvg(svg) }.isFailure) continue
+                try {
+                    validateSvg(svg)
+                } catch (_: IllegalArgumentException) {
+                    continue
+                } catch (_: XmlPullParserException) {
+                    continue
+                }
                 validated += PlanSymbol(id, name, svg)
             }
-            if (replace) {
-                directory.listFiles().orEmpty()
-                    .filter { it.isFile && it.extension == "json" && isValidUuid(it.nameWithoutExtension) }
-                    .forEach { it.delete() }
-                if (importedMeta != null) writeMeta(importedMeta)
-                else File(directory, META_FILE_NAME).delete()
-            } else if (importedMeta != null && !importedMeta.isEmpty) {
-                val existing = readMeta()
-                val mergedSets = LinkedHashMap<String, List<String>>().apply {
-                    putAll(existing.sets)
-                    for ((name, ids) in importedMeta.sets) {
-                        this[name] = (this[name].orEmpty() + ids).distinct()
-                    }
-                }
-                writeMeta(
-                    SymbolLibraryMeta(
-                        sets = mergedSets,
-                        favorites = existing.favorites + importedMeta.favorites,
-                        recents = (importedMeta.recents + existing.recents).distinct(),
-                    ),
-                )
-            }
+            // Write incoming symbols before removing stale ones so an aborted restore never leaves an empty library.
             for (symbol in validated) {
                 writeSymbol(symbol)
+            }
+            if (replace) {
+                val keepIds = validated.mapTo(mutableSetOf()) { it.id }
+                var deletedAny = false
+                directory.listFiles().orEmpty()
+                    .filter { it.isFile && it.extension == "json" && isValidUuid(it.nameWithoutExtension) && it.nameWithoutExtension !in keepIds }
+                    .forEach { if (it.delete()) deletedAny = true }
+                if (deletedAny) AtomicFiles.syncDirectory(directory)
+                metaQueue.enqueueSync {
+                    if (validatedMetaPayload != null) writeMetaPayloadUnlocked(validatedMetaPayload)
+                    else AtomicFiles.delete(File(directory, META_FILE_NAME))
+                }
+            } else if (importedMeta != null && !importedMeta.isEmpty) {
+                metaQueue.enqueueSync {
+                    val existing = readMetaUnlocked()
+                    val mergedSets = LinkedHashMap<String, List<String>>().apply {
+                        putAll(existing.sets)
+                        for ((name, ids) in importedMeta.sets) {
+                            this[name] = (this[name].orEmpty() + ids).distinct()
+                        }
+                    }
+                    writeMetaUnlocked(
+                        SymbolLibraryMeta(
+                            sets = mergedSets,
+                            favorites = existing.favorites + importedMeta.favorites,
+                            recents = (importedMeta.recents + existing.recents).distinct(),
+                        ),
+                    )
+                }
             }
         }
     }
@@ -192,24 +270,15 @@ class PlanSymbols internal constructor(
         atomicWrite(target, "sym-", payload)
     }
 
-    private fun atomicWrite(target: File, prefix: String, payload: ByteArray) {
-        val temp = File.createTempFile(prefix, ".tmp", directory)
-        try {
-            temp.outputStream().use { it.write(payload) }
-            if (!temp.renameTo(target)) {
-                target.delete()
-                if (!temp.renameTo(target)) {
-                    throw IOException("Couldn't save the symbol.")
-                }
-            }
-        } catch (error: Exception) {
-            temp.delete()
-            throw error
-        }
-    }
+    private fun atomicWrite(target: File, prefix: String, payload: ByteArray) =
+        writeFile(target, prefix, payload)
 
     private fun isValidUuid(id: String): Boolean =
-        runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)
+        try {
+            UUID.fromString(id).toString() == id
+        } catch (_: IllegalArgumentException) {
+            false
+        }
 
     private fun isValidSymbolId(id: String): Boolean =
         id.isNotBlank() && id.length <= 120 && '/' !in id && '\\' !in id &&
@@ -254,6 +323,151 @@ class PlanSymbols internal constructor(
         private const val MAX_SETS = 50
         private const val MAX_IDS_PER_SET = 200
         private const val MAX_RECENTS = 24
+        internal const val MAX_META_BYTES = 1024 * 1024
+
+        private val metaQueues = ConcurrentHashMap<File, SerializedQueue>()
+
+        private fun directoryKey(directory: File): File =
+            try {
+                directory.canonicalFile
+            } catch (_: IOException) {
+                directory.absoluteFile
+            }
+
+        private fun metaQueueFor(directory: File): SerializedQueue =
+            metaQueues.computeIfAbsent(directoryKey(directory)) {
+                SerializedQueue { block -> Dispatchers.IO.dispatch(EmptyCoroutineContext, Runnable(block)) }
+            }
+
+        fun clearSvgCache() {
+            svgCache.evictAll()
+        }
+
+        internal fun cleanupOrphanedTemps(directory: File, olderThanMs: Long = Long.MAX_VALUE): Int {
+            if (!directory.isDirectory) return 0
+            var deleted = 0
+            directory.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }.orEmpty().forEach { entry ->
+                if (entry.lastModified() < olderThanMs && entry.delete()) deleted++
+            }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
+            return deleted
+        }
+    }
+}
+
+private class SerializedQueue(private val dispatch: (() -> Unit) -> Unit) {
+    private val lock = Any()
+    private val pending = ArrayDeque<() -> Unit>()
+    private var running = false
+    private val activeThread = AtomicReference<Thread?>(null)
+
+    fun submit(task: () -> Unit) {
+        val start = synchronized(lock) {
+            pending.addLast(task)
+            if (running) {
+                false
+            } else {
+                running = true
+                true
+            }
+        }
+        if (start) {
+            try {
+                dispatch(::drain)
+            } catch (error: Throwable) {
+                synchronized(lock) {
+                    pending.remove(task)
+                    running = false
+                }
+                throw error
+            }
+        }
+    }
+
+    fun <T> enqueueAsync(action: () -> T): Deferred<T> {
+        val result = CompletableDeferred<T>()
+        try {
+            submit {
+                try {
+                    result.complete(action())
+                } catch (error: Throwable) {
+                    result.completeExceptionally(error)
+                }
+            }
+        } catch (error: Throwable) {
+            result.completeExceptionally(error)
+        }
+        return result
+    }
+
+    fun <T> enqueueSync(action: () -> T): T {
+        check(activeThread.get() != Thread.currentThread()) { "Re-entrant metadata access is not supported." }
+        val latch = CountDownLatch(1)
+        val value = AtomicReference<T?>()
+        val failure = AtomicReference<Throwable?>()
+        submit {
+            try {
+                value.set(action())
+            } catch (error: Throwable) {
+                failure.set(error)
+            } finally {
+                latch.countDown()
+            }
+        }
+        var interrupted = false
+        while (true) {
+            try {
+                latch.await()
+                break
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+        failure.get()?.let { throw it }
+        @Suppress("UNCHECKED_CAST")
+        return value.get() as T
+    }
+
+    private fun drain() {
+        var completedNormally = false
+        try {
+            while (true) {
+                val next = synchronized(lock) {
+                    if (pending.isEmpty()) {
+                        running = false
+                        completedNormally = true
+                        null
+                    } else {
+                        pending.removeFirst()
+                    }
+                } ?: return
+                activeThread.set(Thread.currentThread())
+                try {
+                    next()
+                } finally {
+                    activeThread.set(null)
+                }
+            }
+        } finally {
+            if (!completedNormally) {
+                val shouldRedispatch = synchronized(lock) {
+                    if (pending.isEmpty()) {
+                        running = false
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (shouldRedispatch) {
+                    try {
+                        dispatch(::drain)
+                    } catch (_: Throwable) {
+                        synchronized(lock) { running = false }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -262,8 +476,15 @@ private val svgCache = LruCache<String, SvgDrawing>(12)
 
 /** Draws a restricted SVG using paths and paint. Imported files never run in a WebView. */
 fun drawPlanSymbol(canvas: Canvas, svg: String, left: Float, top: Float, right: Float, bottom: Float): Boolean {
-    val drawing = svgCache.get(svg) ?: runCatching { parseSvg(svg) }.getOrNull()?.also { svgCache.put(svg, it) }
-        ?: return false
+    val drawing = svgCache.get(svg) ?: try {
+        parseSvg(svg).also { svgCache.put(svg, it) }
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: XmlPullParserException) {
+        null
+    } catch (_: IOException) {
+        null
+    } ?: return false
     val scale = min((right - left) / drawing.width, (bottom - top) / drawing.height)
     if (!scale.isFinite() || scale <= 0f) return false
     val saved = canvas.save()
@@ -394,8 +615,10 @@ private fun paintColor(value: String): Int? {
     val expanded = if (value.startsWith('#') && value.length == 4) {
         "#" + value.drop(1).map { "$it$it" }.joinToString("")
     } else value
-    return runCatching { Color.parseColor(expanded) }.getOrElse {
-        throw IllegalArgumentException("Unsupported SVG paint '${value.take(40)}'. Use solid colors.")
+    return try {
+        Color.parseColor(expanded)
+    } catch (error: IllegalArgumentException) {
+        throw IllegalArgumentException("Unsupported SVG paint '${value.take(40)}'. Use solid colors.", error)
     }
 }
 
@@ -419,7 +642,11 @@ private fun Map<String, String>.path(name: String): Path {
     if (name == "path") {
         val data = requireNotNull(attrs["d"]) { "SVG <path> is missing its d attribute." }
         require(data.length <= 64_000 && numbersInPath(data)) { "This SVG path is invalid or too complex." }
-        return PathParser.createPathFromPathData(data)
+        return try {
+            PathParser.createPathFromPathData(data)
+        } catch (error: RuntimeException) {
+            throw IllegalArgumentException("This SVG path is invalid.", error)
+        }
     }
     return Path().apply {
         when (name) {

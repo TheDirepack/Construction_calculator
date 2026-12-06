@@ -23,7 +23,20 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.thedirepack.constructioncalc.core.ui.R as CoreR
 import com.thedirepack.constructioncalc.core.data.PlanSymbols
-import com.thedirepack.constructioncalc.core.data.PlanSymbol
+import com.thedirepack.constructioncalc.core.model.DeviceCatalog
+import com.thedirepack.constructioncalc.core.model.PlanReviewState
+import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectorStatus
+import com.thedirepack.constructioncalc.feature.drawings.recognition.PdfTileSource
+import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionProgress
+import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionStats
+import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionTarget
+import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolDetectors
+import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolRecognizer
+import com.thedirepack.constructioncalc.feature.drawings.recognition.runRecognition
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.text.style.TextOverflow
+import kotlinx.coroutines.Job
 import com.thedirepack.constructioncalc.core.model.newId
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,14 +47,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -49,7 +65,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -60,7 +75,9 @@ import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.PlanExportCrop
 import com.thedirepack.constructioncalc.core.data.PlanExports
 import com.thedirepack.constructioncalc.core.data.PlanFiles
+import com.thedirepack.constructioncalc.core.data.PlanSheetExportMode
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
+import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.math.Rational
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PathSegment
@@ -90,27 +107,18 @@ import com.thedirepack.constructioncalc.feature.drawings.domain.PlanRoute
 import com.thedirepack.constructioncalc.feature.drawings.domain.RouteSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import kotlin.math.roundToInt
 
 /** A route ready for a run: where it was traced and its plan length, for the run's link back. */
 internal data class TracedRoute(val page: Int, val points: List<PlanPoint>, val horizontalInches: Double, val circuitTag: String)
-
-/** Saves the page and tool across configuration changes; a half-done operation is dropped. */
-private val SessionSaver = Saver<EditorSession, List<Any>>(
-    save = { listOf(it.page, it.mode.name) },
-    restore = { saved ->
-        EditorSession(
-            page = (saved[0] as Int).coerceAtLeast(0),
-            mode = DrawingMode.entries.firstOrNull { it.name == saved[1] } ?: DrawingMode.Adjust,
-        )
-    },
-)
 
 @Composable
 internal fun DrawingEditor(
@@ -129,21 +137,21 @@ internal fun DrawingEditor(
     returnLabel: String? = null,
     onReturnToSheet: (() -> Unit)? = null,
     onJumpToSheet: (targetDrawingId: String, targetPage: Int, fromPage: Int) -> Unit = { _, _, _ -> },
+    /** Changes another drawing of the project (symbol recognition over all drawings). */
+    onChangeDrawing: (drawingId: String, (PlanDrawing) -> PlanDrawing) -> Unit = { _, _ -> },
+    fileFor: (PlanDrawing) -> File = { file },
 ) {
     val context = LocalContext.current
     val settings = rememberAppSettings()
     val (prefs, prefsStore) = rememberDrawingsPrefs()
     val lineStore = remember(context) { PlanLineStore(context.applicationContext) }
     val scope = rememberCoroutineScope()
-    val pageCount by produceState<Int?>(null, file) {
-        value = try {
-            withContext(Dispatchers.IO) { pdfPageCount(file) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            0
-        }
+    var pageCountRetry by remember(file) { mutableStateOf(0) }
+    val pageCountResult by produceState<PageCountResult?>(null, file, pageCountRetry) {
+        value = null
+        value = probePdfPageCount(file)
     }
+    val pageCount = (pageCountResult as? PageCountResult.Loaded)?.count
     val focusRoute = drawing.routes.firstOrNull { it.id == focusRouteId }
     val views = remember(context) { context.getSharedPreferences("drawing-views", 0) }
     var rotation by rememberSaveable(drawing.id) { mutableStateOf(views.getInt("${drawing.id}/rotation", 0)) }
@@ -152,11 +160,23 @@ internal fun DrawingEditor(
     var selectedVertex by remember(drawing.id) { mutableStateOf<Int?>(null) }
     var selectedEdge by remember(drawing.id) { mutableStateOf<Int?>(null) }
     var selectedMeasurementId by remember(drawing.id) { mutableStateOf<String?>(null) }
-    var symbol by remember(drawing.id) { mutableStateOf<PlanSymbol?>(null) }
+    var symbol by remember(drawing.id) { mutableStateOf<SymbolChoice?>(null) }
+    var symbolSize by remember(drawing.id) {
+        mutableStateOf(views.getFloat("${drawing.id}/symbolSize", PlanSymbolPlacement.DEFAULT_SIZE.toFloat()).toDouble())
+    }
+    var symbolRotation by remember(drawing.id) { mutableStateOf(0.0) }
+    var reclassifying by remember(drawing.id) { mutableStateOf<String?>(null) }
+    var recognizeOpen by remember(drawing.id) { mutableStateOf(false) }
+    var reviewOpen by remember(drawing.id) { mutableStateOf(false) }
+    var recognition by remember(drawing.id) { mutableStateOf<RecognitionProgress?>(null) }
+    var recognitionJob by remember(drawing.id) { mutableStateOf<Job?>(null) }
+    val detector = remember(context) { SymbolDetectors.installed(context.applicationContext) }
     LaunchedEffect(drawing.id) {
+        // Read the catalog off the main thread before anything draws or counts symbols.
+        val catalog = withContext(Dispatchers.IO) { runCatching { DeviceCatalog.bundled }.getOrNull() } ?: return@LaunchedEffect
         val id = views.getString("${drawing.id}/symbol", null) ?: return@LaunchedEffect
-        val saved = starterSymbols.firstOrNull { it.id == id } ?: withContext(Dispatchers.IO) {
-            PlanSymbols(context.applicationContext).list().firstOrNull { it.id == id }
+        val saved = catalog.find(id)?.let(SymbolChoice::Device) ?: withContext(Dispatchers.IO) {
+            resolveSymbolChoice(id, catalog, PlanSymbols(context.applicationContext).list())
         }
         if (symbol == null) symbol = saved
     }
@@ -172,12 +192,16 @@ internal fun DrawingEditor(
     val styleStore = remember(views) { MarkupStyleStore(views) }
     var styleVersion by remember { mutableStateOf(0) }
     var settingsOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var customizeToolbarOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var toolbarCollapsed by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var sheetsOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
     val sheetBrowserState = rememberSaveableStateHolder()
     var routeFinished by remember(drawing.id) { mutableStateOf(false) }
     var highlightsVisible by rememberSaveable(drawing.id) { mutableStateOf(true) }
     var editText by remember(drawing.id) { mutableStateOf(false) }
-    var calibrationDraft by remember(drawing.id) { mutableStateOf<List<StagedCalibrationRef>?>(null) }
+    var calibrationDraft by rememberSaveable(drawing.id, stateSaver = CalibrationDraftSaver) {
+        mutableStateOf<List<StagedCalibrationRef>?>(null)
+    }
     val sheetStore = remember(views, drawing.id, drawing.sha256) {
         SheetNavigationStore(views, "${drawing.id}/${drawing.sha256}")
     }
@@ -203,15 +227,21 @@ internal fun DrawingEditor(
         )
     }
     var history by remember(drawing.id) { mutableStateOf(DrawingHistory<PlanDrawing>()) }
+    val historyPhotoLeases = remember(drawing.id) { PhotoLeaseTracker() }
+    val retainedPhotoHashes = remember(history) { history.retainedPhotoHashes() }
+    DisposableEffect(historyPhotoLeases) {
+        onDispose { historyPhotoLeases.releaseAll() }
+    }
+    DisposableEffect(historyPhotoLeases, retainedPhotoHashes) {
+        historyPhotoLeases.update(retainedPhotoHashes)
+        onDispose {}
+    }
     var pageSize by remember(drawing.id, session.page) { mutableStateOf<PageSize?>(null) }
     var busy by remember { mutableStateOf(false) }
     var revisionOpen by remember(drawing.id, session.page) { mutableStateOf(false) }
     var comparison by remember(drawing.id, session.page) { mutableStateOf<IssuedSheet?>(null) }
     var sheetExportOpen by remember(drawing.id, session.page) { mutableStateOf(false) }
     var cropProvider by remember(drawing.id) { mutableStateOf<(() -> PlanExportCrop?)?>(null) }
-    var pendingExport by rememberSaveable(drawing.id, stateSaver = SheetExportSaver) {
-        mutableStateOf<SheetExportRequest?>(null)
-    }
     val files = remember(context) { PlanFiles(context.applicationContext) }
 
     fun publish(measurement: PlanMeasurement, quantity: Quantity) {
@@ -268,8 +298,11 @@ internal fun DrawingEditor(
         )
     }
 
-    LaunchedEffect(mode) {
-        if (mode == DrawingMode.Reference && calibrationDraft == null) {
+    LaunchedEffect(mode, drawing.scaleLocked) {
+        if (drawing.scaleLocked && (mode == DrawingMode.Reference || mode == DrawingMode.Zone)) {
+            calibrationDraft = null
+            session = session.withMode(DrawingMode.Adjust)
+        } else if (mode == DrawingMode.Reference && calibrationDraft == null) {
             calibrationDraft = seedCalibrationDraft()
             DrawingsSettings.setShowCalibrationLayer(prefsStore, true)
         } else if (mode != DrawingMode.Reference && calibrationDraft != null) {
@@ -278,6 +311,10 @@ internal fun DrawingEditor(
     }
 
     fun switchMode(next: DrawingMode) {
+        EditorActions.validateModeSwitch(drawing, next)?.let { msg ->
+            host.showMessage(msg)
+            return
+        }
         if (next != mode) {
             clearSelection()
             routeFinished = false
@@ -292,7 +329,18 @@ internal fun DrawingEditor(
         if (next == DrawingMode.Symbol && symbol == null) session = session.open(EditorDialog.PickSymbol)
     }
 
-    BackHandler(enabled = session.dialog == null && !settingsOpen && !sheetsOpen &&
+    fun toggleScaleLock() {
+        if (!editable) return
+        val nextLocked = !drawing.scaleLocked
+        onChange { it.copy(scaleLocked = nextLocked) }
+        if (nextLocked && (mode == DrawingMode.Reference || mode == DrawingMode.Zone)) {
+            calibrationDraft = null
+            session = session.withMode(DrawingMode.Adjust)
+        }
+        host.showMessage(if (nextLocked) "Scale locked." else "Scale unlocked.")
+    }
+
+    BackHandler(enabled = session.dialog == null && !settingsOpen && !customizeToolbarOpen && !sheetsOpen &&
         (selectedMarkId != null || selectedPathId != null || selectedMeasurementId != null || session.op != EditOp.Idle || mode != DrawingMode.Adjust && editable)
     ) {
         when {
@@ -352,6 +400,7 @@ internal fun DrawingEditor(
     }
     val selectedPath = pagePaths.firstOrNull { it.path.id == selectedPathId }.takeIf { mode == DrawingMode.Adjust }
     val selectedMark = visibleMarks.firstOrNull { it.id == selectedMarkId }
+    val pagePending = remember(marks) { marks.count { it.symbol?.reviewState == PlanReviewState.PENDING } }
     val activeCalibrationDraft = calibrationDraft.takeIf { mode == DrawingMode.Reference }
     val draftDrawing = remember(drawing, activeCalibrationDraft) {
         activeCalibrationDraft?.let(::applyDraftToDrawing) ?: drawing
@@ -433,22 +482,27 @@ internal fun DrawingEditor(
         routeSummary?.corners?.map { corner -> corner.point to "${corner.bendDegrees.roundToInt()}°" }.orEmpty()
     }
 
+    fun setHistory(next: DrawingHistory<PlanDrawing>) {
+        historyPhotoLeases.protect(next.retainedPhotoHashes())
+        history = next
+    }
+
     fun editDrawing(change: (PlanDrawing) -> PlanDrawing) {
-        history = history.push(drawing)
+        setHistory(history.push(drawing))
         onChange(change)
     }
 
-    // Markup undo preserves run links and sheet identity.
+    // Markup undo preserves run links, sheet identity, and scale lock.
     fun undo() {
         val (restored, next) = history.undo(drawing) ?: return
-        history = next
-        onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions) }
+        setHistory(next)
+        onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions, scaleLocked = current.scaleLocked) }
     }
 
     fun redo() {
         val (restored, next) = history.redo(drawing) ?: return
-        history = next
-        onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions) }
+        setHistory(next)
+        onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions, scaleLocked = current.scaleLocked) }
     }
 
     fun apply(outcome: EditorOutcome) {
@@ -464,6 +518,64 @@ internal fun DrawingEditor(
     fun deleteMark(mark: PlanMark) {
         editDrawing { d -> d.copy(marks = d.marks.filterNot { it.id == mark.id }) }
         clearSelection()
+    }
+
+    val latestDrawing by rememberUpdatedState(drawing)
+    val latestProject by rememberUpdatedState(project)
+
+    /**
+     * Recognizes symbols off the main thread. Each finished page's detections are added as pending
+     * marks right away, so Stop keeps what was found; one undo removes this drawing's results.
+     */
+    fun startRecognition(request: RecognitionRequest) {
+        recognizeOpen = false
+        if (detector.status !is DetectorStatus.Ready || recognitionJob != null) return
+        val targets = when (request) {
+            RecognitionRequest.ThisPage -> listOf(RecognitionTarget(drawing.id, drawing.name, listOf(page)))
+            is RecognitionRequest.Pages -> listOf(RecognitionTarget(drawing.id, drawing.name, request.pages))
+            RecognitionRequest.AllPages -> listOf(RecognitionTarget(drawing.id, drawing.name))
+            RecognitionRequest.AllDrawings -> project.drawings.map { RecognitionTarget(it.id, it.name) }
+        }
+        setHistory(history.push(drawing))
+        recognition = null
+        recognitionJob = scope.launch {
+            var found = RecognitionStats()
+            var cancelled = false
+            try {
+                val catalog = withContext(Dispatchers.IO) { DeviceCatalog.bundled }
+                found = runRecognition(
+                    targets = targets,
+                    recognizer = SymbolRecognizer(detector, catalog),
+                    openSource = { id -> PdfTileSource(fileFor(latestProject.drawings.first { it.id == id })) },
+                    existing = { id ->
+                        if (id == latestDrawing.id) latestDrawing.marks
+                        else latestProject.drawings.firstOrNull { it.id == id }?.marks.orEmpty()
+                    },
+                    onProgress = { recognition = it },
+                    onPage = { id, result ->
+                        found += result.stats
+                        if (result.marks.isNotEmpty()) {
+                            val add: (PlanDrawing) -> PlanDrawing = { d -> d.copy(marks = d.marks + result.marks) }
+                            if (id == latestDrawing.id) onChange(add) else onChangeDrawing(id, add)
+                        }
+                    },
+                )
+            } catch (stopped: CancellationException) {
+                cancelled = true
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory for symbol recognition.")
+                return@launch
+            } catch (error: Exception) {
+                host.showMessage(error.message ?: "Symbol recognition failed.")
+                return@launch
+            } finally {
+                recognitionJob = null
+                recognition = null
+            }
+            host.showMessage(recognitionSummary(found, cancelled))
+            if (found.proposed > 0) reviewOpen = true
+        }
     }
 
     fun saveTrace(closed: Boolean) {
@@ -546,19 +658,9 @@ internal fun DrawingEditor(
             }
             DrawingMode.Symbol -> {
                 val current = symbol
+                // The tap is the symbol's center, so it lands where the finger or pen was.
                 if (current == null) session = session.open(EditorDialog.PickSymbol)
-                else addMark(
-                    PlanMark(
-                        page = page,
-                        kind = PlanMarkKind.SYMBOL,
-                        points = listOf(point),
-                        svg = current.svg,
-                        text = current.name.take(2_000),
-                        width = 36.0,
-                        circuitTag = circuitTag,
-                        areaTag = areaTag,
-                    ),
-                )
+                else editDrawing { d -> placeSymbol(d, current, page, point, symbolSize, symbolRotation, circuitTag, areaTag).first }
             }
             DrawingMode.Route -> if (!routeFinished) apply(EditorActions.tap(session, drawing, point, radius, activeToolStyle))
             else -> apply(EditorActions.tap(session, drawing, point, radius, activeToolStyle))
@@ -566,34 +668,38 @@ internal fun DrawingEditor(
     }
 
     val routeLabel = project::drawingRunName
+    fun finalizeStagedSave(file: File?, uri: Uri?, successMessage: String, errorFallback: String) {
+        if (file == null) return
+        busy = true
+        scope.launch {
+            try {
+                if (uri != null) {
+                    withContext(Dispatchers.IO) {
+                        ProjectSharing.copyFileToUri(context, file, uri)
+                    }
+                    host.showMessage(successMessage)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to save the drawing.")
+            } catch (error: Exception) {
+                host.showMessage(error.message ?: errorFallback)
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    file.delete()
+                }
+                busy = false
+            }
+        }
+    }
+
     var pendingPdf by rememberSaveable { mutableStateOf<String?>(null) }
     val pdf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         val file = pendingPdf?.let { File(context.cacheDir, it) }
         pendingPdf = null
-        if (file != null) {
-            busy = true
-            scope.launch {
-                try {
-                    if (uri != null) {
-                        withContext(Dispatchers.IO) {
-                            file.inputStream().use { input ->
-                                val output = context.contentResolver.openOutputStream(uri, "wt")
-                                    ?: throw IOException("Could not open the export destination.")
-                                output.use { input.copyTo(it) }
-                            }
-                        }
-                        host.showMessage("Annotated PDF saved.")
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    host.showMessage(error.message ?: "Could not save the drawing.")
-                } finally {
-                    file.delete()
-                    busy = false
-                }
-            }
-        }
+        finalizeStagedSave(file, uri, "Annotated PDF saved.", "Could not save the drawing.")
     }
     val baseName = drawing.name.substringBeforeLast('.').ifBlank { "Drawing" }
 
@@ -606,16 +712,23 @@ internal fun DrawingEditor(
                 PdfWork.render {
                     file.outputStream().use { stream ->
                         PlanExports.writePdf(context, drawing, stream, { settings.format(it) }, routeLabel)
+                        stream.flush()
+                        runCatching { stream.fd.sync() }
                     }
                 }
                 pendingPdf = file.name
                 pdf.launch("$baseName annotated.pdf")
             } catch (cancelled: CancellationException) {
-                file.delete()
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                pendingPdf = null
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to export the drawing.")
             } catch (error: Exception) {
                 pendingPdf = null
-                file.delete()
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
                 host.showMessage(error.message ?: "Could not export the drawing.")
             } finally {
                 busy = false
@@ -629,12 +742,20 @@ internal fun DrawingEditor(
             scope.launch {
                 try {
                     withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri, "wt")?.use { PlanExports.writeJson(drawing, it) }
+                        val out = context.contentResolver.openOutputStream(uri, "wt")
                             ?: throw IOException("Could not open the export destination.")
+                        out.use {
+                            PlanExports.writeJson(drawing, it)
+                            it.flush()
+                            if (it is FileOutputStream) runCatching { it.fd.sync() }
+                        }
                     }
                     host.showMessage("Drawing JSON saved.")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    trimDrawingsMemory(aggressive = true)
+                    host.showMessage("Not enough memory to save the drawing JSON.")
                 } catch (error: Exception) {
                     host.showMessage(error.message ?: "Could not save the drawing.")
                 } finally {
@@ -644,28 +765,86 @@ internal fun DrawingEditor(
         }
     }
 
-    fun exportSheet(request: SheetExportRequest, uri: Uri? = null, share: Boolean = false) {
+    var pendingSheetFile by rememberSaveable { mutableStateOf<String?>(null) }
+    val saveSheet = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        val file = pendingSheetFile?.let { File(context.cacheDir, it) }
+        pendingSheetFile = null
+        finalizeStagedSave(file, uri, "Sheet PDF saved.", "Could not save this sheet.")
+    }
+
+    fun prepareSheetSave(request: SheetExportRequest) {
+        if (pendingSheetFile != null || busy) return
+        busy = true
+        val file = File(context.cacheDir, "plan-sheet-${UUID.randomUUID()}.pdf")
+        scope.launch {
+            try {
+                PdfWork.render {
+                    file.outputStream().use { stream ->
+                        PlanExports.writeSheetPdf(
+                            context,
+                            drawing,
+                            request.source,
+                            request.crop,
+                            stream,
+                            { quantity -> settings.format(quantity) },
+                            routeLabel,
+                            vector = request.vector,
+                        )
+                        stream.flush()
+                        runCatching { stream.fd.sync() }
+                    }
+                }
+                pendingSheetFile = file.name
+                saveSheet.launch(request.fileName)
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                pendingSheetFile = null
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to export this sheet.")
+            } catch (error: Exception) {
+                pendingSheetFile = null
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+                host.showMessage(error.message ?: "Could not export this sheet.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun shareSheet(request: SheetExportRequest) {
+        if (busy) return
         busy = true
         scope.launch {
             try {
                 val chooser = PdfWork.render {
-                    val write: (java.io.OutputStream) -> Unit = { stream ->
-                        PlanExports.writeSheetPdf(context, drawing, request.source, request.crop, stream,
-                            { quantity -> settings.format(quantity) }, routeLabel)
-                    }
-                    if (share) {
-                        ProjectSharing.shareFileIntent(context, request.fileName, "application/pdf",
-                            request.source.label, drawing.name, write)
-                    } else {
-                        context.contentResolver.openOutputStream(checkNotNull(uri), "wt")?.use(write)
-                            ?: error("Could not open the export destination.")
-                        null
+                    ProjectSharing.shareFileIntent(
+                        context,
+                        request.fileName,
+                        "application/pdf",
+                        request.source.label,
+                        drawing.name,
+                    ) { stream ->
+                        PlanExports.writeSheetPdf(
+                            context,
+                            drawing,
+                            request.source,
+                            request.crop,
+                            stream,
+                            { quantity -> settings.format(quantity) },
+                            routeLabel,
+                            vector = request.vector,
+                        )
                     }
                 }
-                if (chooser != null) context.startActivity(chooser)
-                else host.showMessage("Annotated PDF saved.")
+                context.startActivity(chooser)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to share this sheet.")
             } catch (error: Exception) {
                 host.showMessage(error.message ?: "Could not export this sheet.")
             } finally {
@@ -673,21 +852,28 @@ internal fun DrawingEditor(
             }
         }
     }
-    val saveSheet = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
-        val request = pendingExport
-        pendingExport = null
-        if (uri != null && request != null) exportSheet(request, uri)
-    }
 
     Column(modifier.fillMaxSize()) {
-        val count = pageCount
-        if (count == null) {
-            CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
-            return@Column
-        }
-        if (count <= 0) {
-            Text("This drawing could not be opened. Check that its source PDF is available.", Modifier.padding(16.dp))
-            return@Column
+        val count = when (val result = pageCountResult) {
+            null -> {
+                CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
+                return@Column
+            }
+            PageCountResult.OutOfMemory -> {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Not enough memory to open this drawing. Close other apps or try again.",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(onClick = { pageCountRetry++ }) { Text("Try again") }
+                }
+                return@Column
+            }
+            PageCountResult.Failed -> {
+                Text("This drawing could not be opened. Check that its source PDF is available.", Modifier.padding(16.dp))
+                return@Column
+            }
+            is PageCountResult.Loaded -> result.count
         }
         if (page >= count) {
             // A revised PDF with fewer pages: fall back to the last one.
@@ -719,6 +905,7 @@ internal fun DrawingEditor(
                 busy = busy,
                 showCalibration = prefs.showCalibrationLayer,
                 scale = docSummary.status,
+                scaleLocked = drawing.scaleLocked,
                 onMode = { switchMode(it) },
                 onScale = { session = session.open(EditorDialog.Calibration) },
                 onRotate = { rotation = (rotation + 1) % 4 },
@@ -728,6 +915,9 @@ internal fun DrawingEditor(
                 onExportSheet = { sheetExportOpen = true },
                 onExportPdf = ::preparePdfExport,
                 onExportJson = { json.launch("$baseName.drawing.json") },
+                onRecognize = if (editable) ({ recognizeOpen = true }) else null,
+                pendingSymbols = pagePending,
+                onReview = { reviewOpen = true },
                 highlightsVisible = highlightsVisible,
                 onToggleHighlights = { highlightsVisible = !highlightsVisible; clearSelection() },
             )
@@ -746,6 +936,9 @@ internal fun DrawingEditor(
             scaleLabel = activeScaleLabel,
             scaleStatus = activeScaleStatus,
             onScale = { session = session.open(EditorDialog.Calibration) },
+            scaleLocked = drawing.scaleLocked,
+            editable = editable,
+            onToggleScaleLock = ::toggleScaleLock,
             snapEnabled = if (mode == DrawingMode.Reference) prefs.snapCalibration else prefs.snapMeasurements,
             snapTarget = if (mode == DrawingMode.Reference) prefs.calibrationTarget else prefs.measurementTarget,
             onSnapSelect = { enabled, target ->
@@ -788,25 +981,66 @@ internal fun DrawingEditor(
         }
         if (sheetExportOpen) {
             val crop = remember { cropProvider?.invoke() }
-            fun request(region: PlanExportCrop?, share: Boolean) {
+            fun request(region: PlanExportCrop?, mode: PlanSheetExportMode, share: Boolean) {
                 sheetExportOpen = false
-                val request = SheetExportRequest(source, region)
-                if (share) exportSheet(request, share = true)
-                else {
-                    pendingExport = request
-                    saveSheet.launch(request.fileName)
-                }
+                val req = SheetExportRequest(source, region, mode)
+                if (share) shareSheet(req) else prepareSheetSave(req)
             }
             AlertDialog(
                 onDismissRequest = { sheetExportOpen = false },
                 title = { Text(source.label) },
                 text = {
-                    Column {
-                        TextButton(onClick = { request(null, false) }) { Text("Save annotated sheet") }
-                        TextButton(onClick = { request(null, true) }) { Text("Share annotated sheet") }
+                    Column(
+                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            "Searchable vector PDF (text & crisp lines)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                        )
+                        TextButton(onClick = { request(null, PlanSheetExportMode.VECTOR, false) }) {
+                            Text("Save sheet PDF")
+                        }
+                        TextButton(onClick = { request(null, PlanSheetExportMode.VECTOR, true) }) {
+                            Text("Share sheet PDF")
+                        }
                         if (crop != null) {
-                            TextButton(onClick = { request(crop, false) }) { Text("Save current crop") }
-                            TextButton(onClick = { request(crop, true) }) { Text("Share current crop") }
+                            TextButton(onClick = { request(crop, PlanSheetExportMode.VECTOR, false) }) {
+                                Text("Save current crop PDF")
+                            }
+                            TextButton(onClick = { request(crop, PlanSheetExportMode.VECTOR, true) }) {
+                                Text("Share current crop PDF")
+                            }
+                        }
+                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                        Text(
+                            "Raster snapshot (flattened image)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 2.dp),
+                        )
+                        TextButton(onClick = { request(null, PlanSheetExportMode.RASTER, false) }) {
+                            Text("Save sheet snapshot")
+                        }
+                        TextButton(onClick = { request(null, PlanSheetExportMode.RASTER, true) }) {
+                            Text("Share sheet snapshot")
+                        }
+                        if (crop != null) {
+                            TextButton(onClick = { request(crop, PlanSheetExportMode.RASTER, false) }) {
+                                Text("Save current crop snapshot")
+                            }
+                            TextButton(onClick = { request(crop, PlanSheetExportMode.RASTER, true) }) {
+                                Text("Share current crop snapshot")
+                            }
+                        }
+                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                        TextButton(onClick = {
+                            sheetExportOpen = false
+                            preparePdfExport()
+                        }) {
+                            Text("Export whole document (searchable PDF)")
                         }
                     }
                 },
@@ -840,7 +1074,12 @@ internal fun DrawingEditor(
             }
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val landscape = maxWidth > maxHeight && maxWidth >= 560.dp
+            val verticalToolbar = maxWidth >= 600.dp || (maxWidth > maxHeight && maxWidth >= 560.dp)
+            val hudBottomPadding = if (editable && !verticalToolbar) {
+                if (toolbarCollapsed) 52.dp else 64.dp
+            } else {
+                6.dp
+            }
             val toolColors = remember(styleVersion, mode) {
                 buildMap {
                     put(DrawingMode.Pen, styleStore.read(DrawingMode.Pen).color)
@@ -848,13 +1087,7 @@ internal fun DrawingEditor(
                     if (mode.supportsStyle()) put(mode, styleStore.read(mode).color)
                 }
             }
-            val strip: @Composable () -> Unit = {
-                if (editable) {
-                    EditorTools(mode, landscape, toolColors) { switchMode(it) }
-                }
-            }
-            val canvas: @Composable (Modifier) -> Unit = { canvasModifier ->
-                Box(canvasModifier) {
+            Box(Modifier.fillMaxSize()) {
                     PlanCanvas(
                         file = file,
                         pageIndex = page,
@@ -865,6 +1098,7 @@ internal fun DrawingEditor(
                         selectedZone = zone?.id,
                         lines = displayedLines,
                         marks = visibleMarks,
+                        customSymbols = drawing.customSymbols,
                         pending = session.firstPoint,
                         lineMap = lineMap,
                         snapEnabled = snapEnabled,
@@ -978,6 +1212,7 @@ internal fun DrawingEditor(
                             else draftDrawing.calibrationFor(page, a, b)?.let { fit -> "≈ ${settings.format(fit.distance(a, b))}" }
                         },
                         onTapStagedRef = { stagedId -> session = session.open(EditorDialog.EditStagedReference(stagedId)) },
+                        hudBottomPadding = hudBottomPadding,
                         modifier = Modifier.fillMaxSize(),
                     )
                     val selectedMeasurement = fittedMeasurements.firstOrNull { it.first.id == selectedMeasurementId }
@@ -1040,13 +1275,23 @@ internal fun DrawingEditor(
                                                 onClick = { editText = true },
                                             )
                                         }
-                                        if (selectedMark.kind == PlanMarkKind.SYMBOL) {
-                                            TextButton(onClick = { editMarkCircuit = true }) {
-                                                Text(selectedMark.circuitTag.ifBlank { "Circuit" })
-                                            }
-                                            TextButton(onClick = { editMarkArea = true }) {
-                                                Text(selectedMark.areaTag.ifBlank { "Area" })
-                                            }
+                                        val placed = selectedMark.symbol
+                                        if (placed != null) {
+                                            SelectedSymbolControls(
+                                                drawing = drawing,
+                                                mark = selectedMark,
+                                                placement = placed,
+                                                onReplace = { replaceMark(it) },
+                                                onChangeClass = { reclassifying = selectedMark.id },
+                                                onNext = {
+                                                    SymbolReview.nextPending(drawing, page, selectedMark.id)?.let { next ->
+                                                        clearSelection()
+                                                        selectedMarkId = next.id
+                                                    }
+                                                },
+                                                onCircuit = { editMarkCircuit = true },
+                                                onArea = { editMarkArea = true },
+                                            )
                                         }
                                         if (selectedMark.kind.supportsStyle()) {
                                             val markStyle = MarkupToolStyle.fromMark(selectedMark)
@@ -1108,16 +1353,30 @@ internal fun DrawingEditor(
                                     }
                                     mode == DrawingMode.Symbol && symbol != null -> {
                                         val active = checkNotNull(symbol)
-                                        val symbolMarks = marks.filter { it.kind == PlanMarkKind.SYMBOL && it.text == active.name }
+                                        val symbolMarks = marks.filter { it.symbol?.deviceId == active.deviceId && it.symbol?.counts == true }
                                         val groupTotal = when (countGrouping) {
                                             CountGrouping.DEVICE -> symbolMarks.size
                                             CountGrouping.CIRCUIT -> symbolMarks.count { it.circuitTag == circuitTag }
                                             CountGrouping.AREA -> symbolMarks.count { it.areaTag == areaTag }
                                         }
-                                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                                             TextButton(onClick = { session = session.open(EditorDialog.PickSymbol) }) {
-                                                Text("${active.name} · $groupTotal  ▾")
+                                                SymbolPreview(active, 20.dp)
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("${active.name} · $groupTotal  ▾", maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.sizeIn(maxWidth = 200.dp))
                                             }
+                                            SymbolSizeButtons(
+                                                size = symbolSize,
+                                                onSize = {
+                                                    symbolSize = it
+                                                    views.edit().putFloat("${drawing.id}/symbolSize", it.toFloat()).apply()
+                                                },
+                                            )
+                                            TextButton(onClick = { symbolRotation = PlanSymbolPlacement.normalizeDegrees(symbolRotation + 90.0) }) {
+                                                Text("${symbolRotation.roundToInt()}°")
+                                            }
+                                            TextButton(onClick = { recognizeOpen = true }) { Text("Recognize") }
+                                            if (pagePending > 0) TextButton(onClick = { reviewOpen = true }) { Text("Review $pagePending") }
                                             TextButton(onClick = {
                                                 val nextIndex = (CountGrouping.entries.indexOf(countGrouping) + 1) % CountGrouping.entries.size
                                                 countGrouping = CountGrouping.entries[nextIndex]
@@ -1364,17 +1623,78 @@ internal fun DrawingEditor(
                             }
                         }
                     }
-                }
+                    if (editable) {
+                        EditorTools(
+                            mode = mode,
+                            vertical = verticalToolbar,
+                            pinnedTools = prefs.pinnedTools,
+                            collapsed = toolbarCollapsed,
+                            onCollapsedChange = { toolbarCollapsed = it },
+                            scaleLocked = drawing.scaleLocked,
+                            toolColors = toolColors,
+                            onMode = { switchMode(it) },
+                            onCustomizeToolbar = { customizeToolbarOpen = true },
+                            modifier = if (verticalToolbar) {
+                                Modifier.align(Alignment.CenterEnd).padding(end = 8.dp, top = 8.dp, bottom = 64.dp)
+                            } else {
+                                Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp, vertical = 8.dp)
+                            },
+                        )
+                    }
             }
-            if (landscape) {
-                Row(Modifier.fillMaxSize()) { canvas(Modifier.weight(1f)); strip() }
-            } else {
-                Column(Modifier.fillMaxSize()) { canvas(Modifier.weight(1f)); strip() }
+        }
+    }
+
+    if (recognizeOpen) {
+        RecognizeDialog(
+            status = detector.status,
+            file = file,
+            page = page,
+            pageCount = pageCount ?: 1,
+            drawingCount = project.drawings.size,
+            labels = labels.toMap(),
+            onRun = ::startRecognition,
+            onDismiss = { recognizeOpen = false },
+        )
+    }
+    if (recognitionJob != null) {
+        RecognitionProgressDialog(recognition) { recognitionJob?.cancel() }
+    }
+    if (reviewOpen) {
+        SymbolReviewDialog(
+            drawing = drawing,
+            page = page,
+            editable = editable,
+            onEdit = { editDrawing(it) },
+            onChangeClass = { from -> reclassifying = "class:$from" },
+            onNext = {
+                reviewOpen = false
+                if (mode != DrawingMode.Adjust) switchMode(DrawingMode.Adjust)
+                SymbolReview.nextPending(drawing, page, null)?.let { selectedMarkId = it.id }
+            },
+            onDismiss = { reviewOpen = false },
+        )
+    }
+    reclassifying?.let { target ->
+        val classFrom = target.removePrefix("class:").takeIf { target.startsWith("class:") }
+        val mark = if (classFrom == null) drawing.marks.firstOrNull { it.id == target } else null
+        if (classFrom == null && mark?.symbol == null) {
+            reclassifying = null
+        } else {
+            SymbolDialog(
+                onDismiss = { reclassifying = null },
+                title = if (classFrom != null) "Change all to…" else "Change symbol to…",
+                currentDeviceId = classFrom ?: mark?.symbol?.deviceId,
+            ) { choice ->
+                reclassifying = null
+                if (classFrom != null) editDrawing { SymbolReview.reclassifyClass(it, page, classFrom, choice) }
+                else if (mark != null) editDrawing { reclassifySymbol(it, mark, choice) }
             }
         }
     }
 
     if (settingsOpen) DrawingSettingsDialog { settingsOpen = false }
+    if (customizeToolbarOpen) CustomizeToolbarDialog { customizeToolbarOpen = false }
     if (eraserSizeOpen) {
         EraserSizeDialog(
             initialDp = prefs.eraserSizeDp,
@@ -1443,6 +1763,8 @@ internal fun DrawingEditor(
         },
         onCalibrationDraftChange = { calibrationDraft = it },
         onStartCalibrating = { switchMode(DrawingMode.Reference) },
+        onStartZone = { switchMode(DrawingMode.Zone) },
+        onToggleScaleLock = ::toggleScaleLock,
         onSubmitCalibrationDraft = { draft ->
             val committed = applyDraftToDrawing(draft)
             editDrawing { it.copy(calibration = committed.calibration, zones = committed.zones) }
@@ -1539,12 +1861,14 @@ private fun EditorDialogs(
     onSession: (EditorSession) -> Unit,
     onCalibrationDraftChange: (List<StagedCalibrationRef>) -> Unit,
     onStartCalibrating: () -> Unit,
+    onStartZone: () -> Unit,
+    onToggleScaleLock: () -> Unit,
     onSubmitCalibrationDraft: (List<StagedCalibrationRef>) -> Unit,
     editDrawing: ((PlanDrawing) -> PlanDrawing) -> Unit,
     addMark: (PlanMark) -> Unit,
     replaceMark: (PlanMark) -> Unit,
     deleteMark: (PlanMark) -> Unit,
-    onPickSymbol: (PlanSymbol) -> Unit,
+    onPickSymbol: (SymbolChoice) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenMark: (PlanMark) -> Unit,
     publish: (PlanMeasurement, Quantity) -> Unit,
@@ -1624,10 +1948,7 @@ private fun EditorDialogs(
             addMark(styleStore.read(DrawingMode.Text).applyTo(raw))
             close()
         }
-        EditorDialog.PickSymbol -> SymbolDialog(onDismiss = close, openSettings = {
-            close()
-            onOpenSettings()
-        }) { symbol ->
+        EditorDialog.PickSymbol -> SymbolDialog(onDismiss = close) { symbol ->
             onPickSymbol(symbol)
             close()
         }
@@ -1762,6 +2083,8 @@ private fun EditorDialogs(
             pageSize = pageSize,
             pageZones = pageZones,
             editable = editable,
+            scaleLocked = drawing.scaleLocked,
+            onToggleScaleLock = onToggleScaleLock,
             onCalibrationChange = { updated -> editDrawing { it.copy(calibration = updated) } },
             onZoneChange = { updateZone(it) },
             onZoneDelete = { deleteZone(it) },
@@ -1771,7 +2094,7 @@ private fun EditorDialogs(
             },
             onDrawScaleZone = {
                 close()
-                onSession(session.withMode(DrawingMode.Zone))
+                onStartZone()
             },
             onDismiss = close,
         )
@@ -1781,6 +2104,7 @@ private fun EditorDialogs(
             paths = pagePaths,
             marks = marks,
             editable = editable,
+            scaleLocked = drawing.scaleLocked,
             publish = publish,
             onZoneChange = { updateZone(it) },
             onZoneDelete = { deleteZone(it) },
@@ -1815,3 +2139,42 @@ private const val LINE_MAP_DELAY_MS = 400L
 
 
 internal fun Project.drawingRunName(runId: String): String = run(runId)?.name ?: "Run (deleted)"
+
+internal fun DrawingHistory<PlanDrawing>.retainedPhotoHashes(): Set<String> =
+    retainedStates().flatMapTo(linkedSetOf()) { it.referencedPhotoHashes() }
+
+/** Maintains diffed photo GC-protection leases for undo/redo history snapshots. */
+internal class PhotoLeaseTracker(
+    private val protect: (String) -> Unit = StorageMaintenance::protectPhoto,
+    private val unprotect: (String) -> Unit = StorageMaintenance::unprotectPhoto,
+) {
+    private val leased = linkedSetOf<String>()
+
+    /** Immediately acquires leases for any hashes not yet leased without releasing existing leases. */
+    fun protect(hashes: Set<String>) {
+        for (hash in hashes) {
+            if (leased.add(hash)) protect(hash)
+        }
+    }
+
+    /** Acquires leases for new hashes first, then releases leases for hashes no longer in [desired]. */
+    fun update(desired: Set<String>) {
+        protect(desired)
+        val iterator = leased.iterator()
+        while (iterator.hasNext()) {
+            val hash = iterator.next()
+            if (hash !in desired) {
+                iterator.remove()
+                unprotect(hash)
+            }
+        }
+    }
+
+    /** Releases every active lease held by this tracker. */
+    fun releaseAll() {
+        for (hash in leased) {
+            unprotect(hash)
+        }
+        leased.clear()
+    }
+}

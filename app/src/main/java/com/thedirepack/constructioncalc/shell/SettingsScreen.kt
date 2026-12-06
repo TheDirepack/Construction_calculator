@@ -22,11 +22,13 @@ import com.thedirepack.constructioncalc.BuildConfig
 import com.thedirepack.constructioncalc.core.ui.R
 import com.thedirepack.constructioncalc.core.data.BackupSections
 import com.thedirepack.constructioncalc.core.ui.components.ActionRow
+import com.thedirepack.constructioncalc.core.ui.components.CodeSettings
 import com.thedirepack.constructioncalc.core.ui.components.rememberBackupExporter
 import com.thedirepack.constructioncalc.core.ui.components.CompanySettings
 import com.thedirepack.constructioncalc.core.ui.components.GeneralSettings
 import com.thedirepack.constructioncalc.core.ui.components.MeasurementSettings
 import com.thedirepack.constructioncalc.core.ui.components.SettingsGroup
+import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
 
 /**
  * The app's only settings screen. The main page has General and Measurements; each tool with
@@ -45,6 +47,7 @@ fun SettingsScreen(
     onMessage: (String) -> Unit,
 ) {
     val tool = toolId?.let { id -> ToolRegistry.all.firstOrNull { it.id == id && it.hasSettings } }
+    val services = LocalAppServices.current
     Scaffold(
         topBar = {
             TopAppBar(
@@ -72,7 +75,15 @@ fun SettingsScreen(
                 }
             } else {
                 GeneralSettings()
+                SettingsGroup("Quick setup") {
+                    ActionRow(
+                        "Run quick setup again",
+                        onClick = { services.settings.setSetupDone(false) },
+                        subtitle = "Trade, where you work, units and keypad.",
+                    )
+                }
                 MeasurementSettings()
+                CodeSettings()
                 CompanySettings()
                 val toolsWithSettings = ToolRegistry.all.filter { it.hasSettings }
                 if (toolsWithSettings.isNotEmpty()) {

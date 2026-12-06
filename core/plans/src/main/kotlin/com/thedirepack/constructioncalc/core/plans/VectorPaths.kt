@@ -85,12 +85,14 @@ class VectorPathCollector(box: DoubleArray, rotate: Int) {
 
     /** Strokes the current path, [width] in points after the transform (0 for hairlines). */
     fun stroke(width: Double) {
+        val cleanWidth = if (width.isFinite() && width >= 0.0 && width <= MAX_COORD) width else 0.0
         for (path in subpaths) {
             for (i in 1 until path.size) {
                 val a = path[i - 1]
                 val b = path[i]
+                if (!a[0].isValidCoord() || !a[1].isValidCoord() || !b[0].isValidCoord() || !b[1].isValidCoord()) continue
                 if (a[0] == b[0] && a[1] == b[1]) continue
-                if (lines.size < limit) lines += PlanLine(a[0], a[1], b[0], b[1], width)
+                if (lines.size < limit) lines += PlanLine(a[0], a[1], b[0], b[1], cleanWidth)
             }
         }
         endPath()
@@ -112,7 +114,9 @@ class VectorPathCollector(box: DoubleArray, rotate: Int) {
 
     /** An image's unit square under the current transform (a, b, c, d, e, f), and its pixel size. */
     fun image(a: Double, b: Double, c: Double, d: Double, e: Double, f: Double, pixelWidth: Int, pixelHeight: Int) {
+        if (pixelWidth <= 0 || pixelHeight <= 0) return
         val corners = listOf(0.0 to 0.0, 1.0 to 0.0, 0.0 to 1.0, 1.0 to 1.0).map { (u, v) -> map(a * u + c * v + e, b * u + d * v + f) }
+        if (corners.any { !it[0].isValidCoord() || !it[1].isValidCoord() }) return
         images += PageImage(
             corners.minOf { it[0] }, corners.minOf { it[1] },
             corners.maxOf { it[0] }, corners.maxOf { it[1] }, pixelWidth, pixelHeight,
@@ -124,6 +128,8 @@ class VectorPathCollector(box: DoubleArray, rotate: Int) {
 
     /** How many line pieces were drawn before joining: tells a drawing from a picture of one. */
     val pieces: Int get() = lines.size
+
+    private fun Double.isValidCoord(): Boolean = isFinite() && kotlin.math.abs(this) <= MAX_COORD
 
     private fun map(x: Double, y: Double): DoubleArray {
         val ux = x - left
@@ -141,6 +147,7 @@ class VectorPathCollector(box: DoubleArray, rotate: Int) {
         val closed = path.size >= 2 && path.first()[0] == path.last()[0] && path.first()[1] == path.last()[1]
         val pts = if (closed) path.dropLast(1) else path
         if (pts.size < 4 || pts.size > 12) return null
+        if (pts.any { !it[0].isValidCoord() || !it[1].isValidCoord() }) return null
         val n = pts.size
         val mx = pts.sumOf { it[0] } / n
         val my = pts.sumOf { it[1] } / n
@@ -177,12 +184,18 @@ class VectorPathCollector(box: DoubleArray, rotate: Int) {
         val middle = (acrossMin + acrossMax) / 2
         val cx = mx - middle * uy
         val cy = my + middle * ux
-        return PlanLine(cx + alongMin * ux, cy + alongMin * uy, cx + alongMax * ux, cy + alongMax * uy, thickness)
+        val x1 = cx + alongMin * ux
+        val y1 = cy + alongMin * uy
+        val x2 = cx + alongMax * ux
+        val y2 = cy + alongMax * uy
+        if (!x1.isValidCoord() || !y1.isValidCoord() || !x2.isValidCoord() || !y2.isValidCoord()) return null
+        return PlanLine(x1, y1, x2, y2, thickness)
     }
 
     private companion object {
         /** Thickest filled shape still read as a line, points (about 1/12 in). */
         const val MAX_FILLED_LINE = 6.0
+        const val MAX_COORD = 1e7
     }
 }
 

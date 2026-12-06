@@ -25,6 +25,7 @@ import com.thedirepack.constructioncalc.core.ui.theme.ConstructionCalcTheme
 import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
 import com.thedirepack.constructioncalc.core.ui.tool.LocalTools
 import com.thedirepack.constructioncalc.shell.AppShell
+import com.thedirepack.constructioncalc.shell.QuickSetupScreen
 import com.thedirepack.constructioncalc.shell.ToolRegistry
 import androidx.compose.foundation.isSystemInDarkTheme
 import kotlinx.coroutines.Dispatchers
@@ -33,7 +34,9 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
 
@@ -78,11 +81,35 @@ class MainActivity : ComponentActivity() {
             }
             ConstructionCalcTheme(darkTheme = dark) {
                 CompositionLocalProvider(LocalAppServices provides services, LocalTools provides ToolRegistry.all) {
-                    AppShell(imports = importFlow)
+                    if (settings.setupDone) {
+                        AppShell(imports = importFlow)
+                    } else {
+                        QuickSetupScreen(onDone = { services.settings.setSetupDone(true) })
+                    }
                 }
             }
         }
         if (savedInstanceState == null) handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val projects = (application as ConstructionCalcApp).services.projects
+        if (projects.saveError.value != null) {
+            projects.retryPendingWrites()
+        }
+    }
+
+    override fun onStop() {
+        val projects = (application as ConstructionCalcApp).services.projects
+        if (projects.hasPendingWrites) {
+            runBlocking {
+                withTimeoutOrNull(750L) {
+                    projects.flush()
+                }
+            }
+        }
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

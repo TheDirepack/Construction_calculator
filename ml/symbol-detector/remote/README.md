@@ -355,67 +355,96 @@ that is not sufficient evidence of recall.
 
 ### Phase-two detection training after SSL v3
 
-The 60-epoch SSL reconstruction model provides a blueprint-specific
-YOLO26n-P2 **backbone and neck**, not a trained object detector. Phase two
-initializes a new detection head from scratch and fine-tunes all trainable
-detection layers with MuSGD. Check the checkpoint and source review before
-starting a GPU job:
+The SSL reconstruction model provides a blueprint-specific YOLO26n-P2
+**backbone and neck**, not a trained object detector. Phase two initializes a
+new detection head from scratch for the active catalog device classes in the
+training split and fine-tunes all trainable detection layers with MuSGD.
+Check the checkpoint and evaluation sources before starting a GPU job:
 
 ```bash
 BASE="$HOME/Projects/blueprint-symbols"
-ls -lh "$BASE/work/pretrain_v3/best_yolo26n_p2_backbone.pt"
+ls -lh "$BASE/work/best_pretrain/backbone.pt"
 cd "$BASE/code"
 "$BASE/.venv/bin/python" scripts_verify_ssl_transfer.py \
-  "$BASE/work/pretrain_v3/best_yolo26n_p2_backbone.pt" --classes 6
+  "$BASE/work/best_pretrain/backbone.pt" --classes 6
 ```
 
-Import the `*DEVICES.json` pages only as **partial positives**. A bounding
-box with `verified_ground_truth=false` is provisional and does not become a
-supervised target. The class-masked loss is implemented and is the **required**
-default for incomplete drawing pages. Never set
-`PHASE2_ALLOW_UNVERIFIED=1` or pass
-`--allow-unverified-completeness`: these create false negatives for missed
-real symbols.
+Unreviewed proposals and incomplete real pages train only as **partial
+positives** via `--allow-partial-training` (class-masked YOLO loss); boxes
+with `verified_ground_truth=false` are never promoted to supervised targets.
+Never set `PHASE2_ALLOW_UNVERIFIED=1` or pass `--allow-unverified-completeness`.
 
-Prepare a separate set of fully reviewed original real pages with exhaustive
-coverage for **all six active device families**. Confirm original
-`project_family_id`/source grouping; use multiple different projects, and
-reserve the evaluation PDF projects from *all* SSL pretraining. A correct
-`verified_no_symbols=true` page supplies real negative coverage, but
-validation/test also require **real reviewed positive symbols**.
-
-After actual whole-page review, the existing
-`scripts_attest_dataset_coverage.py` can make non-destructive copies with
-explicit user attestation and the six `exhaustive_families`. Never invoke
-`--assert-exhaustive` on unreviewed, provisional or partially labeled
-pages. Put the audited copies into
-`work/phase2_v4/verified_real/`, or set
-`PHASE2_VERIFIED_ANNOTATIONS_GLOB` to the reviewed JSON glob. These are
-**not** imported merely because they reside in a folder: the readiness
-script checks the actual JSON fields, positive provenance, source groups, and
-the final validation/test group assignments.
-
-To provide extra trustworthy negative/positive pairs, optionally set
-`PHASE2_WALL_MANIFEST` to a manifest for fully verified, symbol-free
-drawings. The existing `scripts_generate_phase2_wall_only.py` composites
-some variants with synthetic positives and retains empty negative variants.
-Never promote pages without review or synthetic-positive crops to negatives.
+Validation and test come from fully reviewed pages in
+`1_blueprints/evaluation/devices/*/*_labels.json` across at least 2
+independent project groups (`annotation_completeness_verified=true` or
+`verified_no_symbols=true`, with real reviewed positives in both splits).
+Proven symbol-free walls-only backgrounds and optional `PHASE2_WALL_MANIFEST`
+sources supplement background rejection, but do not replace fully supervised
+real-negative training tiles. Missing real-negative tiles, overlapping projects
+or empty held-out positives **fail closed** before GPU training starts.
+Training-page fallback is diagnostic only. `remote/pull_best_model.sh`
+requires an eligible real checkpoint with independent positive test reports;
+diagnostic checkpoints can still be exported directly without promotion.
 
 ```bash
 cd "$HOME/Projects/blueprint-symbols/code"
 PHASE2_DRY_RUN=1 bash remote/run_phase2_train.sh
-# Only after this succeeds:
+# Only after dry-run preflight passes:
 systemd-run --user --unit=bps-phase2-v4 --collect \
   bash "$HOME/Projects/blueprint-symbols/code/remote/run_phase2_train.sh"
 journalctl --user -fu bps-phase2-v4.service
 ```
 
-The script uses a new `work/phase2_v4/` directory, preserves incomplete
-outputs for manual inspection rather than deleting them, and defaults to
-batch 12, 512px tiles and 200 epochs. Override with `PHASE2_BATCH`,
-`PHASE2_EPOCHS`, `PHASE2_RUN_NAME`, or `PHASE2_WORK`. If there is no
-trusted training-negative tile or the reviewed held-out sets contain no
-real targets, it **fails closed** rather than launching a detector likely
-to overspawn false positives. Successfully training still does **not** prove
-real-world detection quality; measure held-out per-class recall/precision,
-false positives per negative page, and localization errors.
+The script writes to `work/phase2_v4/` by default, preserves incomplete
+exports rather than deleting them (`rm -rf`), and defaults to batch 12,
+512px tiles, and 200 epochs (`PHASE2_BATCH`, `PHASE2_EPOCHS`, `PHASE2_RUN_NAME`,
+`PHASE2_WORK`). Training completion still does not prove real-world precision or
+recall; measure held-out per-class recall/precision, false positives per negative
+page, and localization errors before app integration.
+
+## Label store: labeling straight from the PDFs
+
+Labels live in the `devices/` folder beside each drawing, next to its
+extracted `*_DEVICES.json`: `1_blueprints/devices/<stem>_<sha12>/` for training
+drawings and `1_blueprints/evaluation/devices/<stem>_<sha12>/` for evaluation
+drawings (`annotator/label_store.py`; the store is the `1_blueprints` folder).
+Agent batches are in `1_blueprints/devices/batches/`. Each folder holds:
+
+- `document.json`: the source PDF, its hash, page count and pages to label;
+- `<name>_labels.json`: every saved page of the PDF in one file, keyed by
+  1-based PDF page (human, agent, model and imported boxes, and the pending
+  DEVICES/SAM/CircuitNet/VLM-reviewed proposals, with what each source said
+  about the device), plus a record of its sources. `scripts_unify_labels.py`
+  builds it from every device JSON, older page files and other machines'
+  labels; training reads pages from it directly (`<name>_labels.json#p12`);
+- `images/`: pages rendered from the PDF on demand;
+- `legend/`, `survey.json` and `outline.json`.
+
+Photos are one-page `image` documents, kept in the folder's `images/` under
+`1_blueprints/devices/`. The page format is the web annotator's `--pdf` format,
+and `python -m annotator.web --pdf X.pdf` opens the same pages that agents and
+the model labeled. `remote/sync.sh --blueprints` never mirrors label folders,
+so it cannot delete the agents' work; `remote/push_labels.sh` sends the
+laptop's verified pages, which replace the same pages on the training machine.
+
+Vision-model agents propose boxes through `annotator/agent_cli.py`, which
+they drive from the laptop with `remote/vlm_label.sh`. Their instructions are
+in `annotator/VLM_LABELING.md`. A detector pre-labels pages with
+`remote/run_model_labeling.sh`. Both save boxes as `unreviewed`, so
+`dataset_manifest` ignores them until a human accepts them.
+
+```
+# on the remote: add new PDFs (text triage) and append them to agent batches
+code/remote/update_label_store.sh
+# one-time migration from the old page pool (done 2026-11-24)
+PYTHONPATH=code .venv/bin/python code/scripts_build_label_store.py --store work/labels \
+  --data-root data/blueprints_and_libraries --from-pool work/pool
+# one-time move of the old flat store into the devices folders (copies only)
+PYTHONPATH=code .venv/bin/python code/scripts_migrate_label_store.py \
+  --from work/labels --to data/blueprints_and_libraries/1_blueprints --apply
+# from the laptop: progress
+remote/vlm_label.sh status data/blueprints_and_libraries/1_blueprints
+```
+
+A backup of the pool queue JSONs from before the migration is in
+`work/pool/label_queue_json_backup_20261124.tgz`.

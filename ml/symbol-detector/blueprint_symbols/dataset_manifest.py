@@ -6,8 +6,10 @@ Empty validation/test sets and unverified source grouping are rejected.
 from __future__ import annotations
 from pathlib import Path
 from collections import Counter,defaultdict
-import hashlib, json, math
+import hashlib, math, sys
 import cv2
+from .label_schema import (PageFingerprints, annotation_sha256, load_training_page, page_fingerprint,
+                           page_training_ready, read_page)
 
 EXCLUDED={'__unmapped__','unmapped','ignore','unknown_symbol','__ignore__'}
 
@@ -55,8 +57,28 @@ def _sha(path:Path) -> str:
 def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:float=.15,
                    require_verified_groups:bool=True,
                    allow_partial_training:bool=False,
-                   locked_manifest: dict | None = None) -> dict:
+                   locked_manifest: dict | None = None,
+                   evaluation_files: list[Path] | None = None,
+                   train_only_files: list[Path] | None = None,
+                   holdout_files: list[Path] | None = None,
+                   require_independent_test: bool = False) -> dict:
     """Stable group-aware partitions; same image in different groups is an error.
+
+    ``evaluation_files``: pages of the evaluation drawings
+    (``1_blueprints/evaluation``). When given, they alone form validation and
+    test (their projects split between the two) and every other group trains;
+    no training project is held out. Evaluation pages must be fully labelled.
+
+    ``holdout_files``: verified pages of training drawings held out for the
+    real-page test (``label_store.labeled_pages``). They never train; a page
+    that repeats a training page (same raster, or a symbol-free sheet with the
+    same fingerprint) is dropped. Listed as ``real_holdout``; each row's
+    ``eval_set`` is ``selection`` (chooses the checkpoint and cutoffs) or
+    ``test`` (only reported), see ``assign_holdout_eval_sets``.
+
+    ``val_test_independent`` is False when validation and test are the same
+    drawings (one evaluation project); that is printed loudly, and with
+    ``require_independent_test`` it is an error.
 
     Stratification cannot guarantee held-out coverage of all rare classes;
     distribution and coverage warnings are explicitly reported.
@@ -64,11 +86,17 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     if val_fraction<=0 or test_fraction<=0 or val_fraction+test_fraction>=1:
         raise ValueError('fractions must be positive, with train portion remaining')
     docs=[]; by_hash={}; by_group=defaultdict(list)
+    negative_pages=PageFingerprints(); negative_digests={}; duplicate_negatives=[]
     warnings=[]; counts=Counter(); group_counts=defaultdict(Counter)
+    not_ready=[]
     for path in sorted(set(Path(f).resolve() for f in files)):
-        data=json.loads(path.read_text())
-        if not isinstance(data,dict) or 'instances' not in data:
+        if not page_training_ready(path):   # its PDF is not marked done for training
+            not_ready.append(str(path))
             continue
+        raw=read_page(path)             # a page JSON, or a page of a PDF's labels file
+        if not isinstance(raw,dict) or 'instances' not in raw:
+            continue
+        data=load_training_page(path)   # saved devices -> detector classes
         g=data.get('project_family_id')
         if not isinstance(g,str) or not g.strip():
             raise ValueError(f'missing project group {path}')
@@ -76,7 +104,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
             raise ValueError(f'unverified project grouping {path}; supply a mapping to original drawing/project')
         if 'calibration_verified' in data and data['calibration_verified'] is not True:
             raise ValueError(f'unverified CAD-to-raster alignment {path}; inspect overlay and re-export with --aligned-verified')
-        exhaustive = data.get('exhaustive_families', [])
+        exhaustive = raw.get('exhaustive_families', [])   # validate what was saved
         if (not isinstance(exhaustive, list) or
                 any(not isinstance(name, str) or not name.strip() for name in exhaustive) or
                 len(set(exhaustive)) != len(exhaustive)):
@@ -109,6 +137,16 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
                     raise ValueError(f'duplicate instance id {iid!r}: {path}')
                 instance_ids.add(iid)
         digest=_sha(img)
+        if verified_no_symbols:
+            # Symbol-free standard sheets recur across drawing sets (DOT details,
+            # general notes). Keep one copy: repeats add no information, and
+            # copies in different projects would leak across splits.
+            first=negative_digests.get(digest) or negative_pages.match(page_fingerprint(image))
+            if first is not None:
+                duplicate_negatives.append({'annotation':str(path),'duplicate_of':first})
+                continue
+            negative_pages.name_last(str(path))
+            negative_digests[digest]=str(path)
         if digest in by_hash:
             if by_hash[digest]!=g:
                 raise ValueError(f'leakage: same raster sha256 occurs across groups {by_hash[digest]} and {g}: {img}')
@@ -120,7 +158,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
             cls=inst.get('symbol_family')
             if cls not in EXCLUDED and cls and trusted_training_instance(inst):
                 counts[cls]+=1;group_counts[g][cls]+=1;seen.add(cls)
-        docs.append({'annotation':str(path),'annotation_sha256':_sha(path),
+        docs.append({'annotation':str(path),'annotation_sha256':annotation_sha256(path),
                      'image':str(img),'image_sha256':digest,
                      'project_group':g,'source_type':data.get('source_type','unknown'),
                      'image_width':data['image_width'],'image_height':data['image_height'],
@@ -133,8 +171,112 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     for row in docs:
         if row['verified_no_symbols']:
             row['exhaustive_families']=sorted(counts)
+    if not_ready:
+        warnings.append(f'{len(not_ready)} pages not marked complete ("every symbol labeled" or "verified no symbols") were left out')
+    if duplicate_negatives:
+        warnings.append(f'{len(duplicate_negatives)} verified symbol-free pages repeat an earlier '
+                        'page (same fingerprint) and were left out')
     if not docs: raise ValueError('no training annotation files found')
+    holdout=_real_holdout(holdout_files or [], by_hash, negative_pages, negative_digests, warnings)
+    result=_split(docs, by_group, counts, group_counts, warnings, duplicate_negatives,
+                  val_fraction=val_fraction, test_fraction=test_fraction,
+                  require_verified_groups=require_verified_groups,
+                  allow_partial_training=allow_partial_training, locked_manifest=locked_manifest,
+                  evaluation_files=evaluation_files, train_only_files=train_only_files)
+    if not result.get('val_test_independent', True):
+        if require_independent_test:
+            raise ValueError('validation and test are the same drawings (only one evaluation project); '
+                             'add a second project to 1_blueprints/evaluation or drop --require-independent-test')
+        print('!' * 78 + '\nWARNING: val_test_independent = false: only one evaluation project, so '
+              'validation and\ntest are the SAME drawings. Test numbers on them are not an independent '
+              'check.\n' + '!' * 78, file=sys.stderr, flush=True)
+    result['real_holdout']=holdout
+    result['real_holdout_sets']=dict(Counter(
+        f"{r['eval_set']}_{'blank' if r['verified_no_symbols'] else 'complete'}" for r in holdout))
+    return result
+
+
+EVAL_SET_SALT = 'real-holdout-eval-set-v1'
+
+
+def _holdout_document(row: dict) -> str:
+    """The drawing a held-out page belongs to (document id, else its labels file)."""
+    doc = str(row.get('document_id') or '')
+    return doc or str(row.get('annotation') or row.get('ref') or '').split('#', 1)[0]
+
+
+def _eval_set_key(document: str, page_index: int) -> str:
+    return hashlib.sha256(f'{EVAL_SET_SALT}|{document}|{int(page_index)}'.encode()).hexdigest()
+
+
+def assign_holdout_eval_sets(rows: list[dict]) -> list[dict]:
+    """Split held-out real pages into ``selection`` and ``test`` (sets
+    ``row['eval_set']`` in place and returns ``rows``).
+
+    ``selection`` pages choose ``best_real.pt``, the confidence cutoffs and
+    ``real_score``; ``test`` pages are only reported. Per page kind (blank /
+    fully labelled), drawings are taken in a salted-hash order and their pages
+    in a salted-hash order of (drawing, page), and pages alternate selection,
+    test, selection, ... with one toggle carried across drawings. So every
+    drawing with two or more pages of a kind has pages in both sets, drawings
+    with one page alternate between them, and the sets differ by at most one
+    page per kind. Deterministic for a given set of held-out pages, independent
+    of input order."""
+    by_kind: dict[bool, dict[str, list[dict]]] = {True: defaultdict(list), False: defaultdict(list)}
+    for row in rows:
+        by_kind[bool(row.get('verified_no_symbols'))][_holdout_document(row)].append(row)
+    for kind in (True, False):
+        groups = by_kind[kind]
+        toggle = 0
+        for doc in sorted(groups, key=lambda d: (hashlib.sha256(f'{EVAL_SET_SALT}|{d}'.encode()).hexdigest(), d)):
+            for row in sorted(groups[doc], key=lambda r: (_eval_set_key(doc, r.get('page_index') or 0),
+                                                         str(r.get('annotation') or r.get('ref') or ''))):
+                row['eval_set'] = 'selection' if toggle == 0 else 'test'
+                toggle ^= 1
+    return rows
+
+
+def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings) -> list[dict]:
+    """Held-out real pages (``build_manifest``), minus repeats of training pages."""
+    out=[]; repeats=0
+    for path in sorted(set(Path(f).resolve() for f in files)):
+        if not page_training_ready(path):
+            continue
+        data=load_training_page(path)
+        img=(path.parent/data['image_path']).resolve()
+        if not img.is_file():raise FileNotFoundError(img)
+        digest=_sha(img)
+        blank=data.get('verified_no_symbols') is True
+        if digest in by_hash or digest in negative_digests:
+            repeats+=1; continue
+        if blank:
+            image=cv2.imread(str(img),cv2.IMREAD_UNCHANGED)
+            if image is None:
+                raise ValueError(f'cannot decode source raster: {img}')
+            if negative_pages.match(page_fingerprint(image)) is not None:
+                repeats+=1; continue
+            negative_pages.name_last(str(path))
+            negative_digests[digest]=str(path)
+        by_hash[digest]='__real_holdout__'
+        out.append({'annotation':str(path),'image':str(img),'image_sha256':digest,
+                    'document_id':str(data.get('document_id') or ''),
+                    'page_index':int(data.get('page_index') or 0),
+                    'verified_no_symbols':blank,
+                    'instances':len(data.get('instances') or [])})
+    if repeats:
+        warnings.append(f'{repeats} held-out real pages repeat a training page and were left out of the real-page test')
+    return assign_holdout_eval_sets(out)
+
+
+def _split(docs, by_group, counts, group_counts, warnings, duplicate_negatives, *,
+           val_fraction, test_fraction, require_verified_groups, allow_partial_training,
+           locked_manifest, evaluation_files, train_only_files) -> dict:
     groups=sorted(by_group,key=lambda g:hashlib.sha256(g.encode()).hexdigest())
+    if evaluation_files:
+        return _evaluation_folder_split(docs, by_group, groups, counts, group_counts, warnings,
+                                        duplicate_negatives, evaluation_files,
+                                        allow_partial_training=allow_partial_training,
+                                        require_verified_groups=require_verified_groups)
     if len(groups)<3:
         raise ValueError('at least 3 verified independent source groups are needed for train/val/test')
     if locked_manifest is not None:
@@ -167,20 +309,22 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     # A partially annotated project cannot be used for standard validation or
     # test: missing truth would be counted as false positives.
     partial_groups=set()
+    train_only_set={str(Path(f).resolve()) for f in (train_only_files or [])}
+    train_only_groups={d['project_group'] for d in docs if d['annotation'] in train_only_set}
     if allow_partial_training:
         active=set(counts)
         partial_groups={g for g in groups if any(
             not active.issubset(set(row['exhaustive_families']))
             for row in by_group[g]
         )}
-        if len(groups)-len(partial_groups)<2 and locked_manifest is None:
+        if len(groups)-len(partial_groups | train_only_groups)<2 and locked_manifest is None:
             raise ValueError('partial-label training requires at least two fully '
                              'annotated independent source groups for val/test')
         if locked_manifest is not None and any(g in partial_groups for g in (
                 locked_manifest['split_groups']['val']+
                 locked_manifest['split_groups']['test'])):
             raise ValueError('locked evaluation includes a partially annotated group')
-    train_protected=sorted(partial_groups, key=groups.index)
+    train_protected=sorted(partial_groups | train_only_groups, key=groups.index)
     remaining_classes.difference_update({c for g in train_protected for c in group_counts[g]})
     class_group_frequency={c:sum(bool(group_counts[g][c]) for g in groups) for c in counts}
     while remaining_classes:
@@ -205,7 +349,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     for split,needed in ([('val',nval),('test',ntest)] if remaining else []):
         covered=set()
         for _ in range(needed):
-            eligible=[g for g in remaining if g not in partial_groups]
+            eligible=[g for g in remaining if g not in partial_groups and g not in train_only_groups]
             if not eligible:
                 raise ValueError('no fully annotated source group available for evaluation')
             selected=max(eligible,key=lambda g:(sum(1/class_group_frequency[c]
@@ -237,7 +381,9 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     return {'format_version':1,'splits':splits, 'split_groups':split_groups,
             'class_ids':classes,'per_split_class_instances':coverage,
             'source_images':docs,'warnings':warnings,
+            'deduplicated_negative_pages':duplicate_negatives,
             'partial_training_enabled':allow_partial_training,
+            'val_test_independent':not set(split_groups['val']) & set(split_groups['test']),
             'verification':{'source_group_verified':require_verified_groups,
                             'all_images_hash_checked':True,
                             'training_performed':False}}
@@ -268,8 +414,59 @@ def validate_manifest_sources(manifest: dict) -> None:
     for annotation,row in sources.items():
         if 'annotation_sha256' not in row:
             raise ValueError('manifest predates annotation hash validation; rebuild source manifest')
-        if _sha(Path(annotation)) != row['annotation_sha256']:
+        if annotation_sha256(annotation) != row['annotation_sha256']:
             raise ValueError(f'source annotation changed after manifest creation: {annotation}')
         image=Path(row['image'])
         if _sha(image) != row['image_sha256']:
             raise ValueError(f'source image changed after manifest creation: {image}')
+
+
+def _evaluation_folder_split(docs, by_group, groups, counts, group_counts, warnings,
+                             duplicate_negatives, evaluation_files, *,
+                             allow_partial_training, require_verified_groups) -> dict:
+    """Train on every non-evaluation group; validate and test on the
+    evaluation drawings' groups (alternating, in a stable hash order)."""
+    eval_set={str(Path(f).resolve()) for f in evaluation_files}
+    eval_groups=sorted({d['project_group'] for d in docs if d['annotation'] in eval_set}, key=groups.index)
+    mixed=[g for g in eval_groups if any(d['annotation'] not in eval_set for d in by_group[g])]
+    if mixed:
+        raise ValueError(f'project groups mix training and evaluation drawings: {mixed[:5]}; '
+                         'a project must sit in one folder')
+    if not eval_groups:
+        raise ValueError('no usable evaluation pages: label pages of drawings in 1_blueprints/evaluation '
+                         'completely ("every symbol on this page is labeled")')
+    active=set(counts)
+    incomplete=[d['annotation'] for g in eval_groups for d in by_group[g]
+                if not active.issubset(set(d['exhaustive_families']))]
+    if incomplete:
+        raise ValueError(f'{len(incomplete)} evaluation pages are not fully labelled '
+                         f'(e.g. {incomplete[0]}); evaluation only uses pages marked '
+                         '"every symbol on this page is labeled" or verified empty')
+    train=[g for g in groups if g not in eval_groups]
+    if not train:
+        raise ValueError('no training pages outside the evaluation folder')
+    if len(eval_groups)==1:
+        split_groups={'train':train,'val':list(eval_groups),'test':list(eval_groups)}
+        warnings.append('only one evaluation project: validation and test are the same drawings '
+                        '(val_test_independent: false)')
+    else:
+        split_groups={'train':train,'val':eval_groups[0::2],'test':eval_groups[1::2]}
+    splits={name:[d['annotation'] for g in gs for d in by_group[g]] for name,gs in split_groups.items()}
+    coverage={name:dict(sum((group_counts[g] for g in gs),Counter())) for name,gs in split_groups.items()}
+    for name in sorted(counts):
+        if not coverage['train'].get(name):
+            warnings.append(f'Class {name!r} occurs only in evaluation drawings, never trained')
+        elif not coverage['val'].get(name) and not coverage['test'].get(name):
+            warnings.append(f'Class {name!r} absent from the evaluation drawings')
+    classes={name:i for i,name in enumerate(sorted(k for k,v in coverage['train'].items() if v>0))}
+    if not classes:raise ValueError('train partition contains no mapped, trusted symbol classes')
+    return {'format_version':1,'splits':splits,'split_groups':split_groups,
+            'class_ids':classes,'per_split_class_instances':coverage,
+            'source_images':docs,'warnings':warnings,
+            'deduplicated_negative_pages':duplicate_negatives,
+            'partial_training_enabled':allow_partial_training,
+            'holdout':'evaluation_folder',
+            'val_test_independent':len(eval_groups)>1,
+            'verification':{'source_group_verified':require_verified_groups,
+                            'all_images_hash_checked':True,
+                            'training_performed':False}}

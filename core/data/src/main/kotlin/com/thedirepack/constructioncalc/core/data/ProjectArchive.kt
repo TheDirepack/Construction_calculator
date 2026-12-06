@@ -12,7 +12,7 @@ internal object ProjectArchive {
     val zip = PdfZip("project.json", "project", maxTotalBytes = 512L * 1024 * 1024, maxPdfs = 200, requireAllPdfs = true)
 
     fun write(out: OutputStream, project: Project, now: Long, fileForHash: (String) -> File) =
-        write(out, project, now, fileForHash) { File("") }
+        write(out, project, now, fileForHash, photoFileForHash = { File("") })
 
     fun write(
         out: OutputStream,
@@ -20,6 +20,7 @@ internal object ProjectArchive {
         now: Long,
         fileForHash: (String) -> File,
         photoFileForHash: (String) -> File,
+        verifySourceHashes: Boolean = false,
     ) = zip.write(
         out = out,
         json = ProjectCodec.encode(project, exportedAt = now).encodeToByteArray(),
@@ -27,6 +28,8 @@ internal object ProjectArchive {
         fileForHash = fileForHash,
         photoHashes = photoHashes(project),
         photoFileForHash = photoFileForHash,
+        verifySourceHashes = verifySourceHashes,
+        createdAt = now,
     )
 
     fun read(input: InputStream, storePdf: (InputStream, String) -> Unit): Project =

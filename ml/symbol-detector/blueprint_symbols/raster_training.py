@@ -23,6 +23,7 @@ from .multiscale import ScaleTile, sample_tile
 from .augmentation import photometric
 from .degradation import degrade, choose_profile
 from .dataset_manifest import trusted_training_instance
+from .label_schema import load_training_page
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,7 @@ def read_records(annotation_paths: list[str | Path], *, classes: dict[str, int] 
     records=[]
     for annotation in annotation_paths:
         path = Path(annotation)
-        data = json.loads(path.read_text())
+        data = load_training_page(path)
         image = (path.parent / data['image_path']).resolve()
         if not image.is_file():
             raise FileNotFoundError(image)
@@ -87,9 +88,20 @@ class RasterTileDataset(Dataset):
                  target_symbol_pixels: tuple[tuple[int,int,float],...] | None = None,
                  degradation_profile: str | None = None,
                  class_balance_exponent: float = .5,
-                 cache_max_mb: int = 128):
+                 cache_max_mb: int = 128,
+                 scale_limits: tuple[float,float] = (.15, 32.),
+                 min_symbol_pixels: float = 0.,
+                 samples_per_record: list[int] | None = None):
         if not records or not classes or virtual_tiles_per_image <= 0 or size < 32:
             raise ValueError('invalid dataset parameters')
+        if samples_per_record is not None:
+            if len(samples_per_record) != len(records) or any(int(s) < 1 for s in samples_per_record):
+                raise ValueError('invalid samples_per_record')
+            self._sample_to_record: list[int] | None = [
+                ri for ri, count in enumerate(samples_per_record) for _ in range(int(count))
+            ]
+        else:
+            self._sample_to_record = None
         if min(source_scales) <= 0 or source_scales[1] < source_scales[0]:
             raise ValueError('invalid scale range')
         self.records=records
@@ -108,6 +120,14 @@ class RasterTileDataset(Dataset):
                 for lo,hi,weight in target_symbol_pixels):
                 raise ValueError('bad target symbol pixel bands')
         self.target_symbol_pixels = target_symbol_pixels
+        # Source pixels per tile pixel allowed when a symbol size is drawn:
+        # inference tiles the page at its native render (scale 1), so training
+        # stays near it instead of shrinking symbols to unreadable specks or
+        # blowing them up into blur.
+        if not 0 < scale_limits[0] <= scale_limits[1] or min_symbol_pixels < 0:
+            raise ValueError('bad scale limits')
+        self.scale_limits = (float(scale_limits[0]), float(scale_limits[1]))
+        self.min_symbol_pixels = float(min_symbol_pixels)
         self.degradation_profile = degradation_profile
         if not 0 <= class_balance_exponent <= 1:
             raise ValueError('class_balance_exponent must be in [0,1]')
@@ -117,6 +137,8 @@ class RasterTileDataset(Dataset):
                                      for cls,n in counts.items()}
 
     def __len__(self) -> int:
+        if self._sample_to_record is not None:
+            return len(self._sample_to_record)
         return len(self.records)*self.samples
 
     def set_epoch(self, epoch: int) -> None:
@@ -132,7 +154,8 @@ class RasterTileDataset(Dataset):
         """One tile as uint8 RGB (height, width, 3); data export uses this without PyTorch."""
         # Export consecutive tiles from the same source. Reading an 8K raster
         # from disk for every tile is unnecessarily expensive.
-        rec=self.records[index // self.samples]
+        rec_idx = self._sample_to_record[index] if self._sample_to_record is not None else (index // self.samples)
+        rec = self.records[rec_idx]
         # Stable single-worker reproducibility. Multiprocessing workers can
         # create distinct index subsets without sharing a mutable RNG state.
         rng=np.random.default_rng(np.random.SeedSequence([self.seed,self.epoch,index]))
@@ -161,7 +184,10 @@ class RasterTileDataset(Dataset):
             a,b,c,d=map(float,picked['bbox_xyxy'])
             extent=max(c-a,d-b)
             s=float(extent/target_px)
-            s=max(.15,min(32.,s))
+            s=max(self.scale_limits[0],min(self.scale_limits[1],s))
+            if self.min_symbol_pixels and extent/s < self.min_symbol_pixels:
+                # never shrink the picked symbol below a legible size
+                s=max(self.scale_limits[0],extent/self.min_symbol_pixels)
         else:
             s=float(np.exp(rng.uniform(np.log(self.scales[0]),np.log(self.scales[1]))))
         span=self.size*s

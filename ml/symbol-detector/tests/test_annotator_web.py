@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 fitz = pytest.importorskip("fitz")
+from annotator import document_labels  # noqa: E402
 from annotator.model import Sheet
 from annotator.web import (
     LabelingError, LabelingSession, RevisionConflict, make_handler,
@@ -76,7 +77,10 @@ def test_pdf_labeler_saves_safe_positive_only_page(tmp_path):
     assert next_page["revision"] is None
     assert next_page["document"]["instances"] == []
     assert next_page["document"]["annotation_completeness_verified"] is False
-    assert (tmp_path / "labels" / "electrical_p0001.json").is_file()
+    # Every page of the PDF is in one labels file; page 2 was never saved.
+    stored = document_labels.pages(tmp_path / "labels", "electrical")
+    assert list(stored) == [1] and stored[1]["instances"][0]["verified_ground_truth"] is True
+    assert not list((tmp_path / "labels").glob("*_p0001.json"))
 
 
 def test_verified_no_symbols_roundtrip_and_conflict_rejection(tmp_path):
@@ -116,7 +120,7 @@ def test_page_presence_proposals_are_read_only_and_source_hash_bound(tmp_path):
     page = session.page_state(0)
     assert page["page_presence_suggestion"]["suggestion"] == "possible_symbols"
     assert page["document"]["verified_no_symbols"] is False
-    assert not (tmp_path / "labels" / "source_p0001.json").exists()
+    assert not document_labels.pages(tmp_path / "labels", "source")
     forged = json.loads(suggestions.read_text())
     forged["documents"][0]["pages"][0]["verified_no_symbols"] = True
     suggestions.write_text(json.dumps(forged))
@@ -266,6 +270,10 @@ def test_http_local_ui_routes_save_token_and_conflict(tmp_path):
         assert code == 403
         code, data, _ = call("GET", "/etc/passwd")
         assert code == 404
+        code, data, _ = call("POST", "/api/prefetch", {"pages": [0]}, headers)
+        assert code == 200 and "queued" in json.loads(data)       # routed, not 404
+        code, data, _ = call("POST", "/api/prefetch", {"pages": [0]})
+        assert code == 403
     finally:
         server.shutdown()
         server.server_close()
@@ -278,7 +286,8 @@ def test_cli_sheet_model_roundtrip_preserves_review_metadata(tmp_path):
     box = dict(_box(), proposal_score=.91, proposal_neca_symbol_id="NECA_X",
                modifier_evidence=[{"attribute":"control_features","value":"dimmer"}])
     session.save(0, revision=None, instances=[box], rejected=[])
-    file = tmp_path / "output" / "drawing_p0001.json"
+    entry = document_labels.pages(tmp_path / "output", "drawing")[1]
+    file = document_labels.write_page_view(tmp_path / "output", "drawing", 1, entry, tmp_path / "views")
     legacy_cli = Sheet.load(file)
     copy_path = tmp_path / "roundtrip.json"
     legacy_cli.save(copy_path)
@@ -357,7 +366,8 @@ def test_document_browser_switching_and_server_export_import(tmp_path):
     assert export_res["success"] is True
     assert Path(export_res["path"]).is_file()
     assert export_res["total_instances"] == 1
-    assert export_res["pages_count"] == 1
+    assert export_res["pages_count"] == 2
+    assert export_res["annotated_pages_count"] == 1
 
     # Switch to plan_B
     new_state = session.switch_document("plan_B.pdf")
@@ -427,3 +437,196 @@ def test_http_lan_routes_and_document_selection(tmp_path):
         server.server_close()
         worker.join(timeout=10)
 
+
+def test_electrical_device_catalog_completeness_and_http_endpoint(tmp_path):
+    from annotator.model import discipline_for, load_electrical_device_catalog
+    from blueprint_symbols.catalog import FAMILIES
+
+    catalog = load_electrical_device_catalog()
+    assert catalog["summary"]["categories_count"] == 13
+    assert catalog["summary"]["total_devices"] == 180
+    assert len(catalog["categories"]) == 13
+    assert len(catalog["devices"]) == 180
+
+    pdf = _pdf(tmp_path / "catalog_plan.pdf", pages=1)
+    session = LabelingSession(pdf=pdf, out_dir=tmp_path / "labels")
+
+    seen_pairs = set()
+    by_label = {}
+    for dev in catalog["devices"]:
+        fam = dev["symbol_family"]
+        var = dev["symbol_variant"]
+        assert (fam, var) not in seen_pairs
+        seen_pairs.add((fam, var))
+        assert discipline_for(fam) == "electrical"
+        assert fam in FAMILIES["electrical"]
+        assert var in session.variants_by_family[fam]
+        by_label[dev["label"]] = dev
+
+    assert by_label["Card Reader - Long Range"]["symbol_family"] == "security_device"
+    assert by_label["Card Reader - Long Range"]["symbol_variant"] == "card_reader_long_range"
+    assert by_label["Fire Alarm Horn / Strobe"]["symbol_family"] == "fire_alarm_device"
+    assert by_label["Fire Alarm Horn / Strobe"]["symbol_variant"] == "horn_and_strobe"
+    # No separate wall/ceiling-mounted versions (merged into the plain device).
+    # (occupancy sensors excepted: their wall and ceiling mounts are different devices)
+    assert not [d for d in catalog["devices"] if d["symbol_variant"].endswith(("_wall", "_ceiling"))
+                and not d["symbol_variant"].startswith("occupancy_sensor")]
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(session))
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+        try:
+            conn.request("GET", "/api/session")
+            r1 = conn.getresponse()
+            session_body = json.loads(r1.read())
+            assert r1.status == 200
+            assert len(session_body["device_catalog"]["devices"]) == 180
+
+            conn.request("GET", "/api/device_catalog")
+            r2 = conn.getresponse()
+            cat_body = json.loads(r2.read())
+            assert r2.status == 200
+            assert len(cat_body["devices"]) == 180
+            assert len(cat_body["categories"]) == 13
+            labels = {d["label"]: d for d in cat_body["devices"]}
+            assert labels["Card Reader - Long Range"]["symbol_family"] == "security_device"
+            assert labels["Card Reader - Long Range"]["symbol_variant"] == "card_reader_long_range"
+            assert labels["Fire Alarm Horn / Strobe"]["symbol_family"] == "fire_alarm_device"
+            assert labels["Fire Alarm Horn / Strobe"]["symbol_variant"] == "horn_and_strobe"
+        finally:
+            conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=10)
+
+
+
+
+def test_switch_document_drops_previous_walls_and_page_presence(tmp_path):
+    bp_dir = tmp_path / "blueprints"
+    bp_dir.mkdir()
+    pdf1 = _pdf(bp_dir / "first.pdf", pages=2)
+    pdf2 = _pdf(bp_dir / "second.pdf", pages=2)
+
+    walls = tmp_path / "walls.json"
+    walls.write_text(json.dumps([{"start": [10, 10], "end": [200, 10]}]), encoding="utf-8")
+    presence = tmp_path / "presence.json"
+    presence.write_text(json.dumps({
+        "format_version": 1,
+        "purpose": "page_symbol_presence_review_queue",
+        "documents": [{
+            "source_pdf_sha256": hashlib.sha256(pdf1.read_bytes()).hexdigest(),
+            "pages": [{
+                "page_index": 0,
+                "suggestion": "possible_symbols",
+                "risk_terms": ["receptacle"],
+                "verified_no_symbols": False,
+                "eligible_as_supervised_negative": False,
+            }],
+        }],
+    }), encoding="utf-8")
+
+    session = LabelingSession(
+        pdf=pdf1, blueprints_dir=bp_dir, out_dir=tmp_path / "labels",
+        walls=walls, page_presence=presence,
+    )
+    state = session.page_state(0)
+    assert state["walls"]
+    assert state["page_presence_suggestion"]["suggestion"] == "possible_symbols"
+
+    session.switch_document("second.pdf")
+    state = session.page_state(0)
+    assert session.pdf == pdf2
+    assert state["walls"] == []
+    assert state["page_presence_suggestion"] is None
+
+
+def test_prefetch_renders_the_next_pdf_in_the_background(tmp_path, monkeypatch):
+    import time
+    import annotator.web as web
+    docs = tmp_path / "blueprints"
+    docs.mkdir()
+    first = _pdf(docs / "a_first.pdf", pages=2)
+    second = _pdf(docs / "b_second.pdf", pages=2)
+    labels = tmp_path / "labels"
+    session = LabelingSession(pdf=first, blueprints_dir=docs, out_dir=labels)
+    assert session.prefetch(str(second), [0]) == {"queued": True}
+    assert session.prefetch(str(second), [0]) == {"queued": False}      # deduplicated
+    sha = web.sha256_file(second)
+    deadline = time.time() + 60
+    while web._find_rendered(labels / "images", 0, session.dpi, sha) is None:
+        assert time.time() < deadline, "prefetch never rendered the page"
+        time.sleep(0.2)
+    # Switching now reuses the prefetched render instead of rendering again.
+    monkeypatch.setattr(web, "render_pdf_page",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered again")))
+    state = session.switch_document(str(second))
+    assert state["page_count"] == 2
+    with pytest.raises(LabelingError):
+        session.prefetch(str(tmp_path / "outside.pdf"), [0])
+
+
+def test_saved_pages_are_training_ready(tmp_path):
+    """Pages saved by the annotator load in the training split builder as-is."""
+    pytest.importorskip("cv2")
+    from blueprint_symbols.dataset_manifest import build_manifest
+    from blueprint_symbols.label_schema import EXHAUSTIVE_FAMILIES
+    blue = tmp_path / "blueprints_and_libraries" / "1_blueprints"
+    blue.mkdir(parents=True)
+    labels = tmp_path / "labels"
+    box = dict(_box(), symbol_family="receptacle", symbol_variant="duplex", review_status="accepted",
+               review_source="human", verified_ground_truth=True, uncertain=False)
+    for name in ("job_a", "job_b", "job_c", "job_d"):
+        pdf = _pdf(blue / f"{name}.pdf", pages=1)
+        doc = fitz.open(pdf)
+        doc[0].insert_text((20, 280), f"PROJECT {name.upper()}")      # distinct drawings
+        doc.saveIncr()
+        doc.close()
+        session = LabelingSession(pdf=pdf, out_dir=labels)
+        session.save(0, revision=None, instances=[box], rejected=[], metadata={"page_complete": True})
+    saved = document_labels.pages(labels, "job_a")[1]
+    assert saved["project_family_id"] == "file_1_blueprints_job_a" and saved["source_group_verified"] is True
+    assert saved["exhaustive_families"] == EXHAUSTIVE_FAMILIES
+    assert saved["annotation_completeness"] == "complete" and saved["annotation_scope"] == "exhaustive_electrical"
+    views = [document_labels.write_page_view(labels, n, 1, document_labels.pages(labels, n)[1],
+                                             tmp_path / "views") for n in ("job_a", "job_b", "job_c", "job_d")]
+    manifest = build_manifest(views, val_fraction=.25, test_fraction=.25)
+    assert sum(len(v) for v in manifest["splits"].values()) == 4
+
+    session = LabelingSession(pdf=blue / "job_a.pdf", out_dir=labels)
+    _, revision, _ = session.page_document(0)
+    pending = dict(box, review_status="unreviewed", review_source="manual_draft",
+                   verified_ground_truth=False, uncertain=True)
+    with pytest.raises(LabelingError, match="pending"):
+        session.save(0, revision=revision, instances=[pending], rejected=[],
+                     metadata={"page_complete": True})
+    with pytest.raises(LabelingError, match="exact device"):
+        session.save(0, revision=revision, instances=[dict(box, symbol_family="switch",
+                                                           symbol_variant="unspecified")],
+                     rejected=[], metadata={"page_complete": False})
+    session.save(0, revision=revision, instances=[pending], rejected=[], metadata={"page_complete": False})
+    partial = document_labels.pages(labels, "job_a")[1]
+    assert partial["exhaustive_families"] == [] and partial["annotation_scope"] == "positive_only"
+
+
+def test_triage_targets_shown_read_only_in_page_and_overview(tmp_path):
+    """document.json targets (page screener, DEVICES, text hits) reach the
+    labeler as hints on the page and in the overview, and never mark a page."""
+    pdf = _pdf(tmp_path / "flagged.pdf", pages=3)
+    out = tmp_path / "labels"
+    out.mkdir()
+    reason = ("openrouter_decisions:symbols=true;p=0.831;type=electrical_plan;"
+              "density=sparse;cats=lighting")
+    (out / "document.json").write_text(json.dumps({"targets": {"2": reason, "9": "out of range"}}))
+    session = LabelingSession(pdf=pdf, out_dir=out)
+    assert session.page_state(1)["triage"] == reason
+    assert session.page_state(0)["triage"] is None
+    assert session.page_overview()["triage"] == {1: reason}
+    assert session.page_state(1)["document"]["verified_no_symbols"] is False
+    assert not document_labels.pages(out, session.json_prefix)
+    (out / "document.json").write_text(json.dumps({"targets": {"3": "text:electrical"}}))
+    assert session.page_state(2)["triage"] == "text:electrical"
+    assert session.page_state(1)["triage"] is None

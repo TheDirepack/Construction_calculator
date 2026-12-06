@@ -30,6 +30,9 @@ class PlanPhotos internal constructor(
 
     fun garbageCollect(referencedHashes: Set<String>): Int = garbageCollect(directory, referencedHashes)
 
+    internal fun cleanupOrphanedTemps(olderThanMs: Long = Long.MAX_VALUE): Int =
+        cleanupOrphanedTemps(directory, olderThanMs)
+
     /**
      * Imports a photo from [uri], scales the longest edge down to [MAX_IMAGE_EDGE] pixels, and
      * re-encodes as a clean JPEG (stripping EXIF/GPS metadata) keyed by its SHA-256 hash.
@@ -68,9 +71,7 @@ class PlanPhotos internal constructor(
             while (maxSide / (sampleSize * 2) >= MAX_IMAGE_EDGE) {
                 sampleSize *= 2
             }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val decoded = BitmapFactory.decodeFile(rawTemp.absolutePath, decodeOpts)
-                ?: throw IOException("Couldn't decode this image.")
+            val decoded = decodeWithOomFallback(rawTemp.absolutePath, sampleSize)
             var scaled: Bitmap? = null
             val encodedBytes = try {
                 val curMax = max(decoded.width, decoded.height)
@@ -78,7 +79,11 @@ class PlanPhotos internal constructor(
                     val ratio = MAX_IMAGE_EDGE.toFloat() / curMax
                     val targetW = (decoded.width * ratio).roundToInt().coerceAtLeast(1)
                     val targetH = (decoded.height * ratio).roundToInt().coerceAtLeast(1)
-                    Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also { scaled = it }
+                    try {
+                        Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also { scaled = it }
+                    } catch (oom: OutOfMemoryError) {
+                        throw IOException("Not enough memory to scale this photo.", oom)
+                    }
                 } else {
                     decoded
                 }
@@ -92,11 +97,32 @@ class PlanPhotos internal constructor(
                 if (!decoded.isRecycled) decoded.recycle()
             }
             val staged = stage(encodedBytes.inputStream(), expectedHash = null, checkHeader = true)
-            commit(staged)
-            staged.sha256
+            try {
+                StorageMaintenance.retainImportedMedia(photos = listOf(staged.sha256))
+                commit(staged)
+                staged.sha256
+            } finally {
+                staged.temp.delete()
+            }
         } finally {
             rawTemp.delete()
         }
+    }
+
+    private fun decodeWithOomFallback(path: String, initialSampleSize: Int): Bitmap {
+        var sampleSize = initialSampleSize.coerceAtLeast(1)
+        var lastOom: OutOfMemoryError? = null
+        repeat(4) {
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            try {
+                return BitmapFactory.decodeFile(path, decodeOpts)
+                    ?: throw IOException("Couldn't decode this image.")
+            } catch (oom: OutOfMemoryError) {
+                lastOom = oom
+                sampleSize *= 2
+            }
+        }
+        throw IOException("This photo is too large to decode on this device.", lastOom)
     }
 
     internal class StagedPhoto(val sha256: String, internal val temp: File)
@@ -114,6 +140,8 @@ class PlanPhotos internal constructor(
             val digest = MessageDigest.getInstance("SHA-256")
             temp.outputStream().use { output ->
                 input.copyBounded(output, MAX_PHOTO_BYTES, digest)
+                output.flush()
+                output.fd.sync() // committed by rename; make sure the bytes are on disk first
             }
             val sha = digest.digest().joinToString("") { "%02x".format(it) }
             if (expectedHash != null && sha != expectedHash) {
@@ -133,8 +161,8 @@ class PlanPhotos internal constructor(
     internal fun commit(staged: StagedPhoto) {
         val destination = file(staged.sha256)
         try {
-            if (!destination.isFile && !staged.temp.renameTo(destination) && !destination.isFile) {
-                throw IOException("Couldn't save the photo.")
+            if (!PlanFiles.fileMatchesSha256(destination, staged.sha256, staged.temp.length())) {
+                AtomicFiles.moveIntoPlace(staged.temp, destination)
             }
         } finally {
             staged.temp.delete()
@@ -181,6 +209,16 @@ class PlanPhotos internal constructor(
                 head[10] == 'B'.code.toByte() &&
                 head[11] == 'P'.code.toByte()
 
+        internal fun cleanupOrphanedTemps(directory: File, olderThanMs: Long = Long.MAX_VALUE): Int {
+            if (!directory.isDirectory) return 0
+            var deleted = 0
+            directory.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }.orEmpty().forEach { entry ->
+                if (entry.lastModified() < olderThanMs && entry.delete()) deleted++
+            }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
+            return deleted
+        }
+
         internal fun garbageCollect(directory: File, referencedHashes: Set<String>): Int {
             if (!directory.isDirectory) return 0
             var deleted = 0
@@ -190,6 +228,7 @@ class PlanPhotos internal constructor(
                 if (!PlanFiles.isValidHash(hash)) return@forEach
                 if (hash !in referencedHashes && entry.delete()) deleted++
             }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
             return deleted
         }
     }

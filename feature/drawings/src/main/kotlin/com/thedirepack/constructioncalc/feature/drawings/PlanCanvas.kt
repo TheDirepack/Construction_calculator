@@ -43,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -74,12 +75,14 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.PlanExportCrop
 import com.thedirepack.constructioncalc.core.data.drawPlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
+import com.thedirepack.constructioncalc.core.model.PlanCustomSymbol
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanZone
 import com.thedirepack.constructioncalc.core.plans.LineMap
@@ -87,10 +90,15 @@ import com.thedirepack.constructioncalc.core.plans.SnapKind
 import com.thedirepack.constructioncalc.core.plans.SnapTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -100,11 +108,18 @@ import kotlin.math.roundToInt
 
 internal data class PageBitmap(val image: Bitmap, val width: Float, val height: Float)
 
-private const val PAGE_CACHE_KB = 32 * 1024
+private val PAGE_CACHE_KB = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(16 * 1024, 48 * 1024)
 
-private val pageBitmapCache = object : LruCache<String, PageBitmap>(PAGE_CACHE_KB) {
-    override fun sizeOf(key: String, value: PageBitmap): Int =
-        if (value.image.isRecycled) 1 else (value.image.allocationByteCount / 1024).coerceAtLeast(1)
+private val pageBitmapCacheLazy = lazy {
+    object : LruCache<String, PageBitmap>(PAGE_CACHE_KB) {
+        override fun sizeOf(key: String, value: PageBitmap): Int =
+            if (value.image.isRecycled) 1 else (value.image.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+}
+private val pageBitmapCache: LruCache<String, PageBitmap> get() = pageBitmapCacheLazy.value
+
+internal fun clearPageBitmapCache() {
+    if (pageBitmapCacheLazy.isInitialized()) pageBitmapCache.evictAll()
 }
 
 /** Keeps the latest function/callback even across capturing local `::fn` references whose `equals()` ignores captures. */
@@ -129,6 +144,12 @@ private sealed interface PageState {
     data class Error(val message: String) : PageState
 }
 
+internal sealed interface PageCountResult {
+    data class Loaded(val count: Int) : PageCountResult
+    data object OutOfMemory : PageCountResult
+    data object Failed : PageCountResult
+}
+
 internal fun pdfPageCount(file: File): Int =
     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
         // PdfRenderer owns the descriptor once construction succeeds. The outer scope also closes it
@@ -136,19 +157,48 @@ internal fun pdfPageCount(file: File): Int =
         PdfRenderer(descriptor).use { it.pageCount }
     }
 
+internal suspend fun probePdfPageCount(
+    file: File,
+    countPages: (File) -> Int = ::pdfPageCount,
+    onOutOfMemory: () -> Unit = { trimDrawingsMemory(aggressive = true) },
+): PageCountResult = withContext(Dispatchers.IO) {
+    try {
+        val count = countPages(file)
+        if (count > 0) PageCountResult.Loaded(count) else PageCountResult.Failed
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: OutOfMemoryError) {
+        onOutOfMemory()
+        PageCountResult.OutOfMemory
+    } catch (_: Exception) {
+        PageCountResult.Failed
+    }
+}
+
 internal fun loadPage(file: File, pageIndex: Int, maxPixels: Float = 2000f): PageBitmap =
     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
         PdfRenderer(descriptor).use { renderer ->
+            if (pageIndex !in 0 until renderer.pageCount) {
+                throw IOException("PDF page ${pageIndex + 1} is out of range.")
+            }
             renderer.openPage(pageIndex).use { page ->
+                if (page.width <= 0 || page.height <= 0) {
+                    throw IOException("PDF page ${pageIndex + 1} has invalid dimensions.")
+                }
                 val ratio = min(2.5f, maxPixels / maxOf(page.width, page.height))
                 val bitmap = Bitmap.createBitmap(
                     ceil(page.width * ratio).toInt().coerceAtLeast(1),
                     ceil(page.height * ratio).toInt().coerceAtLeast(1),
                     Bitmap.Config.ARGB_8888,
                 )
-                bitmap.eraseColor(android.graphics.Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                PageBitmap(bitmap, page.width.toFloat(), page.height.toFloat())
+                try {
+                    bitmap.eraseColor(android.graphics.Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    PageBitmap(bitmap, page.width.toFloat(), page.height.toFloat())
+                } catch (error: Throwable) {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                    throw error
+                }
             }
         }
     }
@@ -346,6 +396,8 @@ internal fun PlanCanvas(
     selectedZone: String?,
     lines: List<CanvasLine>,
     marks: List<PlanMark>,
+    /** Artwork for `custom:` symbol marks on this drawing. */
+    customSymbols: List<PlanCustomSymbol> = emptyList(),
     pending: PlanPoint?,
     lineMap: LineMap?,
     snapEnabled: Boolean,
@@ -393,6 +445,7 @@ internal fun PlanCanvas(
     eraserSizeDp: Int = 16,
     liveMeasureLabel: ((PlanPoint, PlanPoint) -> String?)? = null,
     onTapStagedRef: ((String) -> Unit)? = null,
+    hudBottomPadding: Dp = 6.dp,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -404,7 +457,7 @@ internal fun PlanCanvas(
     val selected by rememberUpdatedState(selectedMark)
     val currentMarks by rememberUpdatedState(marks)
     val moveMark by rememberLatest(onMoveMark)
-    val cacheKey = "${file.absolutePath}#$pageIndex"
+    val cacheKey = "${file.absolutePath}#${file.length()}#${file.lastModified()}#$pageIndex"
     val cachedPage = remember(cacheKey) {
         pageBitmapCache.get(cacheKey)?.takeUnless { it.image.isRecycled }
     }
@@ -417,10 +470,16 @@ internal fun PlanCanvas(
             value = try {
                 // A short pause so paging quickly through a set doesn't render every page passed.
                 delay(PAGE_DEBOUNCE_MS)
-                val loaded = PdfWork.render { loadPage(file, pageIndex) }
+                val loaded = try {
+                    PdfWork.render { loadPage(file, pageIndex) }
+                } catch (_: OutOfMemoryError) {
+                    clearPageBitmapCache()
+                    clearThumbnailCache()
+                    PdfWork.render { loadPage(file, pageIndex, maxPixels = 1024f) }
+                }
                 pageBitmapCache.put(cacheKey, loaded)
                 PageState.Loaded(loaded)
-            } catch (error: java.io.IOException) {
+            } catch (error: IOException) {
                 PageState.Error("This PDF page could not be opened.")
             } catch (error: IllegalArgumentException) {
                 PageState.Error("This PDF page is unavailable.")
@@ -512,10 +571,24 @@ internal fun PlanCanvas(
                 val viewport = remember(page, quarterTurns) {
                     PageViewport(quarterTurns).apply {
                         if (views.getInt("$viewKey/rotation", 0) == quarterTurns) {
-                            zoom = views.getFloat("$viewKey/zoom", FIT_CANVAS_ZOOM).coerceIn(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM)
-                            scroll = Offset(views.getFloat("$viewKey/x", 0f), views.getFloat("$viewKey/y", 0f))
+                            val savedZoom = views.getFloat("$viewKey/zoom", FIT_CANVAS_ZOOM)
+                            val savedX = views.getFloat("$viewKey/x", 0f)
+                            val savedY = views.getFloat("$viewKey/y", 0f)
+                            if (savedZoom.isFinite()) {
+                                zoom = savedZoom.coerceIn(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM)
+                            }
+                            if (savedX.isFinite() && savedY.isFinite()) {
+                                scroll = Offset(savedX, savedY)
+                            }
                         }
                     }
+                }
+                LaunchedEffect(viewport, viewKey, quarterTurns) {
+                    snapshotFlow { Triple(viewport.zoom, viewport.scroll.x, viewport.scroll.y) }
+                        .collectLatest { (z, x, y) ->
+                            delay(400L)
+                            saveViewportState(views, viewKey, quarterTurns, z, x, y)
+                        }
                 }
                 DisposableEffect(viewport, viewKey) {
                     setCropProvider {
@@ -526,11 +599,7 @@ internal fun PlanCanvas(
                     onDispose {
                         viewport.cancelAnimations()
                         setCropProvider(null)
-                        views.edit().putInt("$viewKey/rotation", quarterTurns)
-                            .putFloat("$viewKey/zoom", viewport.zoom)
-                            .putFloat("$viewKey/x", viewport.scroll.x)
-                            .putFloat("$viewKey/y", viewport.scroll.y)
-                            .apply()
+                        saveViewportState(views, viewKey, quarterTurns, viewport.zoom, viewport.scroll.x, viewport.scroll.y)
                     }
                 }
                 var markPreview by remember(page, mode) { mutableStateOf<PlanMark?>(null) }
@@ -546,14 +615,6 @@ internal fun PlanCanvas(
                 var stylusHovering by remember(page) { mutableStateOf(false) }
                 var lastStylusActivityMs by remember(page) { mutableStateOf(0L) }
                 var regionTile by remember(page) { mutableStateOf<RegionTile?>(null) }
-
-                // Recycle high-zoom region tiles cleanly whenever replaced or disposed.
-                DisposableEffect(regionTile) {
-                    val tile = regionTile
-                    onDispose {
-                        tile?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-                    }
-                }
 
                 // Quantized tile request key so high-zoom vector PDFs re-render crisply after pan/zoom settles.
                 val tileKey = remember(
@@ -580,15 +641,21 @@ internal fun PlanCanvas(
                     val t = viewport.transform(page)
                     val maxSide = max(visible.width(), visible.height()).coerceAtLeast(1f)
                     val targetScale = min(t.scale, MAX_TILE_PIXELS / maxSide).coerceAtLeast(1f)
-                    val rendered = try {
-                        PdfWork.render { renderRegion(file, pageIndex, visible, targetScale) }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    if (rendered != null) {
+                    var rendered: Bitmap? = null
+                    try {
+                        rendered = PdfWork.render { renderRegion(file, pageIndex, visible, targetScale) }
+                        if (!isActive) {
+                            if (!rendered.isRecycled) rendered.recycle()
+                            return@LaunchedEffect
+                        }
                         regionTile = RegionTile(rendered, visible, targetScale)
+                        rendered = null
+                    } catch (cancelled: CancellationException) {
+                        if (rendered != null && !rendered.isRecycled) rendered.recycle()
+                        throw cancelled
+                    } catch (_: OutOfMemoryError) {
+                        clearPageBitmapCache()
+                    } catch (_: Throwable) {
                     }
                 }
 
@@ -1187,6 +1254,7 @@ internal fun PlanCanvas(
                                 markPaint,
                                 markPath,
                                 currentDimensionLabel,
+                                customSymbols,
                             )
                         }
                         (markPreview ?: selectedMark)?.let { mark ->
@@ -1389,7 +1457,7 @@ internal fun PlanCanvas(
                         color = MaterialTheme.colorScheme.surface,
                         shape = MaterialTheme.shapes.medium,
                         shadowElevation = 2.dp,
-                        modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
+                        modifier = Modifier.align(Alignment.BottomStart).padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = hudBottomPadding),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
@@ -1417,7 +1485,7 @@ internal fun PlanCanvas(
                     color = MaterialTheme.colorScheme.surface,
                     shape = MaterialTheme.shapes.medium,
                     shadowElevation = 2.dp,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = hudBottomPadding),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
@@ -1632,3 +1700,20 @@ private const val TILE_CLEAR_THRESHOLD = 1.7f
 private const val TILE_DEBOUNCE_MS = 120L
 private const val PAGE_DEBOUNCE_MS = 150L
 private const val MAX_TILE_PIXELS = 2048f
+
+private fun saveViewportState(
+    views: android.content.SharedPreferences,
+    viewKey: String,
+    quarterTurns: Int,
+    zoom: Float,
+    x: Float,
+    y: Float,
+) {
+    if (!zoom.isFinite() || !x.isFinite() || !y.isFinite()) return
+    views.edit()
+        .putInt("$viewKey/rotation", quarterTurns)
+        .putFloat("$viewKey/zoom", zoom.coerceIn(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM))
+        .putFloat("$viewKey/x", x)
+        .putFloat("$viewKey/y", y)
+        .apply()
+}

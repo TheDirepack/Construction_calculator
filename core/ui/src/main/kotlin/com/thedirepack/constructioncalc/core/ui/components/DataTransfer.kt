@@ -8,9 +8,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -20,13 +26,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.BackupSections
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
+import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.model.AppFile
 import com.thedirepack.constructioncalc.core.model.AppFileCodec
 import com.thedirepack.constructioncalc.core.model.BackupDocument
@@ -38,6 +49,7 @@ import com.thedirepack.constructioncalc.core.ui.tool.LocalTools
 import com.thedirepack.constructioncalc.core.ui.tool.titleOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -89,9 +101,43 @@ class BackupExporter internal constructor(
 )
 
 private data class BackupExportRequest(
+    val sections: BackupSections,
     val backup: BackupDocument,
     val label: String,
     val share: Boolean,
+)
+
+private data class PendingBackupExport(
+    val projects: Boolean,
+    val settings: Boolean,
+    val toolData: Boolean,
+    val recents: Boolean,
+    val incompleteMedia: Boolean,
+) {
+    fun toSections() = BackupSections(
+        projects = projects,
+        settings = settings,
+        toolData = toolData,
+        recents = recents,
+    )
+}
+
+private val PendingBackupExportSaver = listSaver<PendingBackupExport?, Any>(
+    save = { item ->
+        if (item == null) emptyList()
+        else listOf(item.projects, item.settings, item.toolData, item.recents, item.incompleteMedia)
+    },
+    restore = { saved ->
+        if (saved.size == 5) {
+            PendingBackupExport(
+                projects = saved[0] as Boolean,
+                settings = saved[1] as Boolean,
+                toolData = saved[2] as Boolean,
+                recents = saved[3] as Boolean,
+                incompleteMedia = saved[4] as Boolean,
+            )
+        } else null
+    },
 )
 
 private fun List<String>.backupMediaDetails(): String = buildString {
@@ -105,17 +151,32 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
     val services = LocalAppServices.current
     val tools = LocalTools.current
     val scope = rememberCoroutineScope()
-    var pending by remember { mutableStateOf<BackupDocument?>(null) }
+    var pending by rememberSaveable(stateSaver = PendingBackupExportSaver) { mutableStateOf<PendingBackupExport?>(null) }
     var incompleteRequest by remember { mutableStateOf<BackupExportRequest?>(null) }
     var missingMedia by remember { mutableStateOf<List<String>>(emptyList()) }
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(ProjectSharing.ZIP_MIME_TYPE)) { uri ->
-        val backup = pending
+        val token = pending
         pending = null
-        if (uri == null || backup == null) return@rememberLauncherForActivityResult
+        if (uri == null || token == null) return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching { withContext(Dispatchers.IO) { ProjectSharing.writeBackup(context, uri, backup) } }
-                .onSuccess { onMessage(if (backup.incompleteMedia) "Incomplete backup saved" else "Backup saved") }
-                .onFailure { onMessage(it.message ?: "Couldn't save the file") }
+            try {
+                val backup = withContext(Dispatchers.IO) {
+                    services.projects.loaded.first { it }
+                    services.projects.flush()
+                    val doc = services.backup.create(token.toSections()).let {
+                        if (token.incompleteMedia) it.copy(incompleteMedia = true) else it
+                    }
+                    ProjectSharing.writeBackup(context, uri, doc)
+                    doc
+                }
+                onMessage(if (backup.incompleteMedia) "Incomplete backup saved" else "Backup saved")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                onMessage("Not enough memory to save the backup")
+            } catch (failure: Exception) {
+                onMessage(failure.message ?: "Couldn't save the file")
+            }
         }
     }
 
@@ -132,7 +193,13 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
                 onMessage("No app available to share with")
             }
         } else {
-            pending = request.backup
+            pending = PendingBackupExport(
+                projects = request.sections.projects,
+                settings = request.sections.settings,
+                toolData = request.sections.toolData,
+                recents = request.sections.recents,
+                incompleteMedia = request.backup.incompleteMedia,
+            )
             saver.launch(name)
         }
     }
@@ -141,10 +208,12 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
         scope.launch {
             try {
                 val (backup, missing) = withContext(Dispatchers.IO) {
+                    services.projects.loaded.first { it }
+                    services.projects.flush()
                     val backup = services.backup.create(sections)
                     backup to ProjectSharing.missingBackupMedia(context, backup)
                 }
-                val request = BackupExportRequest(backup, label, share)
+                val request = BackupExportRequest(sections, backup, label, share)
                 if (missing.isEmpty()) {
                     export(request)
                 } else {
@@ -153,6 +222,8 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: OutOfMemoryError) {
+                onMessage("Not enough memory to create the backup")
             } catch (failure: Exception) {
                 onMessage(failure.message ?: "Couldn't create the backup")
             }
@@ -174,6 +245,8 @@ fun rememberBackupExporter(onMessage: (String) -> Unit): BackupExporter {
                             export(request.copy(backup = request.backup.copy(incompleteMedia = true)))
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: OutOfMemoryError) {
+                            onMessage("Not enough memory to create the backup")
                         } catch (failure: Exception) {
                             onMessage(failure.message ?: "Couldn't create the backup")
                         }
@@ -209,48 +282,143 @@ fun ImportFileDialog(file: AppFile, onFinished: (message: String, openProjectId:
     }
 }
 
+private enum class ImportConflictOption(val title: String, val confirmLabel: String) {
+    NEW_REVISION("Add as new revision (Recommended)", "Add as new revision"),
+    MERGE("Merge changes", "Merge changes"),
+    OVERWRITE("Overwrite existing", "Overwrite"),
+}
+
 @Composable
 private fun ImportProjectDialog(project: Project, onFinished: (String, String?) -> Unit, onDismiss: () -> Unit) {
     val services = LocalAppServices.current
     val all by services.projects.projects.collectAsStateWithLifecycle()
     val existing = all.firstOrNull { it.id == project.id }
     val info = "${project.runs.size} runs · ${project.itemCount} items · updated ${formatDate(project.updatedAt)}"
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (existing == null) "Import “${project.name}”?" else "You already have “${existing.name}”") },
-        text = {
-            Text(
-                if (existing == null) {
-                    info
-                } else {
-                    "This file: $info\nOn this device: updated ${formatDate(existing.updatedAt)}" +
-                        (if (project.updatedAt < existing.updatedAt) "\nThe copy on this device is newer." else "") +
-                        (if (existing.archived) "\nYours is archived (read-only), so this file can only be added as a copy." else "")
-                },
-            )
-        },
-        confirmButton = {
-            TextButton(enabled = existing?.archived != true, onClick = {
-                if (existing == null) {
+    if (existing == null) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Import “${project.name}”?") },
+            text = { Text(info) },
+            confirmButton = {
+                TextButton(onClick = {
                     val imported = services.projects.import(project)
                     onFinished("Imported ${imported.name}", imported.id)
-                } else {
-                    services.projects.replace(project)
-                    onFinished("Replaced ${project.name}", project.id)
+                }) { Text("Import") }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        )
+        return
+    }
+
+    var selected by remember(existing.id) { mutableStateOf(ImportConflictOption.NEW_REVISION) }
+    val effectiveSelected = if (existing.archived) ImportConflictOption.NEW_REVISION else selected
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("You already have “${existing.name}”") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "This file: $info\nOn this device: updated ${formatDate(existing.updatedAt)}" +
+                        (if (project.updatedAt < existing.updatedAt) "\nThe copy on this device is newer." else "") +
+                        (if (existing.archived) "\nYours is archived (read-only), so it can only be added as a new revision." else ""),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ImportConflictOption.entries.forEach { option ->
+                        val enabled = option == ImportConflictOption.NEW_REVISION || !existing.archived
+                        val detail = when (option) {
+                            ImportConflictOption.NEW_REVISION -> "Keeps your existing project untouched and creates an incremented (Rev N) copy."
+                            ImportConflictOption.MERGE -> if (enabled) {
+                                "Adds incoming runs, items, panels, circuits, groups, and drawings without deleting existing data."
+                            } else {
+                                "Disabled while the existing project is archived."
+                            }
+                            ImportConflictOption.OVERWRITE -> if (enabled) {
+                                "Replaces your local copy with this file."
+                            } else {
+                                "Disabled while the existing project is archived."
+                            }
+                        }
+                        val destructive = option == ImportConflictOption.OVERWRITE && enabled
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .selectable(
+                                    selected = effectiveSelected == option,
+                                    enabled = enabled,
+                                    role = Role.RadioButton,
+                                    onClick = { selected = option },
+                                )
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            RadioButton(
+                                selected = effectiveSelected == option,
+                                onClick = null,
+                                enabled = enabled,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    option.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (effectiveSelected == option) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = when {
+                                        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                                        destructive -> MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.onSurface
+                                    },
+                                )
+                                Text(
+                                    detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (enabled) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
-            }) { Text(if (existing == null) "Import" else "Replace mine") }
-        },
-        dismissButton = {
-            Row {
-                if (existing != null) {
-                    TextButton(onClick = {
-                        val copy = services.projects.import(project) // existing id → saved as a copy
-                        onFinished("Imported as ${copy.name}", copy.id)
-                    }) { Text("Keep both") }
-                }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
             }
         },
+        confirmButton = {
+            val enabled = effectiveSelected == ImportConflictOption.NEW_REVISION || !existing.archived
+            TextButton(
+                enabled = enabled,
+                onClick = {
+                    when (effectiveSelected) {
+                        ImportConflictOption.NEW_REVISION -> {
+                            val revision = services.projects.importAsRevision(project)
+                            onFinished("Imported ${revision.name}", revision.id)
+                        }
+                        ImportConflictOption.MERGE -> {
+                            val merged = services.projects.mergeProject(project)
+                            onFinished("Merged into ${merged.name}", merged.id)
+                        }
+                        ImportConflictOption.OVERWRITE -> {
+                            services.projects.replace(project)
+                            onFinished("Overwrote ${project.name}", project.id)
+                        }
+                    }
+                },
+            ) {
+                Text(
+                    effectiveSelected.confirmLabel,
+                    color = if (effectiveSelected == ImportConflictOption.OVERWRITE) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 
@@ -321,12 +489,20 @@ private fun RestoreBackupDialog(backup: BackupDocument, onFinished: (String, Str
                     val selectedMode = mode
                     restoring = true
                     error = null
+                    val appContext = context.applicationContext
                     scope.launch {
                         try {
                             val report = services.backup.restore(backup, sections, selectedMode)
+                            if (sections.projects && selectedMode == ProjectMergeMode.REPLACE) {
+                                services.backgroundScope.launch {
+                                    StorageMaintenance.garbageCollectMedia(appContext, services.projects)
+                                }
+                            }
                             onFinished(report.toString(), null)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: OutOfMemoryError) {
+                            error = "Not enough memory to restore this backup."
                         } catch (failure: Exception) {
                             error = failure.message ?: "The backup could not be restored."
                         } finally {

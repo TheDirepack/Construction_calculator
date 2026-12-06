@@ -1,6 +1,5 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
-import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -78,6 +77,8 @@ internal fun SheetBrowser(
             searchPdfText(context.applicationContext, drawingSha256, file, query)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: OutOfMemoryError) {
+            PdfTextMatches(status = "Not enough memory to search text in this PDF.")
         } catch (_: Exception) {
             PdfTextMatches(status = "PDF text could not be read.")
         }
@@ -92,7 +93,6 @@ internal fun SheetBrowser(
         }.toList()
     }
     val listState = rememberLazyListState(page)
-    val previews = remember(file) { LruCache<Int, ImageBitmap>(24) }
     val searching = includePdfText && query.isNotEmpty() && textMatches == null
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -170,7 +170,6 @@ internal fun SheetBrowser(
                             label = sheetLabels[index],
                             current = index == page,
                             favorite = index in visits.favorites,
-                            previews = previews,
                             onOpen = { onPage(index) },
                             onFavorite = { onFavorite(index) },
                         )
@@ -196,7 +195,6 @@ private fun SheetRow(
     label: SheetLabel?,
     current: Boolean,
     favorite: Boolean,
-    previews: LruCache<Int, ImageBitmap>,
     onOpen: () -> Unit,
     onFavorite: () -> Unit,
 ) {
@@ -209,7 +207,7 @@ private fun SheetRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            SheetThumbnail(file, index, previews)
+            SheetThumbnail(file, index)
             Column {
                 Text(name, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 label?.title?.takeIf(String::isNotBlank)?.let {
@@ -259,14 +257,18 @@ private fun SheetLabelDialog(
 }
 
 @Composable
-private fun SheetThumbnail(file: File, page: Int, previews: LruCache<Int, ImageBitmap>) {
-    val image by produceState(previews.get(page), file, page) {
+private fun SheetThumbnail(file: File, page: Int) {
+    val key = thumbnailCacheKey(file, page, 144)
+    val image by produceState(cachedThumbnail(key), key) {
         if (value != null) return@produceState
         value = try {
             PdfWork.render { loadPage(file, page, 144f).image.asImageBitmap() }
-                .also { previews.put(page, it) }
+                .also { cacheThumbnail(key, it) }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: OutOfMemoryError) {
+            clearThumbnailCache()
+            null
         } catch (_: Exception) {
             null
         }

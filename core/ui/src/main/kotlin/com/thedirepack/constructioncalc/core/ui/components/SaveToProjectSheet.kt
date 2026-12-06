@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +46,8 @@ import com.thedirepack.constructioncalc.core.ui.fractionText
 import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
 import com.thedirepack.constructioncalc.core.ui.tool.ItemDraft
 import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
+
+import kotlinx.coroutines.launch
 
 private const val NEW = "\u0000new"
 
@@ -105,7 +108,23 @@ fun SaveToProjectSheet(
     val route = draft.route
     var useRoute by remember(projectId, runId) { mutableStateOf(route != null && project?.run(runId)?.path.isNullOrEmpty()) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var pendingSave by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    fun confirmSave(id: String, message: String) {
+        pendingSave = id to message
+        saving = true
+        error = null
+        scope.launch {
+            error = services.projects.awaitSave(id)
+            saving = false
+            if (error == null) onSaved(message)
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = { if (!saving) onDismiss() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             Modifier
                 .padding(horizontal = 24.dp)
@@ -218,14 +237,21 @@ fun SaveToProjectSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(onClick = onDismiss, enabled = !saving) { Text("Cancel") }
                 Button(
+                    enabled = !saving,
                     onClick = {
+                        pendingSave?.let { (id, message) ->
+                            services.projects.retryPendingWrites()
+                            confirmSave(id, message)
+                            return@Button
+                        }
                         val now = services.clock()
                         val itemTitle = title.trim().ifEmpty { draft.title }
                         if (updateExisting && editing != null && editingProject != null) {
-                            services.projects.edit(editingProject.id) { p, t ->
+                            val updatedProject = services.projects.edit(editingProject.id) { p, t ->
                                 val updated = p.updateItem(editing.id, t) {
                                     it.copy(title = itemTitle, note = note.trim(), inputs = draft.inputs, results = draft.results, summary = draft.summary)
                                 }
@@ -237,7 +263,7 @@ fun SaveToProjectSheet(
                                     updated
                                 }
                             }
-                            onSaved("Updated “$itemTitle”")
+                            if (updatedProject != null) confirmSave(editingProject.id, "Updated “$itemTitle”")
                             return@Button
                         }
                         val targetProject = if (projectId == NEW) {
@@ -259,7 +285,7 @@ fun SaveToProjectSheet(
                             results = draft.results,
                             summary = draft.summary,
                         )
-                        services.projects.edit(targetProject.id) { p, t ->
+                        val savedProject = services.projects.edit(targetProject.id) { p, t ->
                             var updated = p.addItem(targetRun.id, item, t)
                             if (addBends && bends.isNotEmpty()) {
                                 updated = updated.addBendsToRunPath(targetRun.id, item.id, bends, t)
@@ -276,10 +302,11 @@ fun SaveToProjectSheet(
                             }
                             updated
                         }
+                        if (savedProject == null) return@Button
                         services.settings.setActiveTarget(targetProject.id, targetRun.id)
-                        onSaved("Saved to ${targetProject.name} › ${targetRun.name}")
+                        confirmSave(targetProject.id, "Saved to ${targetProject.name} › ${targetRun.name}")
                     },
-                ) { Text(if (updateExisting) "Update" else "Save") }
+                ) { Text(if (saving) "Saving…" else if (pendingSave != null) "Retry save" else if (updateExisting) "Update" else "Save") }
             }
             Spacer(Modifier.height(8.dp))
         }
