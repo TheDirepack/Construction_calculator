@@ -369,3 +369,21 @@ def test_native_yolo_loss_gains_plan(tmp_path):
     for value in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="loss gains"):
             plan(data, distance_gain=value)
+
+
+def test_scratch_and_ssl_training_plan_same_recipe(tmp_path):
+    data = tmp_path / "data.yaml"
+    data.write_text("names:\n  0: receptacle.duplex\n")
+    weights = tmp_path / "backbone.pt"
+    weights.write_bytes(b"test checkpoint identity")
+    opts = dict(batch=12, nominal_batch=64, epochs=300, lr0=.003,
+                distance_gain=6., scale=.2, real_patience=12)
+    scratch = plan(data, **opts)
+    ssl = plan(data, init_weights=weights, **opts)
+    assert scratch["initialization"] == "random" and not scratch["pretrained"]
+    assert "init_checkpoint" not in scratch
+    assert ssl["initialization"] == "blueprint_checkpoint_verified_transfer"
+    for key in ("epochs", "batch", "nbs", "planned_effective_batch", "lr0",
+                "dfl", "scale", "box", "cls", "warmup_epochs"):
+        assert scratch[key] == ssl[key]
+    assert scratch["planned_effective_batch"] == 60

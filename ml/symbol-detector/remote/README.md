@@ -397,7 +397,7 @@ journalctl --user -fu bps-phase2-v4.service
 
 The script writes to `work/phase2_v4/` by default, preserves incomplete
 exports rather than deleting them (`rm -rf`), and defaults to batch 12,
-512px tiles, and 200 epochs (`PHASE2_BATCH`, `PHASE2_EPOCHS`, `PHASE2_RUN_NAME`,
+512px tiles, and up to 300 epochs (`PHASE2_BATCH`, `PHASE2_EPOCHS`, `PHASE2_RUN_NAME`,
 `PHASE2_WORK`). A prepared directory freezes the input inventory; preflight
 rechecks annotation and image hashes, including held-out pages. Use a new
 `PHASE2_WORK` after editing labels or changing data-preparation settings.
@@ -423,10 +423,43 @@ and `PHASE2_DISTANCE_GAIN` (YOLO26's `dfl` parameter weights normalized L1 box
 distances, not distribution focal loss). All existing role/hard-negative
 weights are exposed as `PHASE2_*` overrides in the launcher.
 
+Research-informed Phase 2 starting recipe (not a measured accuracy claim):
+
+| Setting | New launcher default | Prior v4 |
+| --- | --- | --- |
+| Initialization | Own SSL backbone; optional supervised scratch | Own SSL backbone |
+| Epoch cap | 300 | 200 |
+| MuSGD initial LR | 0.003 | 0.0015 |
+| Warmup / final LR factor | 3 / 0.01 | 3 / 0.01 |
+| Physical / nominal batch | 12 / 64 (~60 after warmup) | 12 / 64 |
+| Box / classification / distance gains | 7.5 / 0.5 / 6 | 7.5 / 0.5 / 1.5 |
+| Online scale / translate | 0.2 / 0.05 | 0.5 / 0.05 |
+| Real-eval patience | 12 evaluations | 8 evaluations |
+
+The official YOLO26 supervised Objects365 pretraining stage used 150 epochs
+at 640px, batch 128, MuSGD LR .01, distance gain 6, momentum .937 and weight
+decay .0005. Its COCO stage is **not** a random-initialization recipe. Other
+scratch-trained nano YOLO studies use 300 epochs and SGD LR .01 with smaller
+physical batches. LR .003 is deliberately conservative for our effective
+batch, P2 head and amplified role-aware classification gradients; it is not
+a universal scaling law. Keep real-page early stopping and all role penalties.
+Do not copy mosaic, mixup, flips or color jitter from natural-image training:
+they can violate partial-label masks or change electrical symbol semantics.
+
+With the same prepared `PHASE2_WORK`, run the default SSL initialization and
+a supervised scratch control with `PHASE2_FROM_SCRATCH=1` and a distinct
+`PHASE2_RUN_NAME`. The scratch control passes no weights and does not require a
+pretrained checkpoint; all other training settings are identical. If explicitly
+warm-starting an already trained detector, a smaller LR (e.g. .0015) may be
+appropriate. To reproduce the prior recipe, override
+`PHASE2_EPOCHS=200 PHASE2_LR0=0.0015 PHASE2_DISTANCE_GAIN=1.5
+PHASE2_SCALE_AUG=0.5 PHASE2_REAL_PATIENCE=8`.
+
 Training comparisons (hypotheses, not measured improvements):
-- Keep prepared data, initial weights, training seed and evaluation settings
-  fixed. Use a fresh run name for each comparison.
-- First test `PHASE2_SCALE_AUG=0.2` against 0.5. Existing tile export already
+- Keep prepared data, initialization (except the explicit scratch control),
+  training seed and evaluation settings fixed. Use a fresh run name for each.
+- Compare the prior recipe and new starting recipe. If the new recipe regresses,
+  isolate LR, distance gain and scale changes. Existing tile export already
   varies symbol size; excessive online scaling may erase small distinctions.
 - If recall is poor while blank-page FPs are low, test a lower
   `PHASE2_HARD_NEG_BASE_WEIGHT` (e.g. 0.25) without changing hard-negative
@@ -441,12 +474,21 @@ Training comparisons (hypotheses, not measured improvements):
 References: [YOLO26 training recipe](https://docs.ultralytics.com/guides/yolo26-training-recipe),
 [engineering schematic detection study](https://doi.org/10.3390/electronics15173785),
 [Focal Loss](https://arxiv.org/abs/1708.02002),
-[Equalization Loss v2](https://arxiv.org/abs/2012.08548).
+[Equalization Loss v2](https://arxiv.org/abs/2012.08548),
+[scratch-trained nano YOLO comparison](https://doi.org/10.3390/math14142634),
+[YOLOv5 scratch settings](https://github.com/ultralytics/yolov5/blob/master/data/hyps/hyp.scratch-low.yaml),
+[Rethinking ImageNet Pre-training](https://arxiv.org/abs/1811.08883).
 The published schematic study used fully annotated single-supplier sheets
 and COCO initialization; its results are not a direct benchmark for this
 partial-label, blueprint-only detector.
 
 Existing run directories are preserved: use a new run name when warm-starting.
+Phase 1 SSL remains at 60 epochs × 8190 views (491,400 views, 35,100 updates at
+batch 14). Its reconstruction objective differs from supervised detection;
+retain MuSGD LR .005 until downstream accuracy establishes a better setting.
+`SSL_LR` and `SSL_OPTIMIZER` allow controlled comparisons; preserve the largest
+physical batch that fits since gradient accumulation does not increase the
+BatchNorm sample count per forward pass.
 SSL warm-start verifies the complete model or exact backbone tensor map; SGD
 and MuSGD both exclude the frozen Detect head. SSL aggregates detached metrics
 on the device instead of synchronizing for each loss scalar; Phase 2 computes
