@@ -243,3 +243,11 @@ def test_ssl_tensor_statistics_match_float_statistics_and_updates():
     for k in reports[0]:
         assert reports[0][k] == pytest.approx(reports[1][k], abs=1e-6)
     assert all(torch.equal(a, b) for a, b in zip(model.parameters(), reference.parameters()))
+
+
+def test_ssl_checkpoint_monitor_does_not_substitute_training_for_failed_validation():
+    from scripts_pretrain_ssl import ssl_checkpoint_monitor
+    assert ssl_checkpoint_monitor(.1, .2, has_validation=True) == .2
+    assert ssl_checkpoint_monitor(.1, float("nan"), has_validation=True) == float("inf")
+    assert ssl_checkpoint_monitor(.1, float("inf"), has_validation=True) == float("inf")
+    assert ssl_checkpoint_monitor(.1, float("nan"), has_validation=False) == .1

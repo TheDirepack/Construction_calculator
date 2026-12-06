@@ -287,8 +287,18 @@ def test_role_aware_bce_and_partial_detection_loss(tmp_path):
     assert loss[0, 2, 1].item() > 0.0   # partial positive active
     # Blank confident FP penalty >> synthetic bg penalty at identical logit=2.0:
     assert loss[3, 0, 0].item() > loss[1, 0, 0].item() * 4.0
-    # Real complete far bg >> near bg at identical logit=2.0:
-    assert loss[2, 0, 0].item() > loss[2, 1, 0].item() * 2.0
+    # The one eligible far entry for this tile/class is capped independently.
+    # A near entry keeps its original half-boost modulation.
+    cfg = DEFAULT_PHASE2_LOSS_CFG
+    raw = torch.nn.functional.binary_cross_entropy_with_logits(
+        logits[2, 0, 0].detach(), scores[2, 0, 0])
+    p = logits[2, 0, 0].detach().sigmoid().item()
+    far_weight = cfg["hard_neg_base_weight"] + cfg["real_complete_far_neg_weight"] * min(
+        cfg["hard_neg_tile_cap"], 1 + cfg["fp_boost"] * p)
+    near_weight = cfg["real_complete_near_neg_weight"] * (1 + .5 * cfg["fp_boost"] * p)
+    assert loss[2, 0, 0].item() == pytest.approx(raw.item() * far_weight)
+    assert loss[2, 1, 0].item() == pytest.approx(raw.item() * near_weight)
+    assert far_weight > near_weight
     # Real complete wrong class at GT anchor >> standard unweighted BCE:
     raw_wrong = torch.nn.functional.binary_cross_entropy_with_logits(logits[2, 2, 1].detach(), scores[2, 2, 1])
     assert loss[2, 2, 1].item() > raw_wrong.item() * 10.0

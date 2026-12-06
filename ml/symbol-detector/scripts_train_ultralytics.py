@@ -71,6 +71,8 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
         'scale': scale, 'shear': 0.0, 'perspective': 0.0,
         'patience': 40, 'cos_lr': True, 'seed': seed,
         'nbs': nominal_batch, 'lrf': lr_final_factor, 'warmup_epochs': warmup_epochs,
+        # A low-LR role-weighted run must not start bias updates at 0.1.
+        'warmup_bias_lr': 0.0,
         'planned_effective_batch': batch * max(round(nominal_batch / batch), 1),
         'box': box_gain, 'cls': cls_gain, 'dfl': distance_gain, 'cls_pw': class_weight_power,
         'notes': [
@@ -404,7 +406,7 @@ def main():
         'epochs', 'imgsz', 'batch', 'optimizer', 'lr0', 'amp', 'device', 'workers',
         'cache', 'mosaic', 'mixup', 'close_mosaic', 'hsv_h', 'hsv_s', 'hsv_v',
         'fliplr', 'flipud', 'degrees', 'translate', 'scale', 'shear',
-        'perspective', 'patience', 'cos_lr', 'seed', 'pretrained', 'nbs', 'lrf', 'warmup_epochs', 'box', 'cls', 'dfl', 'cls_pw')}
+        'perspective', 'patience', 'cos_lr', 'seed', 'pretrained', 'nbs', 'lrf', 'warmup_epochs', 'warmup_bias_lr', 'box', 'cls', 'dfl', 'cls_pw')}
     if args.project:
         keywords['project'] = str(args.project.resolve())
     if args.name:

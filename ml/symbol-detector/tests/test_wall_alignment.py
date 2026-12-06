@@ -131,3 +131,13 @@ def test_wall_normal_rotation_matches_original_cardinal_semantics():
     assert wall_rotation_degrees(-1, 0) == pytest.approx(90)
     assert wall_rotation_degrees(0, 1) == pytest.approx(180)
     assert wall_rotation_degrees(1, 0) == pytest.approx(270)
+
+
+@pytest.mark.parametrize("nx,ny,k", [(0,-1,0),(-1,0,1),(0,1,2),(1,0,3)])
+def test_asymmetric_wall_glyph_attachment_rotates_counterclockwise(nx, ny, k):
+    glyph = np.zeros((9, 9), np.uint8)
+    glyph[:2, :] = 255  # asymmetric glyph body
+    glyph[:, 4] = 255   # stem/attachment originally at bottom
+    expected = np.rot90(glyph, k)
+    actual = _resize_and_rotate_alpha(glyph, 9, wall_rotation_degrees(nx, ny))
+    assert np.array_equal(actual, expected)

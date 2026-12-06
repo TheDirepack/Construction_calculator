@@ -184,9 +184,8 @@ def train_variant(image: np.ndarray, targets, classes: dict[str,int], *, base_in
         variant_name='mixed_random' if variant_index % 2 else 'lowres_random'
     rng=np.random.default_rng(variant_seed)
     names={v:k for k,v in classes.items()}
-    allowed=set(allowed_rotations(None))          # an empty tile: background text rules
-    for cls,_ in targets:
-        allowed&=set(allowed_rotations(names.get(cls)))
+    targets=list(targets)
+    allowed=set.intersection(*(set(allowed_rotations(names.get(cls))) for cls,_ in targets)) if targets else set(allowed_rotations(None))
     degrees=0 if variant_index==0 else int(rng.choice(sorted(allowed | {0})))
     targets=list(targets)
     if degrees:
@@ -194,7 +193,10 @@ def train_variant(image: np.ndarray, targets, classes: dict[str,int], *, base_in
     tilt=0.
     if variant_name in ('scan_random','mixed_random') and rng.random()<.7:
         tilt=float(rng.uniform(-1.5,1.5))
+        before_targets=targets
         image,targets=skew(image,targets,tilt)
+        if targets == before_targets and targets:
+            tilt=0.  # a clipping warp was rejected
     variant,damage=make_variant(image,rng,variant_name)
     if targets and not symbols_survive(image,variant,targets):
         # The damage wiped a labelled symbol out (a hard threshold or heavy

@@ -603,11 +603,11 @@ def _resize_and_rotate_alpha(alpha: np.ndarray, target_max_px: float, angle_deg:
     if angle_deg % 360 == 0:
         rot = resized
     elif angle_deg % 360 == 90:
-        rot = cv2.rotate(resized, cv2.ROTATE_90_CLOCKWISE)
+        rot = cv2.rotate(resized, cv2.ROTATE_90_COUNTERCLOCKWISE)
     elif angle_deg % 360 == 180:
         rot = cv2.rotate(resized, cv2.ROTATE_180)
     elif angle_deg % 360 == 270:
-        rot = cv2.rotate(resized, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        rot = cv2.rotate(resized, cv2.ROTATE_90_CLOCKWISE)
     else:
         M = cv2.getRotationMatrix2D((nw / 2.0, nh / 2.0), angle_deg, 1.0)
         cos, sin = abs(M[0, 0]), abs(M[0, 1])

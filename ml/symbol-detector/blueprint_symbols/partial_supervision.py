@@ -24,9 +24,9 @@ from pathlib import Path
 # hard_neg_base_weight; only the hard_neg_topk highest-scoring anchors per
 # tile per class get the extra role weight (real_blank_neg_weight,
 # real_complete_far_neg_weight, synthetic_complete_neg_weight) times the
-# fp_boost modulation (1 + fp_boost * p). A tile's extra mass is capped at
-# hard_neg_tile_cap * role_weight * (number of hard entries), so a tile with
-# dense hot linework cannot dominate the batch. Applying the extra weight
+# fp_boost modulation (1 + fp_boost * p). Each tile/class extra mass is capped
+# at hard_neg_tile_cap * role_weight * (number of hard entries for that class),
+# so unrelated cold classes cannot dilute the cap. Applying the extra weight
 # uniformly to ~20k anchors x every class only lowered every class bias
 # (missing symbols) instead of teaching devices apart from linework.
 # hard_neg_mining=0 restores the old uniform behaviour exactly.

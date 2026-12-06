@@ -433,7 +433,8 @@ Research-informed Phase 2 starting recipe (not a measured accuracy claim):
 | Warmup / final LR factor | 3 / 0.01 | 3 / 0.01 |
 | Physical / nominal batch | 12 / 64 (~60 after warmup) | 12 / 64 |
 | Box / classification / distance gains | 7.5 / 0.5 / 6 | 7.5 / 0.5 / 1.5 |
-| Online scale / translate | 0.2 / 0.05 | 0.5 / 0.05 |
+| Online scale / translate | 0 / 0 | 0.5 / 0.05 |
+| Warmup bias LR | 0 | Ultralytics default 0.1 |
 | Real-eval patience | 12 evaluations | 8 evaluations |
 
 The official YOLO26 supervised Objects365 pretraining stage used 150 epochs
@@ -453,14 +454,22 @@ pretrained checkpoint; all other training settings are identical. If explicitly
 warm-starting an already trained detector, a smaller LR (e.g. .0015) may be
 appropriate. To reproduce the prior recipe, override
 `PHASE2_EPOCHS=200 PHASE2_LR0=0.0015 PHASE2_DISTANCE_GAIN=1.5
-PHASE2_SCALE_AUG=0.5 PHASE2_REAL_PATIENCE=8`.
+PHASE2_SCALE_AUG=0.5 PHASE2_TRANSLATE_AUG=0.05 PHASE2_REAL_PATIENCE=8`.
+The bias warmup correction remains active. The default disables online
+geometry because clipping labels without removing their ink creates false
+negative training targets; prepared tiles already contain geometric variants.
+For newly prepared tiles, skew preserves every label and uses transformed
+corners; if any label would clip the warp is rejected. Cardinal NECA rotations
+now follow the same CCW convention as wall normals. Regenerate composites and
+tiles in a new `PHASE2_WORK` to benefit from those geometry corrections.
 
 Training comparisons (hypotheses, not measured improvements):
 - Keep prepared data, initialization (except the explicit scratch control),
   training seed and evaluation settings fixed. Use a fresh run name for each.
 - Compare the prior recipe and new starting recipe. If the new recipe regresses,
-  isolate LR, distance gain and scale changes. Existing tile export already
-  varies symbol size; excessive online scaling may erase small distinctions.
+  isolate LR and distance gain changes. Online geometry stays off by default.
+  The hard-negative modulation cap applies per tile/class, not a mean across
+  all catalog classes.
 - If recall is poor while blank-page FPs are low, test a lower
   `PHASE2_HARD_NEG_BASE_WEIGHT` (e.g. 0.25) without changing hard-negative
   boosts or partial-label masks. If FPs increase, reject the setting.
@@ -498,6 +507,10 @@ retain MuSGD LR .005 until downstream accuracy establishes a better setting.
 `SSL_LR` and `SSL_OPTIMIZER` allow controlled comparisons; preserve the largest
 physical batch that fits since gradient accumulation does not increase the
 BatchNorm sample count per forward pass.
+SSL validation must be finite to update the best checkpoint if a validation
+loader exists. Periodic backbone checkpoints use the same atomic, verified
+metadata format as the best and last backbone checkpoints; logged LR refers
+to the epoch just trained.
 SSL warm-start verifies the complete model or exact backbone tensor map; SGD
 and MuSGD both exclude the frozen Detect head. SSL aggregates detached metrics
 on the device instead of synchronizing for each loss scalar; Phase 2 computes

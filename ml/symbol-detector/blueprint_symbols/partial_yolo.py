@@ -208,17 +208,17 @@ class PositiveAwareBCE(nn.Module):
         modulation = torch.where(is_syn, half_fp_factor, fp_factor)
         hard_f = hard.to(dtype=logits.dtype)
         if self.hard_neg_tile_cap > 0:
-            # Per-tile normalization: a tile's mean hard modulation may be at
-            # most hard_neg_tile_cap; hotter tiles are scaled down as a whole.
+            # Cap mean modulation per tile AND class. Unrelated cold classes
+            # must not hide extreme hard-negative gradients in a hot class.
             # Many catalog classes or hot anchors can overflow half-precision
             # reductions even when every individual weight is finite.
             reduce_dtype = torch.float32 if logits.dtype in (torch.float16, torch.bfloat16) else logits.dtype
-            n_hard = hard_f.sum(dim=(1, 2), dtype=reduce_dtype)
-            mod_sum = (modulation * hard_f).sum(dim=(1, 2), dtype=reduce_dtype)
+            n_hard = hard_f.sum(dim=1, dtype=reduce_dtype)
+            mod_sum = (modulation * hard_f).sum(dim=1, dtype=reduce_dtype)
             scale = (self.hard_neg_tile_cap * n_hard / mod_sum.clamp(min=1e-6)).clamp(max=1.0).to(logits.dtype)
         else:
-            scale = torch.ones_like(role_w)
-        extra = (role_w * scale)[:, None, None] * modulation * hard_f
+            scale = torch.ones_like(role_w)[:, None]
+        extra = (role_w[:, None] * scale)[:, None, :] * modulation * hard_f
         return weights + extra
 
 
