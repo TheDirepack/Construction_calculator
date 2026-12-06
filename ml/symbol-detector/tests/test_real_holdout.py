@@ -7,9 +7,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from annotator.label_store import split_holdout
-from blueprint_symbols.dataset_manifest import build_manifest
+from blueprint_symbols.dataset_manifest import build_manifest, validate_manifest_sources
 from blueprint_symbols.real_page_eval import select_real_eval_pages
 
 
@@ -83,6 +84,22 @@ def test_manifest_keeps_holdout_out_of_training_and_eval_uses_only_holdout(tmp_p
     assert [r["ref"] for r in sel["blank_pages"]] == [str((tmp_path / "h_blank.json").resolve())]
     assert [r["ref"] for r in sel["complete_pages"]] == [str((tmp_path / "h_comp.json").resolve())]
     assert {r["split"] for r in sel["blank_pages"] + sel["complete_pages"]} == {"holdout"}
+
+    # Prepared exports must not silently score against changed holdout truth.
+    validate_manifest_sources(mf, require_holdout_hashes=True)
+    ann = tmp_path / "h_comp.json"
+    original = json.loads(ann.read_text())
+    changed = json.loads(ann.read_text())
+    changed["instances"][0]["bbox_xyxy"][0] += 1
+    ann.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="holdout annotation changed"):
+        validate_manifest_sources(mf, require_holdout_hashes=True)
+    ann.write_text(json.dumps(original), encoding="utf-8")
+    validate_manifest_sources(mf, require_holdout_hashes=True)
+    with (tmp_path / "h_comp.png").open("ab") as f:
+        f.write(b"changed")
+    with pytest.raises(ValueError, match="holdout image changed"):
+        validate_manifest_sources(mf, require_holdout_hashes=True)
 
 
 def _det(cls: str, box: list[float], conf: float) -> dict:

@@ -6,6 +6,7 @@ import argparse,json
 from pathlib import Path
 from collections import Counter
 from blueprint_symbols.raster_training import read_records,RasterTileDataset
+from blueprint_symbols.dataset_manifest import validate_manifest_sources
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -14,6 +15,8 @@ def main():
     if not all(manifest.get('splits',{}).get(k) for k in ('train','val','test')):
         p.error('manifest requires nonempty train/val/test')
     if not manifest.get('class_ids'):p.error('no classes')
+    # Recheck the frozen source inventory even when reusing an exported dataset.
+    validate_manifest_sources(manifest, require_holdout_hashes=True)
     report={'records':{},'classes':manifest['class_ids'],'sampled_tiles':0,
             'sample_targets':0,'sample_ignored':0,'warnings':manifest.get('warnings',[])}
     groups={}

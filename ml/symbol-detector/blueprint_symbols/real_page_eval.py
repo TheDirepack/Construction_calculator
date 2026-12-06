@@ -1178,6 +1178,13 @@ def build_real_eval_callback(
             n_eval = state["evaluations"]
             metrics, ev_state = evaluate_selection(eval_model, selected, names=names, margin=margin,
                                                    min_recall=min_recall, **kw)
+            # Training-page fallback is useful for diagnosis, not checkpoint selection.
+            if selected["page_pool"] != "real_holdout" or selected.get("val_test_independent") is False:
+                metrics["eligible"] = False
+                metrics["ineligible_reason"] = "real checkpoint selection requires independent held-out evaluation"
+                metrics["recommended_confidence"] = None
+                metrics["recommended_class_base_confidence"] = None
+                metrics["recommended_class_confidence"] = None
             improved = metrics["eligible"] and (state["best_score"] is None
                                                 or metrics["real_score"] > state["best_score"])
             if improved or is_last or (report_every and n_eval % report_every == 0):

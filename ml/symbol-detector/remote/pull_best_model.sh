@@ -44,7 +44,8 @@ if [[ -n "$REQ_WEIGHT" ]]; then
 elif [[ -s "$WDIR/best_real.pt" ]]; then
   CHOSEN="best_real.pt"
 else
-  CHOSEN="best.pt"
+  echo "No eligible real-page checkpoint; export diagnostic models directly without promotion." >&2
+  exit 2
 fi
 PT="$WDIR/$CHOSEN"
 ONNX="$WDIR/best.onnx"
@@ -84,6 +85,13 @@ if [[ "$NEEDS_EXPORT" == "1" ]]; then
 else
   echo "Remote ONNX is already up to date with $PT" >&2
 fi
+# Validate the exact exported checkpoint before it can become latest.
+PYTHONPATH="$BASE/code" "$PY" - "$META" <<'PY'
+import json, sys
+from pathlib import Path
+from scripts_export_onnx_detector import validate_promotion_metadata
+validate_promotion_metadata(json.loads(Path(sys.argv[1]).read_text()))
+PY
 echo "$CHOSEN"
 EOF
 )

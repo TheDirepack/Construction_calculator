@@ -378,10 +378,13 @@ Validation and test come from fully reviewed pages in
 `1_blueprints/evaluation/devices/*/*_labels.json` across at least 2
 independent project groups (`annotation_completeness_verified=true` or
 `verified_no_symbols=true`, with real reviewed positives in both splits).
-Proven symbol-free walls-only backgrounds (`--walls-only-pages`) and optional
-`PHASE2_WALL_MANIFEST` sources provide verified negative tiles so the
-detector suppresses background false positives; missing verified negatives or
-empty held-out positives **fail closed** before GPU training starts:
+Proven symbol-free walls-only backgrounds and optional `PHASE2_WALL_MANIFEST`
+sources supplement background rejection, but do not replace fully supervised
+real-negative training tiles. Missing real-negative tiles, overlapping projects
+or empty held-out positives **fail closed** before GPU training starts.
+Training-page fallback is diagnostic only. `remote/pull_best_model.sh`
+requires an eligible real checkpoint with independent positive test reports;
+diagnostic checkpoints can still be exported directly without promotion.
 
 ```bash
 cd "$HOME/Projects/blueprint-symbols/code"
@@ -395,7 +398,11 @@ journalctl --user -fu bps-phase2-v4.service
 The script writes to `work/phase2_v4/` by default, preserves incomplete
 exports rather than deleting them (`rm -rf`), and defaults to batch 12,
 512px tiles, and 200 epochs (`PHASE2_BATCH`, `PHASE2_EPOCHS`, `PHASE2_RUN_NAME`,
-`PHASE2_WORK`). Training completion still does not prove real-world precision or
+`PHASE2_WORK`). A prepared directory freezes the input inventory; preflight
+rechecks annotation and image hashes, including held-out pages. Use a new
+`PHASE2_WORK` after editing labels or changing data-preparation settings.
+Older prepared manifests lacking holdout annotation hashes must be rebuilt.
+Training completion still does not prove real-world precision or
 recall; measure held-out per-class recall/precision, false positives per negative
 page, and localization errors before app integration.
 

@@ -176,7 +176,7 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
             score = float(metrics['real_score'])
             epoch = int(metrics.get('epoch', int(getattr(trainer, 'epoch', 0)) + 1))
             state['evals'] += 1
-            improved = state['best_score'] is None or score > state['best_score']
+            improved = metrics.get('eligible', True) is not False and (state['best_score'] is None or score > state['best_score'])
             if improved:
                 state['best_score'], state['best_epoch'], state['since_best'] = score, epoch, 0
                 # An ineligible checkpoint (finds nothing / below min recall)
@@ -196,7 +196,8 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
             if stop:
                 state['stopped'] = True
                 trainer.stop = True
-            print(f"[RealSelection ep {epoch}] real_score={score:.4f} best={state['best_score']:.4f}"
+            best_text = 'none' if state['best_score'] is None else f"{state['best_score']:.4f}"
+            print(f"[RealSelection ep {epoch}] real_score={score:.4f} best={best_text}"
                   f"@ep{state['best_epoch']} no-improve evals={state['since_best']}/"
                   f"{patience if patience else 'off'}{' -> STOP' if stop else ''}", flush=True)
             if _is_main_rank():

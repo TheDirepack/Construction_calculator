@@ -106,7 +106,7 @@ print(f"{len(pages['train'])} training pages (1_blueprints/*.pdf); "
       f"{len(complete)} fully labelled -> validation/test")
 if len(complete) == 0:
     print("0 fully labelled pages in 1_blueprints/evaluation; "
-          "validation/test will use held-out complete walls-only synthetic composites.")
+          "strict Phase 2 training requires reviewed evaluation projects.")
 PY
 
 # Backgrounds: real training-PDF pages stay dominant (~62%). Walls-only pages
@@ -214,26 +214,6 @@ if [[ ! -f "$WORK/prepared/yolo/data.yaml" ]]; then
     echo "Incomplete previous export exists at $WORK/prepared; inspect/move it manually, never delete it implicitly." >&2
     exit 2
   fi
-  HAS_REAL_EVAL=$("$PY" - "$LABELS" "$DATA" <<'PY'
-import sys
-from pathlib import Path
-from annotator import label_store
-from blueprint_symbols.label_schema import read_page
-
-pages = label_store.labeled_pages(Path(sys.argv[1]), data_root=Path(sys.argv[2]))
-complete = [p for p in pages["evaluation"]
-            if read_page(p).get("annotation_completeness_verified") is True
-            or read_page(p).get("verified_no_symbols") is True]
-print(1 if complete else 0)
-PY
-)
-  if [[ "$HAS_REAL_EVAL" == "1" ]]; then
-    VAL_FRAC="${PHASE2_VAL_FRACTION:-0.14}"
-    TEST_FRAC="${PHASE2_TEST_FRACTION:-0.14}"
-  else
-    VAL_FRAC="${PHASE2_VAL_FRACTION:-0.04}"
-    TEST_FRAC="${PHASE2_TEST_FRACTION:-0.04}"
-  fi
   "$PY" scripts_prepare_training_data.py \
     --label-store "$LABELS" --data-root "$DATA" \
     --annotations "${ANNOTATIONS[@]}" \
@@ -244,11 +224,12 @@ PY
     --real-complete-tiles-per-page "$PHASE2_REAL_COMPLETE_TILES" \
     --real-blank-negative-fraction "${PHASE2_REAL_BLANK_NEG_FRACTION:-0.85}" \
     --real-complete-negative-fraction "${PHASE2_REAL_COMPLETE_NEG_FRACTION:-0.85}" \
-    --val-fraction "$VAL_FRAC" \
-    --test-fraction "$TEST_FRAC" \
+    --val-fraction "${PHASE2_VAL_FRACTION:-0.14}" \
+    --test-fraction "${PHASE2_TEST_FRACTION:-0.14}" \
     --eval-scales 1 \
     --eval-overlap 192 \
     --seed "$PHASE2_SEED" \
+    --require-real-eval --require-independent-test \
     --allow-partial-training
 fi
 
@@ -256,33 +237,7 @@ echo "=== [5/6] VERIFY EXPORT, HELD-OUT READINESS, AND NEGATIVE-TILE MASKS ==="
 "$PY" scripts_phase2_readiness.py --prepared-manifest "$WORK/prepared/source_manifest.json"
 "$PY" scripts_verify_yolo_export.py "$WORK/prepared/yolo"
 "$PY" scripts_preflight_training.py "$WORK/prepared/source_manifest.json"
-"$PY" - "$WORK/prepared/yolo/data.yaml" <<'PY'
-import json, sys
-from pathlib import Path
-from blueprint_symbols.partial_supervision import read_supervision
-source = Path(sys.argv[1])
-mask = read_supervision(source)
-if mask is None or not mask["has_partial"]:
-    raise SystemExit("Missing/incorrect class-masked partial-supervision sidecar")
-classes = set(mask["class_ids"].values())
-labels = source.parent / "labels" / "train"
-complete_empty = [
-    name for name, ids in mask["samples"].items()
-    if classes.issubset(set(ids))
-    and not (labels / (name + ".txt")).read_text().strip()
-]
-if not complete_empty:
-    raise SystemExit(
-        "No fully verified negative detector tiles in TRAIN. "
-        "Supply reviewed negative pages, walls-only pages, and/or PHASE2_WALL_MANIFEST; "
-        "partial/unlabeled pages may not be used as replacement negatives."
-    )
-print(json.dumps({
-    "partial_training": mask["has_partial"],
-    "num_classes": len(mask["class_ids"]),
-    "verified_complete_empty_training_tiles": len(complete_empty),
-}, indent=2))
-PY
+"$PY" scripts_phase2_readiness.py --training-yaml "$WORK/prepared/yolo/data.yaml"
 
 echo "=== [6/6] VERIFY DYNAMIC-CLASS CHECKPOINT TRANSFER, THEN TRAIN YOLO26N-P2 ==="
 # One class per catalog device that occurs in the training split.

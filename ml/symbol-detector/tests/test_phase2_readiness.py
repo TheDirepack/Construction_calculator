@@ -257,3 +257,51 @@ def test_prepare_training_data_synthetic_eval_default_and_require_real_eval(tmp_
     assert "file_1_blueprints_real_train" in manifest["split_groups"]["train"]
     assert "file_1_blueprints_real_train" not in manifest["split_groups"]["val"]
     assert "file_1_blueprints_real_train" not in manifest["split_groups"]["test"]
+
+
+def test_prepared_eval_rejects_shared_project_even_with_real_positives(tmp_path):
+    val = _page(tmp_path / "val.json", "same-project")
+    test = _page(tmp_path / "test.json", "same-project")
+    mf = tmp_path / "source_manifest.json"
+    mf.write_text(json.dumps({"class_ids": {"receptacle": 0},
+                              "splits": {"train": [], "val": [str(val)], "test": [str(test)]}}))
+    result = audit_prepared_evaluation(mf)
+    assert not result["ready"]
+    assert any("val/test: overlapping" in p for p in result["problems"])
+
+
+def test_prepared_eval_rejects_synthetic_positive_sources(tmp_path):
+    val = _page(tmp_path / "val.json", "project-a")
+    test = _page(tmp_path / "test.json", "project-b")
+    doc = json.loads(test.read_text())
+    doc["source_type"] = "synthetic_composite"
+    test.write_text(json.dumps(doc))
+    mf = tmp_path / "source_manifest.json"
+    mf.write_text(json.dumps({"class_ids": {"receptacle": 0},
+                              "splits": {"train": [], "val": [str(val)], "test": [str(test)]}}))
+    result = audit_prepared_evaluation(mf)
+    assert not result["ready"]
+    assert any("synthetic evaluation source" in p for p in result["problems"])
+
+
+def test_real_negative_gate_rejects_synthetic_and_partial_tiles(tmp_path):
+    from scripts_phase2_readiness import audit_training_negatives
+    root = tmp_path
+    for folder in ("images/train", "labels/train"):
+        (root / folder).mkdir(parents=True)
+    for name in ("synthetic", "real"):
+        (root / "images/train" / (name + ".png")).touch()
+        (root / "labels/train" / (name + ".txt")).write_text("")
+    yaml = root / "data.yaml"
+    yaml.touch()
+    sidecar = root / "phase2_supervision.json"
+    data = {"format_version": 1, "class_ids": {"receptacle": 0},
+            "partial_training_enabled": True,
+            "samples": {"synthetic": [0], "real": []},
+            "sample_roles": {"synthetic": "synthetic_complete", "real": "partial"}}
+    sidecar.write_text(json.dumps(data))
+    assert not audit_training_negatives(yaml)["ready"]
+    data["samples"]["real"] = [0]
+    data["sample_roles"]["real"] = "real_blank"
+    sidecar.write_text(json.dumps(data))
+    assert audit_training_negatives(yaml)["ready"]

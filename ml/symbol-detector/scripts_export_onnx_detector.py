@@ -143,6 +143,20 @@ def real_eval_metadata(real_eval: dict | None) -> dict:
     return out
 
 
+def validate_promotion_metadata(meta: dict) -> None:
+    """Guard the latest-model pointer; diagnostic ONNX exports remain available."""
+    summary = meta.get("real_eval_summary") or {}
+    if (summary.get("eligible") is not True
+            or summary.get("page_pool") != "real_holdout"
+            or summary.get("val_test_independent") is not True
+            or _cutoff(meta.get("recommended_confidence")) is None):
+        raise ValueError("model promotion requires eligible independent held-out real-page evaluation")
+    for name in ("test", "cross_document"):
+        report = summary.get(name) or {}
+        if report.get("evaluated") is not True or not report.get("truth_symbols"):
+            raise ValueError(f"model promotion requires positive real {name} evaluation")
+
+
 def export_onnx_detector(
     weights: Path,
     *,
