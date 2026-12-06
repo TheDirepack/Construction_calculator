@@ -272,7 +272,8 @@ def test_sparse_ink_gets_meaningful_gradient_in_reconstruction_loss():
     predicted = torch.ones_like(target, requires_grad=True)
     mask = torch.zeros((1, 1, 64, 64), dtype=torch.float32)
     loss, stats = BlueprintSSLLoss(mask_weight=0, edge_weight=0)(predicted, target, mask)
-    assert loss.item() > 1.0  # ink must not be washed out by white background
+    # Four ink pixels still matter, but must not receive 2/3 of the loss.
+    assert 0.1 < loss.item() < 1.0
     loss.backward()
     assert predicted.grad is not None
     assert predicted.grad[:, :, 31:33, 31:33].abs().sum().item() > 0
@@ -516,3 +517,48 @@ def test_faint_blue_linework_is_rescued_after_severe_optical_washout(monkeypatch
         clean_fraction=0., mask_prob=0., return_metadata=True,
     )
     assert "line_contrast_rescue" not in plain_meta["operations"]
+
+
+def test_ssl_paper_relative_mask_and_bounded_sparse_pixel_gradients():
+    import torch
+    from blueprint_symbols.ssl_pretrain import BlueprintSSLLoss
+
+    criterion = BlueprintSSLLoss(mask_weight=0, edge_weight=0)
+    light = torch.full((1, 3, 64, 64), .95)
+    dark = light - .30
+    light[:, :, 24:28, 12:52] -= .12
+    dark[:, :, 24:28, 12:52] -= .12
+    assert torch.equal(criterion._ink_mask(light), criterion._ink_mask(dark))
+    assert criterion._ink_mask(dark).sum().item() == 160
+
+    target = torch.ones((1, 3, 512, 512))
+    target[:, :, 100, 100] = 0.
+    pred = torch.full_like(target, .90, requires_grad=True)
+    loss, _ = criterion(pred, target, torch.zeros((1, 1, 512, 512)))
+    loss.backward()
+    ratio = pred.grad[0, 0, 100, 100].abs() / pred.grad[0, 0, 0, 0].abs()
+    assert 50 < ratio < 410
+    assert torch.isfinite(loss)
+
+
+def test_ssl_edge_loss_prioritizes_real_strokes_without_inventing_paper_border():
+    import torch
+    from blueprint_symbols.ssl_pretrain import BlueprintSSLLoss
+    criterion = BlueprintSSLLoss()
+    paper = torch.full((1, 3, 64, 64), .7)
+    gx, gy = criterion._edges(paper)
+    assert gx.abs().max() < 1e-6 and gy.abs().max() < 1e-6
+    line = paper.clone()
+    line[:, :, 32, 16:48] = .2
+    _, missed = criterion(paper, line, torch.zeros((1, 1, 64, 64)))
+    _, exact = criterion(line, line, torch.zeros((1, 1, 64, 64)))
+    assert missed["edge"] > 0.1
+    assert exact["loss"] == 0.
+
+
+def test_ssl_geometry_does_not_mirror_text(monkeypatch):
+    def forbidden(*a, **kw):
+        raise AssertionError("SSL must not mirror blueprint lettering")
+    monkeypatch.setattr(cv2, "flip", forbidden)
+    for seed in range(20):
+        apply_geometric_variability(_fake_blueprint(128,128), np.random.default_rng(seed))

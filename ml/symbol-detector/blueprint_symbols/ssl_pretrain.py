@@ -181,10 +181,8 @@ def sample_label_guided_crop(
 def apply_geometric_variability(clean: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Apply geometric transforms identically to the clean crop (target & input stay aligned)."""
     out = clean
-    if rng.random() < 0.5:
-        out = cv2.flip(out, 1)
-    if rng.random() < 0.5:
-        out = cv2.flip(out, 0)
+    # Mirrored lettering and asymmetric electrical glyphs are not valid
+    # drawing variations. Keep aligned rotations and perspective only.
     k = int(rng.integers(0, 4))
     if k:
         out = np.ascontiguousarray(np.rot90(out, k))
@@ -1091,7 +1089,7 @@ class BlueprintSSLLoss(nn.Module):
     Thin electrical lines are often <2% of a drawing crop. Multiplying their
     per-pixel weight by four still leaves almost all reconstruction loss on
     white paper. Normalize ink and paper losses separately, then give ink
-    a stable fraction regardless of how sparse the drawing is.
+    a meaningful fraction while bounding the influence of isolated ink pixels.
     """
 
     def __init__(self, mask_weight: float = 2.5, ink_weight: float = 2.0, edge_weight: float = 0.5,
@@ -1110,10 +1108,38 @@ class BlueprintSSLLoss(nn.Module):
         self.register_buffer('ky', ky)
 
     def _edges(self, img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        gray = img.mean(dim=1, keepdim=True)
-        gx = F.conv2d(gray, self.kx, padding=1)
-        gy = F.conv2d(gray, self.ky, padding=1)
+        # Constant paper should not create an artificial border edge.
+        gray = F.pad(img.mean(dim=1, keepdim=True), (1, 1, 1, 1), mode='replicate')
+        gx = F.conv2d(gray, self.kx)
+        gy = F.conv2d(gray, self.ky)
         return gx, gy
+
+    @staticmethod
+    def _ink_mask(target: torch.Tensor) -> torch.Tensor:
+        # Estimate paper relative to each crop, not an absolute luminance
+        # cutoff. Pool first so the quantile is cheap at training resolution.
+        lum = target.float().mean(dim=1, keepdim=True)
+        stride = min(8, *lum.shape[-2:])
+        pooled = F.avg_pool2d(lum, kernel_size=stride, stride=stride)
+        paper = torch.quantile(pooled.flatten(1), .90, dim=1).view(-1, 1, 1, 1)
+        return (lum < paper - .05).float()
+
+    def _balanced_region_mean(self, error, salient, weights):
+        # At least 0.5% of the weighted tile mass is needed for a region
+        # to receive its full intended share. This bounds the influence
+        # of a stray speck (and a tiny paper region on a dark sheet).
+        axes = (1, 2, 3)
+        ink_mass = weights * salient
+        paper_mass = weights * (1.0 - salient)
+        ink_den = ink_mass.sum(dim=axes)
+        paper_den = paper_mass.sum(dim=axes)
+        floor = ((ink_den + paper_den) * .005).clamp_min(1.)
+        ink_share = self.ink_weight * (ink_den / floor).clamp(max=1.)
+        paper_share = (paper_den / floor).clamp(max=1.)
+        ink_mean = (error * ink_mass).sum(dim=axes) / ink_den.clamp_min(1.)
+        paper_mean = (error * paper_mass).sum(dim=axes) / paper_den.clamp_min(1.)
+        return ((ink_share * ink_mean + paper_share * paper_mean) /
+                (ink_share + paper_share).clamp_min(1e-6)).mean()
 
     def forward(
         self,
@@ -1121,31 +1147,18 @@ class BlueprintSSLLoss(nn.Module):
         target: torch.Tensor,
         mask: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
-        # Weight masked regions without allowing empty paper to drown out
-        # the few real symbol strokes. Keep channel-sum error to preserve the
-        # previous L1 scale relative to the Sobel edge term.
-        lum = target.mean(dim=1, keepdim=True)
-        ink = (lum < 0.80).float()
-        weights = 1.0 + self.mask_weight * mask
-
-        pixel_l1 = (pred - target).abs().sum(dim=1, keepdim=True)
-        ink_mass = weights * ink
-        paper_mass = weights * (1.0 - ink)
-        axes = (1, 2, 3)
-        ink_den = ink_mass.sum(dim=axes)
-        paper_den = paper_mass.sum(dim=axes)
-        ink_l1 = (pixel_l1 * ink_mass).sum(dim=axes) / ink_den.clamp_min(1.0)
-        paper_l1 = (pixel_l1 * paper_mass).sum(dim=axes) / paper_den.clamp_min(1.0)
-        ink_share = self.ink_weight / (1.0 + self.ink_weight)
-        balanced_l1 = ink_share * ink_l1 + (1.0 - ink_share) * paper_l1
-        # A genuinely all-white or all-ink crop must not lose loss scale.
-        balanced_l1 = torch.where(ink_den == 0, paper_l1, balanced_l1)
-        balanced_l1 = torch.where(paper_den == 0, ink_l1, balanced_l1)
-        weighted_l1 = balanced_l1.mean()
+        ink = self._ink_mask(target)
+        weights = 1.0 + self.mask_weight * mask.float()
+        pixel_l1 = (pred.float() - target.float()).abs().sum(dim=1, keepdim=True)
+        weighted_l1 = self._balanced_region_mean(pixel_l1, ink, weights)
 
         px, py = self._edges(pred)
         tx, ty = self._edges(target)
-        edge_l1 = ((px - tx).abs() + (py - ty).abs()).mean()
+        # Prioritize actual line boundaries, but keep flat-region penalties
+        # so spurious predicted edges are still trained away.
+        target_edges = ((tx.float().abs() + ty.float().abs()) > .1).float()
+        edge_error = (px.float() - tx.float()).abs() + (py.float() - ty.float()).abs()
+        edge_l1 = self._balanced_region_mean(edge_error, target_edges, weights)
 
         loss = weighted_l1 + self.edge_weight * edge_l1
         metrics = (loss.detach(), weighted_l1.detach(), edge_l1.detach())

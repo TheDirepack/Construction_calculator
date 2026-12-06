@@ -572,8 +572,8 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     conf["microbatch"] = configured_microbatch(args)
     # Changing loss weighting changes the trained representation; old
     # optimizer state must not be resumed across objective revisions.
-    conf["ssl_objective"] = "ink-paper-balanced-v2"
-    conf["training_step_policy"] = "effective_batch_gradient_accumulation_v1"
+    conf["ssl_objective"] = "paper-relative-bounded-ink-edge-v3"
+    conf["training_step_policy"] = "effective_batch_interleaved_crop_views_v2"
     conf["source_sampling_policy"] = "replayed_spatial_crop_bank_cycling_v3"
     conf["native_pdf_rendering"] = "random_100_to_400_per_view_per_epoch_fixed_source_anchor_v6"
     conf["neca_composition_policy"] = "standalone_figure_variants_v2"
@@ -581,7 +581,7 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     conf["wall_alignment_policy"] = "raster_hough_tangent_alpha_contact_v1"
     conf["symbol_rendering_policy"] = "shared_200dpi_reference_and_local_ink_v1"
     conf["symbol_geometry_augmentation"] = "bounded_chaos_v1"
-    conf["page_geometry_augmentation"] = "aligned_multiwarp_v2_ink_retention"
+    conf["page_geometry_augmentation"] = "aligned_multiwarp_v3_no_mirrors"
     conf["scan_photometric_augmentation"] = "independent_bloom_contrast_mix_faint_line_rescue_v2"
     conf["clean_sampling_policy"] = "end_to_end_undistorted_crop_v1"
     conf["mask_visibility_policy"] = "known_inserted_symbols_max_60_percent_v1"
@@ -685,6 +685,24 @@ def resolve_batch_plan(effective_batch: int, microbatch: int) -> tuple[int, int]
             or microbatch > effective_batch or effective_batch % microbatch):
         raise ValueError("microbatch must divide effective batch exactly")
     return microbatch, effective_batch // microbatch
+
+
+def interleaved_crop_indices(count: int, reuse_views: int, microbatch: int) -> list[int]:
+    """Keep crop-bank replay but spread views across physical BN batches.
+
+    Round-robin groups of at least microbatch distinct planned crop bursts.
+    Fold a short final group into the preceding one instead of producing a
+    final series of highly correlated batches. Every sample index is used
+    exactly once; index-derived view and crop RNGs remain unchanged.
+    """
+    if count < 1 or reuse_views < 1 or microbatch < 1 or count % microbatch:
+        raise ValueError("invalid interleaved SSL batch plan")
+    starts = list(range(0, count, reuse_views))
+    groups = [starts[i:i + microbatch] for i in range(0, len(starts), microbatch)]
+    if len(groups) > 1 and len(groups[-1]) < microbatch:
+        groups[-2].extend(groups.pop())
+    return [start + view for group in groups for view in range(reuse_views)
+            for start in group if start + view < count]
 
 
 def accumulated_training_update(
@@ -935,9 +953,12 @@ def train(args: argparse.Namespace) -> None:
         args.batch, configured_microbatch(args)
     )
     train_loader = DataLoader(
-        # Epoch-specific randomized source pairs are preplanned inside the
-        # dataset. Shuffling here would destroy consecutive PDF cache hits.
-        train_ds, batch_size=microbatch, shuffle=False, num_workers=args.workers,
+        # Reorder views within a bounded group of crop bursts. The dataset
+        # still changes its deterministic source plan each epoch. Do not use
+        # persistent workers until epoch state is shared across processes.
+        train_ds, batch_size=microbatch,
+        sampler=interleaved_crop_indices(len(train_ds), train_ds.crop_reuse_views, microbatch),
+        num_workers=args.workers,
         pin_memory=True, drop_last=True, worker_init_fn=_worker_init,
     )
     val_loader = DataLoader(
@@ -975,7 +996,7 @@ def train(args: argparse.Namespace) -> None:
 
     resume_ckpt = out_dir / 'last_pretrain.pt'
     if args.resume and resume_ckpt.is_file():
-        ckpt = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        ckpt = torch.load(resume_ckpt, map_location='cpu', weights_only=False)
         if ckpt.get('run_fingerprint') != identity:
             raise ValueError('SSL resume dataset/configuration fingerprint differs from checkpoint')
         model.load_state_dict(ckpt['model'])
@@ -989,6 +1010,7 @@ def train(args: argparse.Namespace) -> None:
             torch.set_rng_state(ckpt['torch_rng_state'].cpu())
         if 'cuda_rng_state_all' in ckpt:
             torch.cuda.set_rng_state_all([state.cpu() for state in ckpt['cuda_rng_state_all']])
+        del ckpt  # optimizer and model now own the restored state
         print(f'Resumed from epoch {start_epoch} (best_val={best_val:.5f})', flush=True)
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
