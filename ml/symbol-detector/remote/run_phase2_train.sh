@@ -67,9 +67,11 @@ PHASE2_LARGE_SHARE="${PHASE2_LARGE_SHARE:-0.35}"
 # concentric circles, trees, dimension text) per composite on attested
 # symbol-free backgrounds; 0 = off.
 PHASE2_DISTRACTORS_PER_PAGE="${PHASE2_DISTRACTORS_PER_PAGE:-16}"
-# The export already samples broad symbol sizes. Restrict extra online scaling
-# to preserve small strokes and text; override for a controlled 0.5 comparison.
-PHASE2_SCALE_AUG="${PHASE2_SCALE_AUG:-0.2}"
+# The export already samples symbol size and position. RandomPerspective can
+# paint dark borders and drop clipped labels without erasing their remaining ink.
+# Keep geometry disabled by default; nonzero overrides are experimental.
+PHASE2_SCALE_AUG="${PHASE2_SCALE_AUG:-0.0}"
+PHASE2_TRANSLATE_AUG="${PHASE2_TRANSLATE_AUG:-0.0}"
 PY="$BASE/.venv/bin/python"
 
 export PYTHONPATH="$CODE"
@@ -287,7 +289,7 @@ TRAIN_ARGS=(
   --real-patience "$PHASE2_REAL_PATIENCE"
   --seed "$PHASE2_TRAIN_SEED" --nominal-batch "$PHASE2_NOMINAL_BATCH"
   --lr-final-factor "$PHASE2_LR_FINAL_FACTOR" --warmup-epochs "$PHASE2_WARMUP_EPOCHS"
-  --fliplr 0 --flipud 0 --scale "$PHASE2_SCALE_AUG" --translate 0.05
+  --fliplr 0 --flipud 0 --scale "$PHASE2_SCALE_AUG" --translate "$PHASE2_TRANSLATE_AUG"
   --real-eval-every "$PHASE2_REAL_EVAL_EVERY"
   --real-eval-manifest "$WORK/prepared/source_manifest.json"
   --real-eval-blank-pages "$PHASE2_REAL_EVAL_BLANK_PAGES"

@@ -483,3 +483,24 @@ def test_both_yolo26_heads_use_native_class_weights_once():
                                    logits, scores, reduction="none"))
     finally:
         torch.set_num_threads(previous_threads)
+
+
+def test_bias_warmup_no_longer_uses_point_one(tmp_path):
+    data = tmp_path / "data.yaml"
+    data.write_text("names:\n  0: receptacle.duplex\n")
+    assert plan(data, lr0=.003)["warmup_bias_lr"] == 0.
+
+
+def test_hot_class_cap_cannot_be_diluted_by_cold_classes():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import ROLE_REAL_BLANK
+    logits = torch.full((1, 8, 180), -10., dtype=torch.float64)
+    logits[:, :, 0] = 10.
+    scores = torch.zeros_like(logits)
+    bce, cfg = _bce(torch, hard_neg_topk=4, hard_neg_tile_cap=2.)
+    _, weights = _weights(torch, bce, logits, scores, torch.ones((1, 180), dtype=torch.bool),
+                          torch.tensor([ROLE_REAL_BLANK]))
+    extra = (weights - cfg["hard_neg_base_weight"]).clamp_min(0.)
+    assert extra[0, :, 0].sum().item() == pytest.approx(4 * 2 * cfg["real_blank_neg_weight"])
+    assert extra[0, :, 1].sum().item() < extra[0, :, 0].sum().item()

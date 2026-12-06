@@ -255,3 +255,11 @@ def test_ssl_batch_interleaving_preserves_all_indices_and_diversifies_views(coun
     if (count + reuse - 1) // reuse >= physical:
         for i in range(0,count,physical):
             assert len({index//reuse for index in order[i:i+physical]}) == physical
+
+
+def test_ssl_checkpoint_monitor_does_not_substitute_training_for_failed_validation():
+    from scripts_pretrain_ssl import ssl_checkpoint_monitor
+    assert ssl_checkpoint_monitor(.1, .2, has_validation=True) == .2
+    assert ssl_checkpoint_monitor(.1, float("nan"), has_validation=True) == float("inf")
+    assert ssl_checkpoint_monitor(.1, float("inf"), has_validation=True) == float("inf")
+    assert ssl_checkpoint_monitor(.1, float("nan"), has_validation=False) == .1
