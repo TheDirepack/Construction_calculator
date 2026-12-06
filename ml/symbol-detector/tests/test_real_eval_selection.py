@@ -440,3 +440,22 @@ def test_training_page_fallback_cannot_save_real_checkpoint(tmp_path, monkeypatc
     assert not trainer.real_eval_metrics["eligible"]
     assert trainer.real_eval_metrics["recommended_confidence"] is None
     assert not (trainer.save_dir / "weights" / "best_real.pt").exists()
+
+
+def test_per_class_metrics_include_missing_devices_confusion_and_blank_fps():
+    gt = [{"symbol_family": REC, "bbox_xyxy": [10, 10, 30, 30], "verified_ground_truth": True},
+          {"symbol_family": PANEL, "bbox_xyxy": [50, 50, 80, 80], "verified_ground_truth": True}]
+    records = [rpe._complete_record({"document_id": "labelled"}, [
+        _det(REC, 0.9, gt[0]["bbox_xyxy"]), _det(REC, 0.8, gt[1]["bbox_xyxy"])], gt, {REC, PANEL}),
+        rpe._blank_record({"document_id": "blank"}, [_det(PANEL, 0.9)])]
+    point = rpe._score_point(records, 0.5, detail=True)
+    assert point["per_class"][REC]["tp"] == 1
+    assert point["per_class"][REC]["fp"] == 1
+    assert point["per_class"][PANEL]["fn"] == 1
+    assert point["per_class"][PANEL]["blank_fp"] == 1
+    assert point["macro_recall"] == 0.5
+    assert point["confusion"] == [{"truth": PANEL, "predicted": REC, "count": 1}]
+    disabled = rpe._score_point(records, 0.5, {PANEL: 1.1}, detail=True)
+    assert disabled["disabled_classes"] == [PANEL]
+    assert disabled["per_class"][PANEL]["fn"] == 1
+    assert disabled["per_class"][PANEL]["precision"] is None

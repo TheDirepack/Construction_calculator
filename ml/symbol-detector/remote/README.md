@@ -402,6 +402,16 @@ exports rather than deleting them (`rm -rf`), and defaults to batch 12,
 rechecks annotation and image hashes, including held-out pages. Use a new
 `PHASE2_WORK` after editing labels or changing data-preparation settings.
 Older prepared manifests lacking holdout annotation hashes must be rebuilt.
+For controlled training comparisons, keep `PHASE2_WORK` and seed fixed and use a
+fresh `PHASE2_RUN_NAME`. `PHASE2_OPTIMIZER`, `PHASE2_LR0`, `PHASE2_REAL_PATIENCE`
+and optional loss overrides (`PHASE2_FP_BOOST`, `PHASE2_HARD_NEG_TOPK`,
+`PHASE2_HARD_NEG_TILE_CAP`, `PHASE2_REAL_BLANK_NEG_WEIGHT`,
+`PHASE2_REAL_COMPLETE_FAR_NEG_WEIGHT`, `PHASE2_REAL_COMPLETE_POS_WEIGHT`,
+`PHASE2_PARTIAL_WRONG_CLS_WEIGHT`) are recorded by the trainer. Full-page
+metrics include per-device precision/recall, confusion, macro recall and disabled
+classes at the selected cutoffs. Role-aware loss applies to complete as well as
+partial exports.
+
 Training completion still does not prove real-world precision or
 recall; measure held-out per-class recall/precision, false positives per negative
 page, and localization errors before app integration.

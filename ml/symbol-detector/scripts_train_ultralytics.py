@@ -135,7 +135,7 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
         raise ValueError('patience must be >= 0')
     state = {
         'best_score': None, 'best_epoch': None, 'evals': 0, 'since_best': 0,
-        'last_metrics': None, 'done': False, 'history': [],
+        'last_metrics': None, 'done': False, 'history': [], 'best_diagnostic_score': None,
     }
 
     def on_train_start(trainer) -> None:
@@ -158,7 +158,7 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
         if save_dir is None:
             return
         out = Path(save_dir) / 'real_selection.json'
-        payload = {k: state[k] for k in ('best_score', 'best_epoch', 'evals', 'since_best', 'history')}
+        payload = {k: state[k] for k in ('best_score', 'best_epoch', 'evals', 'since_best', 'history', 'best_diagnostic_score')}
         payload['patience_evals'] = patience
         payload['stopped_by_real_patience'] = state.get('stopped', False)
         tmp = out.with_name(f'.{out.name}.{os.getpid()}.tmp')
@@ -189,9 +189,18 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
                         os.replace(tmp, best)
                     else:
                         print(f'[RealSelection] WARNING: {last} missing; best.pt not updated', flush=True)
+            elif (state['best_score'] is None and metrics.get('eligible') is False
+                  and metrics.get('page_pool') == 'real_holdout'
+                  and metrics.get('val_test_independent') is True
+                  and (state['best_diagnostic_score'] is None or score > state['best_diagnostic_score'])):
+                # Before the first eligible model, improving recall is progress.
+                # Reset patience without promoting an ineligible checkpoint.
+                state['best_diagnostic_score'] = score
+                state['since_best'] = 0
             else:
                 state['since_best'] += 1
-            state['history'].append({'epoch': epoch, 'real_score': score, 'improved': improved})
+            state['history'].append({'epoch': epoch, 'real_score': score, 'improved': improved,
+                                     'eligible': metrics.get('eligible', True)})
             stop = patience > 0 and state['since_best'] >= patience
             if stop:
                 state['stopped'] = True
@@ -209,7 +218,7 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
 
 
 def main():
-    from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG, read_supervision
+    from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG, read_supervision, uses_role_aware_loss
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('data_yaml', type=Path)
@@ -295,7 +304,8 @@ def main():
     supervision = read_supervision(args.data_yaml)
     if supervision is not None:
         config['supervision'] = ('masked_partial_real_labels'
-                                 if supervision['has_partial'] else 'complete_labels')
+                                 if supervision['has_partial'] else
+                                 'role_weighted_complete_labels' if uses_role_aware_loss(supervision) else 'complete_labels')
         config['partial_training_images'] = sum(
             len(v) < len(supervision['class_ids'])
             for v in supervision['samples'].values())
@@ -315,7 +325,7 @@ def main():
         parser.error('Install Ultralytics on your own training machine')
     model = YOLO(config['architecture'])
     ssl_trainer = None
-    if supervision is not None and supervision['has_partial']:
+    if uses_role_aware_loss(supervision):
         from blueprint_symbols.partial_supervision import build_masked_detection_trainer
         ssl_trainer = build_masked_detection_trainer(args.data_yaml, args.weights, loss_cfg=loss_cfg)
     elif args.weights:

@@ -293,3 +293,35 @@ def test_ineligible_real_score_cannot_displace_eligible_best(tmp_path):
     callbacks["on_fit_epoch_end"](trainer)
     assert callbacks["state"]["best_score"] == 0.2
     assert trainer.best.read_text() == "epoch1"
+
+
+def test_improving_ineligible_recall_resets_patience_without_promotion(tmp_path):
+    trainer = _fake_trainer(tmp_path)
+    cbs = build_real_selection_callbacks(patience=2)
+    cbs["on_train_start"](trainer)
+    for epoch, score in enumerate([-1.99, -1.98, -1.97, -1.96]):
+        trainer.epoch = epoch
+        trainer.save_model()
+        trainer.real_eval_metrics = {"real_score": score, "epoch": epoch + 1,
+                                     "eligible": False, "page_pool": "real_holdout",
+                                     "val_test_independent": True}
+        cbs["on_fit_epoch_end"](trainer)
+        assert cbs["state"]["best_score"] is None
+        assert cbs["state"]["since_best"] == 0
+        assert not trainer.stop
+    _run_epoch(trainer, cbs, 4, score=0.15)
+    assert cbs["state"]["best_score"] == 0.15
+
+
+def test_hard_negative_half_precision_reduction_does_not_overflow():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import ROLE_REAL_BLANK
+    bce, _ = _bce(torch, hard_neg_topk=128.0)
+    logits = torch.full((1, 128, 180), 3.0, dtype=torch.float16)
+    scores = torch.zeros_like(logits)
+    loss, weights = _weights(torch, bce, logits, scores, torch.ones((1, 180), dtype=torch.bool),
+                             torch.tensor([ROLE_REAL_BLANK]))
+    assert torch.isfinite(loss).all()
+    # 23,040 hard entries at mean modulation capped to 2: weight 1 + 10*2.
+    assert weights.float().mean().item() == pytest.approx(21.0, abs=0.15)

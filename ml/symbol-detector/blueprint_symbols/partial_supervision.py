@@ -104,6 +104,10 @@ def read_supervision(data_yaml: Path) -> dict | None:
     return raw
 
 
+def uses_role_aware_loss(supervision: dict | None) -> bool:
+    """Complete annotated datasets still need source-role weighting."""
+    return supervision is not None and (supervision['has_partial'] or supervision.get('sample_roles') is not None)
+
 
 def build_masked_detection_trainer(
     data_yaml: Path,
@@ -127,8 +131,8 @@ def build_masked_detection_trainer(
         raise RuntimeError('partial-label YOLO loss requires tested ultralytics==8.4.216; '
                            f'installed {ultralytics_version}')
     supervision = read_supervision(data_yaml)
-    if supervision is None or not supervision['has_partial']:
-        raise ValueError('masked trainer requires partially annotated training samples')
+    if not uses_role_aware_loss(supervision):
+        raise ValueError('masked trainer requires partial or role-aware supervision metadata')
     nc = len(supervision['class_ids'])
     if weights is not None:
         from .ssl_transfer import build_ssl_detection_trainer
