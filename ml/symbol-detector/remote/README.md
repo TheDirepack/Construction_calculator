@@ -464,6 +464,15 @@ Training comparisons (hypotheses, not measured improvements):
 - If recall is poor while blank-page FPs are low, test a lower
   `PHASE2_HARD_NEG_BASE_WEIGHT` (e.g. 0.25) without changing hard-negative
   boosts or partial-label masks. If FPs increase, reject the setting.
+- Alternatively try `PHASE2_EASY_NEG_GAMMA=1` (default 0): focal-inspired
+  attenuation of only non-mined, verified far-background gradients. Mined
+  hard negatives, near-GT and wrong-class losses, and all positive gradients
+  are unchanged. This is not standard Focal Loss on soft YOLO targets.
+- If rare device recall is weak, try `PHASE2_CLASS_WEIGHT_POWER=0.5` (default
+  0). Reuse the pinned Ultralytics `cls_pw` count and inverse-frequency
+  weighting; the role-aware criterion limits its effect to positive entries
+  and clamps the multiplier to [1, 3]. Do not amplify rare-class background
+  penalties. This avoids a separate sampler or additional dataset generation.
 - If localization recall is high but IoU is poor, compare the native
   box/distance gain ratio with the baseline. The published YOLO26n fine-tuning
   recipe uses 5.63/0.56/9.04 for box/cls/dfl; this is a candidate comparison,
