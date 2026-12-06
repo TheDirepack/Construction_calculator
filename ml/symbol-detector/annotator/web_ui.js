@@ -3827,7 +3827,7 @@ async function findSimilarSam3() {
   let positives = (state.doc.instances || []).filter(x => sameClass(x) && x.review_status === "accepted");
   if (!positives.length) positives = [target];
   const negatives = (state.doc.rejected_proposals || []).filter(sameClass);
-  const threshold = Number($("sam3Threshold")?.value || 0.5);
+  const threshold = Number($("sam3Threshold")?.value || 0.35);
   const pageAtStart = state.page;
   const docAtStart = state.currentDocPath;
   const btn = $("sam3SimilarBtn");

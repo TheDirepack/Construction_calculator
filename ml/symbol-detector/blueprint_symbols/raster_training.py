@@ -23,6 +23,7 @@ from .multiscale import ScaleTile, sample_tile
 from .augmentation import photometric
 from .degradation import degrade, choose_profile
 from .dataset_manifest import trusted_training_instance
+from .inkling_training import SOURCE_TYPE as INKLING_PSEUDO_SOURCE, supported_pseudo_instance
 from .label_schema import load_training_page
 
 
@@ -37,9 +38,11 @@ class RasterRecord:
     exhaustive_families: frozenset[str] = frozenset()
     source_type: str = 'unknown'
     verified_no_symbols: bool = False
+    weak_supervision: bool = False
 
 
-def read_records(annotation_paths: list[str | Path], *, classes: dict[str, int] | None = None) -> list[RasterRecord]:
+def read_records(annotation_paths: list[str | Path], *, classes: dict[str, int] | None = None,
+                 pseudo_paths: set[str] | None = None) -> list[RasterRecord]:
     records=[]
     for annotation in annotation_paths:
         path = Path(annotation)
@@ -64,9 +67,17 @@ def read_records(annotation_paths: list[str | Path], *, classes: dict[str, int] 
                              data.get('synthetic_targets_only') is True),
                             frozenset(exhaustive),
                             str(data.get('source_type', 'unknown')),
-                            negative)
+                            negative,
+                            bool(pseudo_paths and str(path.resolve()) in pseudo_paths
+                                 and data.get('source_type') == INKLING_PSEUDO_SOURCE))
         records.append(record)
     return records
+
+
+def _training_target(record: RasterRecord, instance: dict) -> bool:
+    if record.weak_supervision:
+        return supported_pseudo_instance(instance)
+    return trusted_training_instance(instance)
 
 
 def group_split(records: list[RasterRecord], *, val_fraction: float = .15) -> tuple[list[RasterRecord],list[RasterRecord]]:
@@ -132,7 +143,7 @@ class RasterTileDataset(Dataset):
         if not 0 <= class_balance_exponent <= 1:
             raise ValueError('class_balance_exponent must be in [0,1]')
         counts=Counter(inst.get('symbol_family') for rec in records for inst in rec.instances
-                       if inst.get('symbol_family') in classes and trusted_training_instance(inst))
+                       if inst.get('symbol_family') in classes and _training_target(rec, inst))
         self.class_sampling_weights={cls: max(1,n)**(-class_balance_exponent)
                                      for cls,n in counts.items()}
 
@@ -168,7 +179,7 @@ class RasterTileDataset(Dataset):
             self._cached_image_key=rec.image if img.nbytes<=self.cache_max_bytes else None
             self._cached_image=img if self._cached_image_key is not None else None
         eligible=[v for v in rec.instances if v.get('symbol_family') in self.classes
-                  and trusted_training_instance(v)]
+                  and _training_target(rec, v)]
         picked=None
         if eligible and rng.random() < .85:
             weight=np.asarray([self.class_sampling_weights.get(v.get('symbol_family'),1.)
@@ -225,7 +236,7 @@ class RasterTileDataset(Dataset):
                 continue
             coverage=(cx1-cx0)*(cy1-cy0)/((u1-u0)*(v1-v0))
             box=(cx0,cy0,cx1,cy1)
-            if coverage >= .98 and inst.get('symbol_family') in self.classes and trusted_training_instance(inst):
+            if coverage >= .98 and inst.get('symbol_family') in self.classes and _training_target(rec, inst):
                 targets.append((self.classes[inst['symbol_family']],box))
             else:
                 # Never mislabel a clipped/uncertain component as background.

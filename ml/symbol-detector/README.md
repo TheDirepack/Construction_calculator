@@ -251,6 +251,69 @@ the PDF's label-store folder (or `--out-dir`, which puts every PDF's pages in
 one folder). Never expose it on a public interface; use an SSH local port
 forward to reach a remote machine from outside the LAN.
 
+### PDF-wide proposals with Inkling 2 Mini
+
+`scripts_label_pdf_inkling.py` reads the opening sheets, PDF bookmarks, and title
+blocks to map the sheet index. It builds a document-wide visual gallery from
+reviewed boxes and recognizable legend entries. Every page uses the same gallery,
+so a glyph matched to a reviewed 2×2 troffer inherits that class wherever it
+appears. The script searches overlapping tiles at the labeler's page resolution.
+A missing or incomplete sheet index still allows a full scan.
+
+For Google Colab, use `inkling_colab.ipynb` with the source bundle. Place PDF
+drawing sets anywhere under `My Drive/blueprint-inkling/inputs`. Inkling reads
+each PDF's index and labels representative sheets. YOLO locates and crops
+candidate symbols. Inkling accepts, reclassifies, or rejects each proposal.
+Inkling also checks less-covered tiles for symbols YOLO missed. Accepted
+labels from either route can add new references and become training positives. The review files record blank renders,
+pages where the models found no symbols, and pages that were previously verified.
+
+The queue runs up to five YOLO passes per page. After each review, it masks
+the approved and rejected crops in the next detector input and suppresses
+duplicate proposals. Inkling reviews crops from the original page. The loop
+stops as soon as a pass has no new candidates. Page results record the
+decisions and the stop reason.
+
+Choose **Run all** after selecting a compatible NVIDIA runtime. The notebook
+checks the models before scanning, saves page checkpoints to Drive, continues
+past files that need a retry, and releases the VM at the session limit. Enter
+the runtime's displayed compute units per hour to apply the estimated
+per-session unit cap.
+
+In a GPU runtime with a compatible [vLLM installation](https://huggingface.co/thinkingmachines/Inkling-2-Mini),
+start the inference server in a separate terminal or background process:
+
+```bash
+vllm serve thinkingmachines/Inkling-2-Mini --host 127.0.0.1
+```
+
+From `ml/symbol-detector`, run:
+
+```bash
+python -m pip install -r requirements-test.txt Pillow
+python scripts_label_pdf_inkling.py /path/to/drawings.pdf \
+  --labels /path/to/drawings_labels.json
+```
+
+The saved labels file is optional and is discovered automatically beside the
+PDF when available. For a cloud run, copy the PDF and the existing labels file
+to the runtime. Use `--output` on persistent storage to keep the proposal file
+and its page-by-page checkpoint. Rerun the same command with the same labels
+snapshot to resume after an interruption. For a short pilot, pass
+`--start-page`, `--end-page` and a separate `--output` path.
+
+Copy the completed JSON back to `work/inkling_proposals/<stem>_<sha12>.json`
+to load it automatically, or open it with `annotator.web --proposals`. The
+labeler displays the boxes as pending proposals for review.
+
+The notebook also writes Format-2 `training/<drawing>_<sha12>/<drawing>_labels.json`
+files with their matching page rasters. Keep each folder intact. Only boxes
+with matching Inkling and YOLO classes and a YOLO score of at least 0.55 enter
+this export. Use `--pseudo-labels /path/to/training --allow-partial-training`
+with the normal YOLO preparation command. These labels contribute training
+positives, and the partial-supervision loss masks unlabeled classes. The
+preparer leaves verified evaluation pages and holdouts in their existing roles.
+
 ### Conservative PDF page-presence scanner
 
 For large mixed-discipline PDF sets, generate a **read-only** review queue:

@@ -38,7 +38,7 @@ class Sam3Unavailable(RuntimeError):
 
 def default_paths() -> tuple[Path, Path]:
     binary = Path(os.environ.get("BPS_SAM3_WORKER", DEFAULT_ROOT / "src/sam3cpp/build/sam3-worker"))
-    model = Path(os.environ.get("BPS_SAM3_MODEL", DEFAULT_ROOT / "models/sam3-image-f16.gguf"))
+    model = Path(os.environ.get("BPS_SAM3_MODEL", DEFAULT_ROOT / "models/sam3-image-q8_0.gguf"))
     return binary, model
 
 
@@ -205,6 +205,11 @@ def find_similar(image: np.ndarray, positives, negatives, *, threshold: float = 
                 canvas = np.full((CANVAS, CANVAS, 3), 255, np.uint8)
                 piece = image[ty:ty + content_h, tx:tx + CANVAS]
                 canvas[:piece.shape[0], :piece.shape[1]] = piece
+                if (piece.min(axis=2) < 128).mean() < 0.0005:
+                    done += 1                          # blank margin: nothing to find, ~45 s saved
+                    if progress:
+                        progress(done, total)
+                    continue
                 canvas[content_h:] = strip
                 shifted = [(b[0], b[1] + content_h, b[2], b[3] + content_h, b[4]) for b in exemplar_boxes]
                 cv2.imwrite(path, canvas)
@@ -219,11 +224,89 @@ def find_similar(image: np.ndarray, positives, negatives, *, threshold: float = 
                 done += 1
                 if progress:
                     progress(done, total)
-    # Drop boxes whose size is wildly different from the exemplars (SAM can return
-    # a whole wall or a title block); this protects against false detections.
-    sizes = [(b[2] - b[0], b[3] - b[1]) for b in positives]
-    mw, mh = float(np.median([s[0] for s in sizes])), float(np.median([s[1] for s in sizes]))
-    filtered = [d for d in dets
-                if 0.4 * mw <= d[3] - d[1] <= 2.5 * mw and 0.4 * mh <= d[4] - d[2] <= 2.5 * mh]
-    return nms(filtered), {"tiles": total, "raw": len(dets), "after_size_filter": len(filtered),
-                           "exemplars_used": len(placed)}
+    # When SAM 3 answers with a part of the exemplars, that part is the evidence: whole-size boxes
+    # then only add look-alikes that lack it (an empty rectangle next to a rectangle with a circle).
+    candidates = part_candidates(dets, positives) or whole_object_candidates(dets, positives)
+    kept = verify_by_template(image, candidates, positives, list(positives) + list(negatives))
+    return nms(kept), {"tiles": total, "raw": len(dets), "candidates": len(candidates),
+                       "verified": len(kept), "exemplars_used": len(placed)}
+
+
+# SAM 3 was trained on photographs. On thin-line CAD symbols it often answers with one
+# distinctive *part* (the circle inside a troffer) instead of the whole symbol. So its
+# detections are only proposals: boxes of the right size are kept, small part detections
+# are grown to the whole symbol using how the parts sit inside the user's own exemplars,
+# and every candidate must then look like the exemplars (normalised cross-correlation) or
+# it is dropped. A missed symbol is acceptable; a false one is not.
+TEMPLATE_MIN_NCC = 0.70
+ANCHOR_SIZE_TOL = (0.7, 1.4)
+
+
+def _median_size(boxes) -> tuple[float, float]:
+    return (float(np.median([b[2] - b[0] for b in boxes])),
+            float(np.median([b[3] - b[1] for b in boxes])))
+
+
+def whole_object_candidates(dets, positives) -> list[tuple[float, float, float, float]]:
+    mw, mh = _median_size(positives)
+    return [tuple(d[1:]) for d in dets
+            if 0.4 * mw <= d[3] - d[1] <= 2.5 * mw and 0.4 * mh <= d[4] - d[2] <= 2.5 * mh]
+
+
+def part_candidates(dets, positives) -> list[tuple[float, float, float, float]]:
+    """Grow small detections to a whole symbol, using the part SAM 3 finds inside each exemplar."""
+    anchors = []
+    for box in positives:
+        inside = [d for d in dets
+                  if box[0] <= (d[1] + d[3]) / 2 <= box[2] and box[1] <= (d[2] + d[4]) / 2 <= box[3]
+                  and (d[3] - d[1]) < 0.8 * (box[2] - box[0]) and (d[4] - d[2]) < 0.8 * (box[3] - box[1])]
+        if not inside:
+            continue
+        d = max(inside, key=lambda d: d[0])
+        w, h = d[3] - d[1], d[4] - d[2]
+        anchors.append(((box[0] - d[1]) / w, (box[1] - d[2]) / h, (box[2] - d[1]) / w, (box[3] - d[2]) / h, w, h))
+    if not anchors:
+        return []
+    ox0, oy0, ox1, oy1, aw, ah = np.median(np.array(anchors), axis=0)
+    out = []
+    for d in dets:
+        w, h = d[3] - d[1], d[4] - d[2]
+        if ANCHOR_SIZE_TOL[0] <= w / aw <= ANCHOR_SIZE_TOL[1] and ANCHOR_SIZE_TOL[0] <= h / ah <= ANCHOR_SIZE_TOL[1]:
+            out.append((d[1] + ox0 * w, d[2] + oy0 * h, d[1] + ox1 * w, d[2] + oy1 * h))
+    return out
+
+
+def verify_by_template(image: np.ndarray, candidates, positives, exclude, *, pad: int = 4):
+    """Keep candidates whose pixels match the median exemplar. Drops ones on top of known boxes."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    crops = []
+    for b in positives:
+        c = gray[max(0, int(b[1])):int(b[3]), max(0, int(b[0])):int(b[2])]
+        if c.size:
+            crops.append(c)
+    if not crops:
+        return []
+    tw = int(round(np.median([c.shape[1] for c in crops])))
+    th = int(round(np.median([c.shape[0] for c in crops])))
+    if tw < 4 or th < 4:
+        return []
+    template = np.median(np.stack([cv2.resize(c, (tw, th), interpolation=cv2.INTER_AREA) for c in crops]),
+                         axis=0).astype(np.uint8)
+    h, w = gray.shape[:2]
+    kept = []
+    for box in candidates:
+        if any(_iou(box, e) > 0.5 for e in exclude):
+            continue
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        x0, y0 = int(round(cx - tw / 2)), int(round(cy - th / 2))
+        wx0, wy0, wx1, wy1 = max(0, x0 - pad), max(0, y0 - pad), min(w, x0 + tw + pad), min(h, y0 + th + pad)
+        window = gray[wy0:wy1, wx0:wx1]
+        if window.shape[0] < th or window.shape[1] < tw:
+            continue
+        res = cv2.matchTemplate(window, template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, loc = cv2.minMaxLoc(res)
+        if not np.isfinite(score) or score < TEMPLATE_MIN_NCC:
+            continue
+        bx, by = wx0 + loc[0], wy0 + loc[1]
+        kept.append((float(score), bx, by, bx + tw, by + th))
+    return kept

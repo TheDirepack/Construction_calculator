@@ -8,6 +8,7 @@ from pathlib import Path
 from collections import Counter,defaultdict
 import hashlib, math, sys
 import cv2
+from .inkling_training import SOURCE_TYPE as INKLING_PSEUDO_SOURCE, supported_pseudo_instance
 from .label_schema import (PageFingerprints, annotation_sha256, load_training_page, page_fingerprint,
                            page_training_ready, read_page)
 
@@ -61,6 +62,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
                    evaluation_files: list[Path] | None = None,
                    train_only_files: list[Path] | None = None,
                    holdout_files: list[Path] | None = None,
+                   pseudo_files: list[Path] | None = None,
                    require_independent_test: bool = False) -> dict:
     """Stable group-aware partitions; same image in different groups is an error.
 
@@ -89,17 +91,59 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     negative_pages=PageFingerprints(); negative_digests={}; duplicate_negatives=[]
     warnings=[]; counts=Counter(); group_counts=defaultdict(Counter)
     not_ready=[]
-    for path in sorted(set(Path(f).resolve() for f in files)):
-        if not page_training_ready(path):   # its PDF is not marked done for training
+    pseudo_paths = {Path(p).resolve() for p in (pseudo_files or [])}
+    if pseudo_paths and not allow_partial_training:
+        raise ValueError('Inkling pseudo labels require partial-supervision training')
+    evaluation_group_files = {Path(p).resolve() for p in (evaluation_files or [])}
+    evaluation_paths = evaluation_group_files | {Path(p).resolve() for p in (holdout_files or [])}
+    if pseudo_paths & evaluation_paths:
+        raise ValueError('Inkling pseudo labels cannot be used for evaluation')
+    human_paths = {Path(f).resolve() for f in files} - pseudo_paths
+    protected_pages = set()
+    protected_rasters = set()
+    locked_splits = (locked_manifest or {}).get('split_groups', {})
+    protected_groups = set(locked_splits.get('val', [])) | set(locked_splits.get('test', []))
+    if pseudo_paths:
+        for path in human_paths | evaluation_paths:
+            try:
+                data = read_page(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get('source_pdf_sha256'):
+                protected_pages.add((data['source_pdf_sha256'], data.get('page_index')))
+            if path in evaluation_group_files and isinstance(data, dict):
+                protected_groups.add(data.get('project_family_id'))
+            if path in evaluation_paths and isinstance(data, dict) and data.get('image_path'):
+                image_path = path.parent / data['image_path']
+                if image_path.is_file():
+                    protected_rasters.add(_sha(image_path))
+    for path in sorted(human_paths | pseudo_paths, key=lambda p: (p in pseudo_paths, p)):
+        weak = path in pseudo_paths
+        if not weak and not page_training_ready(path):
             not_ready.append(str(path))
             continue
         raw=read_page(path)             # a page JSON, or a page of a PDF's labels file
         if not isinstance(raw,dict) or 'instances' not in raw:
             continue
         data=load_training_page(path)   # saved devices -> detector classes
+        if (data.get('source_type') == INKLING_PSEUDO_SOURCE) != weak:
+            if weak:
+                raise ValueError(f'expected Inkling pseudo labels: {path}')
+            not_ready.append(str(path))
+            continue
+        if weak:
+            identity = (data.get('source_pdf_sha256'), data.get('page_index'))
+            if (not identity[0] or data.get('verified_no_symbols') or data.get('exhaustive_families')
+                    or not any(supported_pseudo_instance(inst) for inst in data['instances'])):
+                raise ValueError(f'Inkling pseudo labels must contain corroborated positives only: {path}')
+            if identity in protected_pages:
+                continue
+            protected_pages.add(identity)
         g=data.get('project_family_id')
         if not isinstance(g,str) or not g.strip():
             raise ValueError(f'missing project group {path}')
+        if weak and g in protected_groups:
+            continue
         if require_verified_groups and data.get('source_group_verified') is not True:
             raise ValueError(f'unverified project grouping {path}; supply a mapping to original drawing/project')
         if 'calibration_verified' in data and data['calibration_verified'] is not True:
@@ -147,6 +191,8 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
                 continue
             negative_pages.name_last(str(path))
             negative_digests[digest]=str(path)
+        if weak and (digest in by_hash or digest in protected_rasters):
+            continue
         if digest in by_hash:
             if by_hash[digest]!=g:
                 raise ValueError(f'leakage: same raster sha256 occurs across groups {by_hash[digest]} and {g}: {img}')
@@ -156,7 +202,8 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
         seen=set()
         for inst in data['instances']:
             cls=inst.get('symbol_family')
-            if cls not in EXCLUDED and cls and trusted_training_instance(inst):
+            if cls not in EXCLUDED and cls and (
+                    supported_pseudo_instance(inst) if weak else trusted_training_instance(inst)):
                 counts[cls]+=1;group_counts[g][cls]+=1;seen.add(cls)
         docs.append({'annotation':str(path),'annotation_sha256':annotation_sha256(path),
                      'image':str(img),'image_sha256':digest,
@@ -182,7 +229,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
                   val_fraction=val_fraction, test_fraction=test_fraction,
                   require_verified_groups=require_verified_groups,
                   allow_partial_training=allow_partial_training, locked_manifest=locked_manifest,
-                  evaluation_files=evaluation_files, train_only_files=train_only_files)
+                  evaluation_files=evaluation_files, train_only_files=[*(train_only_files or []), *pseudo_paths])
     if not result.get('val_test_independent', True):
         if require_independent_test:
             raise ValueError('validation and test are the same drawings (only one evaluation project); '

@@ -237,7 +237,7 @@ def _devices_json_for(pdf: Path) -> Path | None:
 def _find_proposal_sources(pdf: Path, work_dir: Path | None = None) -> list[Path]:
     """Every machine-proposal file for a PDF, strongest first: its extracted
     ``*_DEVICES.json`` (the file people and agents edit), VLM-reviewed
-    detections, then cleaned SAM runs, CircuitNet runs, and raw SAM runs that
+    detections, Inkling proposals, cleaned SAM runs, CircuitNet runs, and raw SAM runs that
     were never cleaned."""
     work = work_dir or DEFAULT_WORK_DIR
     stem = pdf.stem
@@ -248,6 +248,9 @@ def _find_proposal_sources(pdf: Path, work_dir: Path | None = None) -> list[Path
     found += sorted(pdf.parent.glob(f"{stem}_devices.json")) + sorted(pdf.parent.glob(f"{stem}_DEVICES.json"))
     # VLM-reviewed CircuitNet/SAM detections (scripts_circuitnet_review_sheets.py apply).
     found += sorted((work / "circuitnet_refined_devices").glob(f"{stem}_*_REFINED_DEVICES.json"))
+    inkling_dir = work / "inkling_proposals"
+    if any(p.name.startswith(f"{stem}_") for p in inkling_dir.glob("*.json")):
+        found.append(inkling_dir / f"{stem}_{cached_sha256(pdf)[:12]}.json")
     cleaned = sorted((work / "sam3_cleaned").glob(f"{stem}_*_CLEANED.json"))
     found += cleaned
     found += sorted((work / "circuitnet_proposals").glob(f"{stem}_*.json"))
@@ -297,6 +300,7 @@ def _build_proposal_lookup(bp_dir: Path, work_dir: Path | None = None):
                         Path(entry.path).resolve() if entry.is_symlink() else (rfolder / entry.name)
                     )
     refined = _index_by_stem_prefix(work / "circuitnet_refined_devices", "_REFINED_DEVICES.json")
+    inkling = _index_by_stem_prefix(work / "inkling_proposals", ".json")
     cleaned = _index_by_stem_prefix(work / "sam3_cleaned", "_CLEANED.json")
     cn = _index_by_stem_prefix(work / "circuitnet_proposals", ".json")
     sam = _index_by_stem_prefix(work / "sam3_proposals", ".json")
@@ -317,6 +321,11 @@ def _build_proposal_lookup(bp_dir: Path, work_dir: Path | None = None):
         min_ref = len(stem) + 1 + len("_REFINED_DEVICES.json")
         for _, path in ((n, p) for n, p in refined.get(stem, ()) if len(n) >= min_ref):
             return path
+        if stem in inkling:
+            name = f"{stem}_{cached_sha256(pdf)[:12]}.json"
+            for candidate, path in inkling[stem]:
+                if candidate == name:
+                    return path
         min_cln = len(stem) + 1 + len("_CLEANED.json")
         cln_hits = [(n, p) for n, p in cleaned.get(stem, ()) if len(n) >= min_cln]
         if cln_hits:
@@ -1386,7 +1395,8 @@ class LabelingSession:
         for path_text, data in self.proposal_sets:
             path = Path(path_text)
             name = path.name
-            kind = ("devices_json" if name.upper().endswith("_DEVICES.JSON") and "REFINED" not in name.upper()
+            kind = ("inkling" if data.get("status") == "inkling"
+                    else "devices_json" if name.upper().endswith("_DEVICES.JSON") and "REFINED" not in name.upper()
                     else "vlm_reviewed" if "REFINED_DEVICES" in name.upper()
                     else "sam3_cleaned" if name.endswith("_CLEANED.json")
                     else "circuitnet" if "CIRCUITNET" in name.upper() else "sam3")
@@ -1465,6 +1475,8 @@ class LabelingSession:
         taken = {i.get("instance_id") for i in kept + rejected}
         added = []
         for item in self._proposal_instances(index, width, height):
+            if data.get("verified_no_symbols") is True and item.get("review_source") == "inkling":
+                continue
             if any(_box_iou(item["bbox_xyxy"], box) >= 0.5 for box in blockers):
                 continue
             ident, n = item["instance_id"], 1
@@ -2089,6 +2101,20 @@ class LabelingSession:
         self._triage_cache = (key, targets)
         return targets
 
+    def inkling_page_hint(self, index: int) -> str | None:
+        """Report the scan state without marking an unreviewed page complete."""
+        for _, source in self.proposal_sets:
+            if source.get("status") != "inkling":
+                continue
+            page_result = (source.get("page_results") or {}).get(str(index + 1)) or {}
+            status = page_result.get("status")
+            if status == "blank_page":
+                return "Inkling scan: the rendered page is blank."
+            if status == "no_symbols_found":
+                return "YOLO and Inkling found no catalog symbols." if source.get("detector_model") else (
+                    "Inkling and SAM 2 found no catalog symbols.")
+        return None
+
     def page_overview(self) -> dict:
         """Which pages need review, without opening them: counts from every
         saved page (the document's labels file, parsed once per change), and
@@ -2344,7 +2370,7 @@ class LabelingSession:
                 "proposals_version": self.proposals_sha,
                 "training_ready": self.is_training_ready(),
                 "page_presence_suggestion": self.page_presence.get(index),
-                "triage": self.triage_targets().get(index),
+                "triage": self.inkling_page_hint(index) or self.triage_targets().get(index),
                 "mode": "edit" if self.edit else "pdf",
                 "json_filename": json_path.name if self.edit else f"{json_path.name} (page {index + 1})",
                 "json_path": str(json_path),

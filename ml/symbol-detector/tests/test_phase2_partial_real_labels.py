@@ -454,3 +454,90 @@ def test_pending_only_sampler_cannot_invent_positive_or_verified_negative(tmp_pa
         _, positives, meta = dataset.sample(i)
         assert positives == []
         assert len(meta['ignore_boxes']) == 1
+
+
+def test_unlabeled_pdf_grows_references_and_exports_train_only(tmp_path):
+    from types import SimpleNamespace
+
+    from blueprint_symbols.dataset_manifest import trusted_training_instance
+    from blueprint_symbols.inkling_training import SOURCE_TYPE, export_labels
+    from blueprint_symbols.label_schema import read_page
+    from scripts_label_pdf_inkling import MODEL, run as label_pdf
+    from scripts_prepare_training_data import discover_inkling_labels, prepare
+
+    fitz = pytest.importorskip("fitz")
+    pdf = tmp_path / "new-building.pdf"
+    with fitz.open() as doc:
+        for number in range(1, 3):
+            page = doc.new_page(width=512, height=512)
+            page.draw_rect(fitz.Rect(224, 224, 256, 256), color=(0, 0, 0))
+            page.draw_rect(fitz.Rect(75, 75, 95, 95), color=(0, 0, 0))
+            page.insert_text((45, 45), str(number))
+        doc.save(pdf)
+
+    class Detector:
+        model_tag = "fake-yolo"
+
+        def predict_page(self, image, confidence, scales):
+            assert confidence < .55
+            return [{"symbol_family": "switch", "symbol_variant": "single_pole",
+                     "bbox_xyxy": [224, 224, 256, 256], "model_confidence": .30}], {}
+
+    class Inkling:
+        model = MODEL
+        reviews = 0
+
+        def read(self, prompt, images):
+            if "Read the sheet index" in prompt:
+                return {"pages": {}, "legend_pages": []}
+            if "Review the numbered" in prompt:
+                self.reviews += 1
+                if self.reviews == 1:
+                    assert len(images) == 1
+                    return {"accepted": [{"id": 1, "class": "receptacle.duplex"}]}
+                assert "1 = receptacle.duplex" in prompt
+                return {"accepted": [{"id": 1, "reference_id": 1}]}
+            if self.reviews and "Find electrical device glyphs" in prompt:
+                return {"symbols": [{"class": "receptacle.quad", "box": [146, 146, 185, 185]}]}
+            return {"symbols": []}
+
+    output = tmp_path / "review.json"
+    args = SimpleNamespace(pdf=pdf, output=output, labels=None, start_page=1, end_page=None,
+                           dpi=72, tile_size=768, tile_workers=1,
+                           detector=Detector())
+    label_pdf(args, Inkling())
+    result = json.loads(output.read_text())
+    assert len(result["devices"]) == 4
+    assert {row["discovery"] for row in result["devices"]} == {"yolo_inkling_review", "inkling_extra"}
+    assert all(row["vision_accepted"] for row in result["devices"])
+    assert {row["subtype"] for row in result["devices"]} == {"duplex", "quad"}
+    labels = export_labels(pdf, "1_blueprints/new-building.pdf", result, tmp_path / "training")
+    assert labels is not None
+    pseudo = discover_inkling_labels([tmp_path / "training"])
+    assert len(pseudo) == 2
+    for ref in pseudo:
+        page = read_page(ref)
+        assert page["source_type"] == SOURCE_TYPE
+        assert page["exhaustive_families"] == []
+        assert len(page["instances"]) == 2
+        assert all(not trusted_training_instance(item) for item in page["instances"])
+        assert (ref.parent / page["image_path"]).is_file()
+    assert export_labels(pdf, "1_blueprints/evaluation/new-building.pdf", result,
+                         tmp_path / "protected") is None
+
+    _, ground_truth = mixed_source_manifest(tmp_path)
+    paths = [row["annotation"] for row in ground_truth["source_images"]]
+    with pytest.raises(ValueError, match="partial-supervision"):
+        build_manifest(paths, pseudo_files=pseudo)
+    prepared = tmp_path / "prepared"
+    prepare(paths, prepared, allow_partial_training=True, pseudo_files=pseudo,
+            train_tiles_per_page=5, train_variants=1)
+    manifest = json.loads((prepared / "source_manifest.json").read_text())
+    assert {str(p) for p in pseudo}.issubset(manifest["splits"]["train"])
+    rows = [json.loads(line) for line in (prepared / "yolo/sample_provenance.jsonl").read_text().splitlines()]
+    weak = [row for row in rows if row.get("source_type") == SOURCE_TYPE]
+    assert weak and all(r["split"] == "train" and r["partial_positive_only"]
+                        and not r["verified_negative_class_ids"] for r in weak)
+    result["devices"].clear()
+    assert export_labels(pdf, "1_blueprints/new-building.pdf", result, tmp_path / "training") is None
+    assert discover_inkling_labels([tmp_path / "training"]) == []

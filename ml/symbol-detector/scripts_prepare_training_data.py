@@ -56,6 +56,24 @@ def label_store_pages(stores: list[Path], *, data_root: Path | None = None) -> d
     return out
 
 
+def discover_inkling_labels(inputs: list[Path]) -> list[Path]:
+    from blueprint_symbols.label_schema import LABELS_SUFFIX, page_ref
+
+    files = set()
+    for source in inputs:
+        if source.is_dir():
+            files.update(source.rglob(f'*{LABELS_SUFFIX}'))
+        elif source.is_file() and source.name.endswith(LABELS_SUFFIX):
+            files.add(source)
+        else:
+            raise ValueError(f'expected an Inkling labels file or its directory: {source}')
+    return [
+        page_ref(path.resolve(), int(number))
+        for path in sorted(files)
+        for number in json.loads(path.read_text(encoding='utf-8'))['pages']
+    ]
+
+
 def complete_pages(paths: list[str]) -> list[str]:
     from blueprint_symbols.label_schema import read_page
     """Pages fully labelled (every symbol, or verified empty): only these can evaluate."""
@@ -83,6 +101,7 @@ def prepare(patterns: list[str], destination: Path, *, train_tiles_per_page: int
             evaluation_files: list[str] | None = None,
             train_only_files: list[str] | None = None,
             holdout_files: list[str] | None = None,
+            pseudo_files: list[Path] | None = None,
             require_independent_test: bool = False) -> dict:
     if destination.exists() and any(destination.iterdir()):
         raise FileExistsError(f'refusing to overwrite existing directory: {destination}')
@@ -95,6 +114,7 @@ def prepare(patterns: list[str], destination: Path, *, train_tiles_per_page: int
                               evaluation_files=evaluation_files,
                               train_only_files=train_only_files,
                               holdout_files=holdout_files,
+                              pseudo_files=pseudo_files,
                               require_independent_test=require_independent_test)
     destination.mkdir(parents=True, exist_ok=True)
     mpath = destination / 'source_manifest.json'
@@ -162,6 +182,8 @@ def main():
                    help='Freeze the original val/test groups and class IDs when expanding training data')
     p.add_argument('--allow-partial-training', action='store_true',
                    help='train from labeled real positives without treating missing labels as negatives')
+    p.add_argument('--pseudo-labels', action='append', type=Path, default=[],
+                   help='Inkling training export folder or labels JSON; train-only with --allow-partial-training')
     p.add_argument('--allow-unverified-completeness', action='store_true',
                    help='EXPLORATORY ONLY: unannotated symbols may become false negatives')
     p.add_argument('--eval-scales', default='1',
@@ -178,6 +200,8 @@ def main():
                    help='fail when validation and test are the same drawings (only one evaluation '
                         'project); without it the manifest records val_test_independent: false')
     a = p.parse_args()
+    if a.pseudo_labels and not a.allow_partial_training:
+        p.error('--pseudo-labels requires --allow-partial-training')
     store_pages = label_store_pages(a.label_store, data_root=a.data_root)
     evaluation = complete_pages(store_pages['evaluation'])
     if store_pages['evaluation']:
@@ -213,6 +237,7 @@ def main():
                      evaluation_files=evaluation,
                      train_only_files=store_pages['train'] if not evaluation else None,
                      holdout_files=store_pages['holdout'],
+                     pseudo_files=discover_inkling_labels(a.pseudo_labels),
                      require_independent_test=a.require_independent_test)
     print(json.dumps(result, indent=2))
     if result.get('val_test_independent') is False:

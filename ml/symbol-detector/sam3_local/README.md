@@ -24,7 +24,15 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSAM3CPP_ENABLE_VULKAN=
   -DCMAKE_CXX_FLAGS=-I$HOME/sam3_local/src/vkh/include -DCMAKE_C_FLAGS=-I$HOME/sam3_local/src/vkh/include \
   -DVulkan_INCLUDE_DIR=$HOME/sam3_local/src/vkh/include
 cmake --build build --target sam3-worker
-for f in sam3-image-f16.gguf sam3-image-f16.gguf.tensor_map.json; do curl -L -o ~/sam3_local/models/$f \
+for f in sam3-image-q8_0.gguf sam3-image-q8_0.gguf.tensor_map.json; do curl -L -o ~/sam3_local/models/$f \
   https://huggingface.co/rob-laz/sam3-gguf/resolve/main/$f; done   # the loader needs the tensor map beside the weights
 ```
 Env overrides: `BPS_SAM3_ROOT`, `BPS_SAM3_WORKER`, `BPS_SAM3_MODEL`, `BPS_SAM3_CPU=1`.
+
+## How matches are made trustworthy
+SAM 3 is trained on photos and, on thin-line CAD symbols, usually answers with one *part* of the
+symbol (the circle in a troffer). `find_similar` therefore treats its output as proposals: it learns
+where that part sits inside each of your exemplars, grows every same-sized part detection to a whole
+symbol, and keeps it only if the pixels match your exemplars (normalised cross-correlation >= 0.70).
+Blank tiles are skipped. The q8_0 weights are used by default: same speed as f16 on the iGPU (about
+45 s per 1008 px tile) and no device losses in testing.

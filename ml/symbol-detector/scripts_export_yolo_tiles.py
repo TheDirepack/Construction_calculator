@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 from blueprint_symbols.raster_training import read_records, RasterTileDataset
 from blueprint_symbols.dataset_manifest import validate_manifest_sources, trusted_training_instance
+from blueprint_symbols.inkling_training import SOURCE_TYPE as INKLING_PSEUDO_SOURCE
 from blueprint_symbols.variants import (make_variant, rotate90, skew, symbols_survive,
                                         EVAL_VARIANTS, TRAIN_VARIANTS)
 from blueprint_symbols.multiscale import ScaleTile, plan_pyramid_tiles, sample_tile
@@ -307,7 +308,15 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
     # The legacy unverified exploratory override must never bypass that requirement.
     if allow_partial_training and allow_unverified_completeness:
         raise ValueError('partial training cannot combine with unsafe completeness override')
-    per_split={key:read_records(value,classes=classes) for key,value in splits.items()}
+    pseudo_paths = {str(Path(row['annotation']).resolve()) for row in mf['source_images']
+                    if row.get('source_type') == INKLING_PSEUDO_SOURCE}
+    if pseudo_paths and (not allow_partial_training or not pseudo_paths.issubset(
+            {str(Path(path).resolve()) for path in splits['train']})):
+        raise ValueError('Inkling pseudo labels require train-only partial supervision')
+    if pseudo_paths.intersection(str(Path(path).resolve()) for name in ('val', 'test') for path in splits[name]):
+        raise ValueError('Inkling pseudo labels cannot be used for evaluation')
+    per_split={key:read_records(value,classes=classes,pseudo_paths=pseudo_paths if key == 'train' else None)
+               for key,value in splits.items()}
     unchecked=[]
     incomplete_eval=[]
     for s in per_split:
