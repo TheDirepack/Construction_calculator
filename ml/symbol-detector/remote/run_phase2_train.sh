@@ -279,12 +279,21 @@ fi
 # Optional loss overrides for controlled comparisons; omitted values retain
 # the Python trainer's tested defaults.
 for pair in \
+  PHASE2_BOX_GAIN:box-gain \
+  PHASE2_CLS_GAIN:cls-gain \
+  PHASE2_DISTANCE_GAIN:distance-gain \
   PHASE2_FP_BOOST:fp-boost \
+  PHASE2_HARD_NEG_MINING:hard-neg-mining \
+  PHASE2_HARD_NEG_BASE_WEIGHT:hard-neg-base-weight \
   PHASE2_HARD_NEG_TOPK:hard-neg-topk \
   PHASE2_HARD_NEG_TILE_CAP:hard-neg-tile-cap \
   PHASE2_REAL_BLANK_NEG_WEIGHT:real-blank-neg-weight \
   PHASE2_REAL_COMPLETE_FAR_NEG_WEIGHT:real-complete-far-neg-weight \
   PHASE2_REAL_COMPLETE_POS_WEIGHT:real-complete-pos-weight \
+  PHASE2_REAL_COMPLETE_NEAR_NEG_WEIGHT:real-complete-near-neg-weight \
+  PHASE2_REAL_COMPLETE_WRONG_CLS_WEIGHT:real-complete-wrong-cls-weight \
+  PHASE2_SYNTHETIC_COMPLETE_NEG_WEIGHT:synthetic-complete-neg-weight \
+  PHASE2_SYNTHETIC_COMPLETE_WRONG_CLS_WEIGHT:synthetic-complete-wrong-cls-weight \
   PHASE2_PARTIAL_WRONG_CLS_WEIGHT:partial-wrong-cls-weight; do
   var="${pair%%:*}"
   flag="${pair#*:}"

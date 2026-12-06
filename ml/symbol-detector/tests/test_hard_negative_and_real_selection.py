@@ -357,3 +357,15 @@ def test_chunked_near_gt_mask_matches_dense_reference():
     for chunk in (1, 16, 100):
         assert torch.equal(near_gt_anchors(anchors, boxes, chunk_size=chunk), dense)
     assert not near_gt_anchors(anchors, boxes[:, :0]).any()
+
+
+def test_native_yolo_loss_gains_plan(tmp_path):
+    data = tmp_path / "data.yaml"
+    data.write_text("names:\n  0: receptacle.duplex\n")
+    default = plan(data)
+    assert (default["box"], default["cls"], default["dfl"]) == (7.5, .5, 1.5)
+    cfg = plan(data, box_gain=5.63, cls_gain=.56, distance_gain=9.04)
+    assert (cfg["box"], cfg["cls"], cfg["dfl"]) == (5.63, .56, 9.04)
+    for value in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="loss gains"):
+            plan(data, distance_gain=value)
