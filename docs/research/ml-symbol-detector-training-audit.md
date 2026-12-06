@@ -350,6 +350,21 @@ Known-open items (not fixed in this pass, pinned instead of silently ignored):
 5. **The workflow files** in `.github/workflows/` were updated by the earlier
    test-infra pass and were YAML-validated only; their job content was not
    re-reviewed in this pass.
+6. **`cross_document` selection is empty for `best_real.pt`, and the cause is
+   upstream**: `real_page_eval.py:161-191` builds the `cross_document` set from
+   `splits['val'] + splits['test']`, but in the r11 prepared manifest those
+   splits hold only archcad/resplan CAD drawings while **59 of the 115 held-out
+   evaluation PDFs sit in `splits['train']`**. `select_real_eval_pages` reports
+   the empty set (`evaluated=False, reason="no pages"`) instead of failing
+   silently, so the deployed model was never scored on the building-disjoint
+   set its own contract names. Root cause is in the manifest build /
+   export pipeline.
+7. **The real detector's precision on the real test split is very low**:
+   `scripts_score_full_pages.py` on the real checkpoints gives
+   `{tp: 4, fp: 1588, fn: 140}` at the recommended confidence (reproducible),
+   and `real_score=0.937` was measured on a 4-blank + 3-complete page subset,
+   not the full selection set. Treat 0.937 as a subset number, and treat the
+   fp/tp ratio as the honest quality signal for the current model.
 
 ---
 
@@ -425,6 +440,20 @@ On the single synthetic batch the Phase-2 suite uses, measured directly:
 | recipe | loss | box rows after | class head |
 |---|---|---|---|
 | MuSGD lr=0.01, 28 steps | 19.70 -> 10.97 | `cx` up to 8.0e11, `w` down to -1.4e12 | 330/1360 anchors at exactly 1.0 |
+
+The box head is `reg_max=1` (DFL is `nn.Identity`, raw unclamped ltrb
+regression), which is why a diverged step lands at 1e12 px instead of being
+bounded by a DFL expectation. MuSGD's SGD half applies the raw gradient at
+`lr x 0.5`, and the Phase-2 loss opens with `|grad| ~ 4.5e3` on the detector
+convs, so one step at `lr=0.01` moves them ~22 units. Production is stable
+because it runs `lr0=0.0015` with 3 warmup epochs, `cos_lr` and `nbs=64`
+gradient accumulation (verified in `work/phase2_v8_r11`'s run config and loss
+curve) - the divergence is a *small-batch micro-test* property, not a trainer
+defect. Separately, the one-batch eval-mode assertion is bounded by BatchNorm:
+train mode sees the 2-image batch statistics (which amplify the symbol tile and
+normalise the blank tile to ~0 variance) while eval mode uses running
+statistics, so train-mode foreground anchors reach 0.94-0.99 while eval-mode
+class-0 stays at 0.0062 on both tiles until ~step 200.
 | MuSGD lr=0.01, 5 steps | 19.70 -> 18.54 | already 1e18 | 467 anchors saturated |
 | MuSGD lr=1e-3, 28 steps | 19.70 -> 5.03 | +-5e3 | 988 anchors saturated |
 | SGD lr=1e-3, 28 steps | 19.70 -> 7.06 | +-2.7e4 | 47 saturated |
