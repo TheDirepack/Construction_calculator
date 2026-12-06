@@ -288,6 +288,12 @@ def main():
     parser.add_argument('--hard-neg-base-weight', type=float,
                         default=DEFAULT_PHASE2_LOSS_CFG['hard_neg_base_weight'],
                         help='weight on all other verified far-background entries (1 = ordinary YOLO)')
+    parser.add_argument('--far-neg-normalize', type=float, choices=(0., 1.),
+                        default=DEFAULT_PHASE2_LOSS_CFG['far_neg_normalize'],
+                        help='Normalize verified far-background BCE per physical tile instead of positive assignment mass')
+    parser.add_argument('--hard-neg-bonus-gamma', type=float,
+                        default=DEFAULT_PHASE2_LOSS_CFG['hard_neg_bonus_gamma'],
+                        help='Confidence exponent for mined hard-negative extra weight (0 retains legacy bonus)')
     parser.add_argument('--easy-neg-gamma', type=float, default=DEFAULT_PHASE2_LOSS_CFG['easy_neg_gamma'],
                         help='Focal-style attenuation of non-mined verified far background (0 disables)')
     parser.add_argument('--hard-neg-tile-cap', type=float, default=DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
@@ -309,6 +315,8 @@ def main():
         'hard_neg_base_weight': args.hard_neg_base_weight,
         'hard_neg_tile_cap': args.hard_neg_tile_cap,
         'easy_neg_gamma': args.easy_neg_gamma,
+        'far_neg_normalize': args.far_neg_normalize,
+        'hard_neg_bonus_gamma': args.hard_neg_bonus_gamma,
     }
     eval_manifest = args.real_eval_manifest
     if eval_manifest is None and args.real_eval_every > 0:
@@ -339,6 +347,10 @@ def main():
         config['partial_training_images'] = sum(
             len(v) < len(supervision['class_ids'])
             for v in supervision['samples'].values())
+    if not math.isfinite(args.hard_neg_bonus_gamma) or args.hard_neg_bonus_gamma < 0:
+        parser.error('--hard-neg-bonus-gamma must be finite and nonnegative')
+    if (args.far_neg_normalize or args.hard_neg_bonus_gamma) and not uses_role_aware_loss(supervision):
+        parser.error('far-background normalization and hard-negative bonus require role-aware supervision')
     if not math.isfinite(args.easy_neg_gamma) or args.easy_neg_gamma < 0:
         parser.error('--easy-neg-gamma must be finite and nonnegative')
     if args.easy_neg_gamma > 0 and (not uses_role_aware_loss(supervision) or args.hard_neg_mining <= .5):

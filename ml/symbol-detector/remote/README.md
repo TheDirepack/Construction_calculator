@@ -470,6 +470,16 @@ Training comparisons (hypotheses, not measured improvements):
   isolate LR and distance gain changes. Online geometry stays off by default.
   The hard-negative modulation cap applies per tile/class, not a mean across
   all catalog classes.
+- The launcher enables `PHASE2_FAR_NEG_NORMALIZE=1`: verified far-background
+  BCE is divided by physical tile count rather than assigned-positive mass.
+  This removes the target-count dependence of blank-tile gradients and the
+  corresponding one-to-one / one-to-many normalization mismatch, to FP16 cast
+  precision. Near-GT, wrong-class and assigned-positive terms retain native
+  normalization. `PHASE2_HARD_NEG_BONUS_GAMMA=1` gates only the mined extra
+  weight by detached confidence, so cold top-k entries do not receive a fixed
+  bonus. The ordinary BCE floor and verified masks remain. Set both to 0 to
+  compare against the previous loss. The bonus setting has no effect when
+  hard-negative mining is disabled. Downstream precision/recall still needs GPU validation.
 - If recall is poor while blank-page FPs are low, test a lower
   `PHASE2_HARD_NEG_BASE_WEIGHT` (e.g. 0.25) without changing hard-negative
   boosts or partial-label masks. If FPs increase, reject the setting.

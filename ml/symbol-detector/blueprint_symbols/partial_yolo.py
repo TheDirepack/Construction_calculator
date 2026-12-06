@@ -71,6 +71,8 @@ class PositiveAwareBCE(nn.Module):
         hard_neg_base_weight: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_base_weight'],
         hard_neg_tile_cap: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
         easy_neg_gamma: float = DEFAULT_PHASE2_LOSS_CFG['easy_neg_gamma'],
+        far_neg_normalize: float = DEFAULT_PHASE2_LOSS_CFG['far_neg_normalize'],
+        hard_neg_bonus_gamma: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_bonus_gamma'],
     ):
         super().__init__()
         self.real_blank_neg_weight = float(real_blank_neg_weight)
@@ -88,6 +90,12 @@ class PositiveAwareBCE(nn.Module):
         self.hard_neg_tile_cap = float(hard_neg_tile_cap)
         self.easy_neg_gamma = float(easy_neg_gamma)
         self.positive_class_weights = None
+        if far_neg_normalize not in (0., 1.):
+            raise ValueError('far_neg_normalize must be 0 or 1')
+        self.far_neg_normalize = bool(far_neg_normalize)
+        self.hard_neg_bonus_gamma = float(hard_neg_bonus_gamma)
+        if not math.isfinite(self.hard_neg_bonus_gamma) or self.hard_neg_bonus_gamma < 0:
+            raise ValueError('hard_neg_bonus_gamma must be finite and nonnegative')
         if not math.isfinite(self.easy_neg_gamma) or self.easy_neg_gamma < 0:
             raise ValueError('easy_neg_gamma must be finite and nonnegative')
         if self.hard_neg_mining and self.hard_neg_topk < 1:
@@ -179,7 +187,24 @@ class PositiveAwareBCE(nn.Module):
             # and wrong-class penalties unchanged, boost only assigned positives.
             class_weights = self.positive_class_weights.to(device=weights.device, dtype=weights.dtype)
             weights = torch.where(pos_mask, weights * class_weights, weights)
-        return base_loss * weights
+        weighted = base_loss * weights
+        if self.far_neg_normalize:
+            # v8DetectionLoss divides the summed BCE by assigned target mass S
+            # (clamped at 1), then multiplies by the physical batch size B.
+            # Cancel that denominator for verified far background only:
+            #     cls = (sum(near/positive)/S + sum(far)/B) * B
+            # This uses the same target scores supplied by the pinned criterion
+            # (up to its AMP cast). Return a reduced scalar: upstream consumes
+            # only .sum(), and PartialDetectionLoss clears native class_weights.
+            # Reduce the two disjoint terms separately, avoiding cancellation
+            # and a full B x anchors x classes normalization tensor.
+            far = neg_allowed & (~near_anchor)
+            reduce_dtype = torch.float32 if weighted.dtype in (torch.float16, torch.bfloat16) else weighted.dtype
+            mass = scores.detach().sum(dtype=reduce_dtype).clamp_min(1.)
+            far_sum = weighted.masked_fill(~far, 0.).sum(dtype=reduce_dtype)
+            local_sum = weighted.masked_fill(far, 0.).sum(dtype=reduce_dtype)
+            return local_sum + far_sum * (mass / logits.shape[0])
+        return weighted
 
     def _apply_hard_negatives(self, logits, weights, role, neg_allowed, near_anchor,
                               fp_factor, half_fp_factor):
@@ -197,15 +222,21 @@ class PositiveAwareBCE(nn.Module):
         far_bg = hard_role & neg_allowed & (~near_anchor)
         weights = torch.where(far_bg, weights.new_tensor(self.hard_neg_base_weight), weights)
         hard = hard_negative_mask(logits, far_bg, self.hard_neg_topk)
+        if self.easy_neg_gamma > 0 or self.hard_neg_bonus_gamma > 0:
+            prob = torch.sigmoid(logits.detach().float())
         if self.easy_neg_gamma > 0:
             # Focal-inspired detached modulation, restricted to non-mined
             # far-background entries. Do not change the soft positive target,
             # wrong-class loss, near-GT loss, or the hard-negative gradient.
-            prob = torch.sigmoid(logits.detach().float())
             easy_factor = prob.pow(self.easy_neg_gamma).to(logits.dtype)
             weights = torch.where(far_bg & ~hard, weights * easy_factor, weights)
         is_syn = (role == ROLE_SYNTHETIC_COMPLETE)[:, None, None]
         modulation = torch.where(is_syn, half_fp_factor, fp_factor)
+        if self.hard_neg_bonus_gamma > 0:
+            # Top-k alone gives every cold class a fixed extra weight even
+            # when its confidence is negligible. Gate only the bonus, not
+            # the ordinary BCE floor or local wrong-class/near-GT penalties.
+            modulation = modulation * prob.pow(self.hard_neg_bonus_gamma).to(logits.dtype)
         hard_f = hard.to(dtype=logits.dtype)
         if self.hard_neg_tile_cap > 0:
             # Cap mean modulation per tile AND class. Unrelated cold classes
@@ -290,7 +321,7 @@ class PartialDetectionLoss(v8DetectionLoss):
                 needs_near = needs_near | (role_dev == ROLE_SYNTHETIC_COMPLETE)
             self.bce.near_gt_mask = (
                 self._compute_near_gt_mask(preds, batch)
-                if bool(needs_near.any())
+                if self.bce.far_neg_normalize or bool(needs_near.any())
                 else None
             )
         else:
