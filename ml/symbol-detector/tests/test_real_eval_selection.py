@@ -459,3 +459,20 @@ def test_per_class_metrics_include_missing_devices_confusion_and_blank_fps():
     assert disabled["disabled_classes"] == [PANEL]
     assert disabled["per_class"][PANEL]["fn"] == 1
     assert disabled["per_class"][PANEL]["precision"] is None
+
+
+def test_checkpoint_selection_rewards_usable_class_cutoffs():
+    # One class produces high-scoring blank false positives; another has
+    # genuinely useful detections below those scores. A global cutoff cannot
+    # simultaneously retain the latter and suppress the former.
+    records = _records([0.8, 0.8], [[_det(PANEL, 0.9)]])
+    choice = rpe.choose_operating_point(records)
+    calibrated = rpe.per_class_cutoffs(records)
+    assert choice["tier"] == 1
+    assert calibrated["point"]["recall"] == 1.0
+    assert calibrated["point"]["blank_fp"] == 0
+    score, source, tier = rpe.checkpoint_selection_score(choice, calibrated)
+    assert (score, source, tier) == (1.0, "per_class", 2)
+    empty = rpe.choose_operating_point(_records([None, None], [[]]))
+    assert not empty["eligible"]
+    assert rpe.checkpoint_selection_score(empty, calibrated) == (empty["real_score"], "global", 0)

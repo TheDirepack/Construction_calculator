@@ -968,6 +968,23 @@ def _norm_names(names) -> dict[int, str]:
     return {int(k): str(v) for k, v in names.items()}
 
 
+def checkpoint_selection_score(choice: dict, per_class: dict) -> tuple[float, str, int]:
+    """Rank the actual best operating point, not just a single global cutoff.
+
+    The existing per-class search enforces the same minimum recall and zero
+    blank false detections with a confidence margin. A difficult class must
+    not force every other class to use its high cutoff. Keep the global
+    point and its diagnostics separate for compatibility.
+    """
+    score = float(choice["real_score"])
+    point = per_class.get("point")
+    if choice["eligible"] and point is not None and point["blank_fp"] == 0:
+        calibrated = float(point["fp_score"])
+        if calibrated > score:
+            return calibrated, "per_class", 2
+    return score, "global", int(choice["tier"])
+
+
 def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: int = 512,
                        overlap: int = 192, batch_size: int = 8, device=None,
                        margin: float = DEFAULT_BLANK_MARGIN,
@@ -983,6 +1000,7 @@ def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: i
                           overlap=overlap, batch_size=batch_size, device=device)
     choice = choose_operating_point(records, margin=margin, min_recall=min_recall)
     per_class = per_class_cutoffs(records, margin=margin, min_recall=min_recall)
+    real_score, score_source, score_tier = checkpoint_selection_score(choice, per_class)
     chosen = choice["chosen"]
     threshold = chosen["threshold"] if choice["eligible"] else None
     class_ok = choice["eligible"] and per_class["base"] is not None
@@ -1038,7 +1056,10 @@ def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: i
         "test": {"role": "test", "used_for_selection": False, "evaluated": False},
         "cross_document": {"role": "cross_document", "used_for_selection": False, "evaluated": False},
         "stress": None,
-        "real_score": choice["real_score"],
+        "global_real_score": choice["real_score"],
+        "checkpoint_score_source": score_source,
+        "checkpoint_selection_tier": score_tier,
+        "real_score": real_score,
     }
     state = {"records": {"selection": records}, "names": norm_names, "class_set": class_set,
              "threshold": chosen["threshold"], "class_base": per_class["base"],
@@ -1284,7 +1305,7 @@ def build_real_eval_callback(
                 f" | CROSS-DOC {_fmt_set(metrics.get('cross_document'))}"
                 + (f" | STRESS worst blankFP@chosen={stress.get('worst_blank_fp_at_chosen')} ({stress.get('worst_variant')})"
                    if stress else "")
-                + f" score={metrics['real_score']:.4f}{' *BEST_REAL*' if improved else ''}"
+                + f" score={metrics['real_score']:.4f} ({metrics['checkpoint_score_source']}){' *BEST_REAL*' if improved else ''}"
                 + (f" [not saved: {metrics['ineligible_reason']}]" if not metrics["eligible"] else ""),
                 flush=True,
             )

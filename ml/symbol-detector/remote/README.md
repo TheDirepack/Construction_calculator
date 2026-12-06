@@ -410,7 +410,11 @@ and optional loss overrides (`PHASE2_FP_BOOST`, `PHASE2_HARD_NEG_TOPK`,
 `PHASE2_PARTIAL_WRONG_CLS_WEIGHT`) are recorded by the trainer. Full-page
 metrics include per-device precision/recall, confusion, macro recall and disabled
 classes at the selected cutoffs. Role-aware loss applies to complete as well as
-partial exports. `PHASE2_TRAIN_SEED`, `PHASE2_NOMINAL_BATCH`,
+partial exports. Checkpoint selection uses the better eligible global or
+per-class operating point on selection pages; global threshold metrics remain
+available separately. This prevents a high-confidence false positive from one
+class from penalizing otherwise useful detections of every other class.
+`PHASE2_TRAIN_SEED`, `PHASE2_NOMINAL_BATCH`,
 `PHASE2_LR_FINAL_FACTOR` and `PHASE2_WARMUP_EPOCHS` configure the optimizer
 schedule without changing the prepared data. The nominal batch defaults to
 Ultralytics' 64 (gradient accumulation/weight decay), not the physical GPU batch.
