@@ -334,3 +334,26 @@ def test_training_schedule_options_are_recorded(tmp_path):
     assert (cfg["seed"], cfg["nbs"], cfg["lrf"], cfg["warmup_epochs"]) == (42, 24, .05, .5)
     with pytest.raises(ValueError, match="invalid seed"):
         plan(data, nominal_batch=0)
+
+
+def test_chunked_near_gt_mask_matches_dense_reference():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("ultralytics")
+    from blueprint_symbols.partial_yolo import near_gt_anchors
+
+    gen = torch.Generator().manual_seed(7)
+    anchors = torch.rand((513, 2), generator=gen) * 512
+    origins = torch.rand((3, 47, 2), generator=gen) * 450
+    boxes = torch.cat((origins, origins + torch.rand((3, 47, 2), generator=gen) * 60), dim=-1)
+    boxes[0, 0:5] = 0
+    boxes[1, 30:] = 0
+    size = (boxes[..., 2:] - boxes[..., :2]).clamp(min=0)
+    margin = (size.max(dim=-1).values * .25).clamp(min=12)
+    lo = boxes[..., :2] - margin[..., None]
+    hi = boxes[..., 2:] + margin[..., None]
+    dense = ((anchors[None, None] >= lo[:, :, None]).all(dim=-1)
+             & (anchors[None, None] <= hi[:, :, None]).all(dim=-1)
+             & (size > 0).all(dim=-1).unsqueeze(-1)).any(dim=1)
+    for chunk in (1, 16, 100):
+        assert torch.equal(near_gt_anchors(anchors, boxes, chunk_size=chunk), dense)
+    assert not near_gt_anchors(anchors, boxes[:, :0]).any()

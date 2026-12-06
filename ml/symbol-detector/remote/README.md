@@ -420,7 +420,9 @@ schedule without changing the prepared data. The nominal batch defaults to
 Ultralytics' 64 (gradient accumulation/weight decay), not the physical GPU batch.
 Existing run directories are preserved: use a new run name when warm-starting.
 SSL warm-start verifies the complete model or exact backbone tensor map; SGD
-and MuSGD both exclude the frozen Detect head.
+and MuSGD both exclude the frozen Detect head. SSL aggregates detached metrics
+on the device instead of synchronizing for each loss scalar; Phase 2 computes
+near-GT anchor masks in bounded chunks to reduce dense-page peak memory.
 
 Training completion still does not prove real-world precision or
 recall; measure held-out per-class recall/precision, false positives per negative

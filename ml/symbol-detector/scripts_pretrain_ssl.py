@@ -723,7 +723,8 @@ def accumulated_training_update(
             raise FloatingPointError("nonfinite SSL pretraining loss")
         scaler.scale(loss * (n / effective_batch)).backward()
         for key in running:
-            running[key] += float(stats[key]) * n
+            value = stats[key]
+            running[key] += (value.detach() if isinstance(value, torch.Tensor) else float(value)) * n
         total += n
     if total != effective_batch:
         raise ValueError(
@@ -733,8 +734,15 @@ def accumulated_training_update(
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
     scaler.step(optimizer)
     scaler.update()
-    result = {key: value / effective_batch for key, value in running.items()}
-    result["grad_norm"] = float(grad_norm.detach().item())
+    if any(isinstance(value, torch.Tensor) for value in running.values()):
+        # One scalar-vector transfer instead of three CUDA synchronizations
+        # per physical microbatch, plus a separate gradient-norm transfer.
+        values = torch.stack([torch.as_tensor(v, device=device) / effective_batch
+                              for v in running.values()] + [grad_norm.detach()]).cpu().tolist()
+        result = dict(zip((*running.keys(), "grad_norm"), values))
+    else:
+        result = {key: value / effective_batch for key, value in running.items()}
+        result["grad_norm"] = float(grad_norm.detach().item())
     result["samples"] = float(total)
     return result
 
@@ -947,7 +955,7 @@ def train(args: argparse.Namespace) -> None:
         loaded = install_ssl_initialization(model, init_ckpt)
         print(f'Warm-started {loaded} from {args.init_weights}', flush=True)
         del init_ckpt
-    criterion = BlueprintSSLLoss().to(device)
+    criterion = BlueprintSSLLoss(tensor_stats=True).to(device)
     optimizer = build_ssl_optimizer(model, args.optimizer, lr=args.lr)
 
     warmup_epochs = min(3, max(1, args.epochs // 15))
@@ -1063,7 +1071,7 @@ def train(args: argparse.Namespace) -> None:
                     ve += vstats['edge'] * count
                     vitems += count
             if vitems:
-                val_loss, val_l1, val_edge = vl / vitems, vl1 / vitems, ve / vitems
+                val_loss, val_l1, val_edge = torch.stack((vl, vl1, ve)).div(vitems).cpu().tolist()
 
         dt = time.time() - t0
         monitor = val_loss if math.isfinite(val_loss) else (tr_loss / max(1, steps))
