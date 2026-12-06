@@ -133,3 +133,24 @@ def test_tile_eval_missing_prediction_is_false_negative(tmp_path):
     result=score(out,tmp_path/'predictions',split='val')
     assert result['metrics']['all']['tp']==1
     assert result['metrics']['all']['median_center_error_px']==0
+
+
+def test_skew_never_turns_clipped_symbol_into_background():
+    from blueprint_symbols.variants import skew
+    image = np.full((512, 512, 3), 255, np.uint8)
+    image[:15, :15] = 0
+    labels = [(0, (0., 0., 15., 15.))]
+    out, moved = skew(image, labels, 1.5)
+    assert np.array_equal(out, image) and moved == labels
+
+
+def test_skew_encloses_all_rotated_corners():
+    from blueprint_symbols.variants import skew
+    image = np.full((512, 512, 3), 255, np.uint8)
+    labels = [(0, (100., 200., 400., 210.))]
+    _, moved = skew(image, labels, 1.5)
+    box = moved[0][1]
+    matrix = cv2.getRotationMatrix2D((256.,256.), 1.5, 1.)
+    corners = np.array([[100,200,1],[100,210,1],[400,200,1],[400,210,1]]) @ matrix.T
+    assert box == pytest.approx([*corners.min(axis=0), *corners.max(axis=0)])
+    assert box[3] - box[1] > 10.

@@ -70,25 +70,25 @@ def rotate90(img: np.ndarray, boxes, k: int):
 
 
 def skew(img: np.ndarray, boxes, degrees: float):
-    """A slightly crooked scan: rotate the tile by ``degrees`` about its
-    centre (paper colour fills the corners). Each box keeps its size and
-    moves with its centre (symbols are compact, so the box stays tight; the
-    corner-enclosing box would grow ~2.5% at 1.5 degrees). Boxes pushed
-    mostly out of the tile are dropped."""
+    """Rotate with exact corner-enclosing labels; reject a warp that clips a
+    verified symbol instead of leaving its unlabelled ink as background."""
     h, w = img.shape[:2]
     matrix = cv2.getRotationMatrix2D((w / 2, h / 2), degrees, 1.0)
+    boxes = list(boxes)
+    moved = []
+    for cls, (x0, y0, x1, y1) in boxes:
+        corners = np.array([[x0, y0, 1.], [x0, y1, 1.],
+                            [x1, y0, 1.], [x1, y1, 1.]])
+        transformed = corners @ matrix.T
+        lo, hi = transformed.min(axis=0), transformed.max(axis=0)
+        if lo[0] < -1e-6 or lo[1] < -1e-6 or hi[0] > w + 1e-6 or hi[1] > h + 1e-6:
+            return img.copy(), boxes
+        moved.append((cls, (max(0., lo[0]), max(0., lo[1]),
+                            min(float(w), hi[0]), min(float(h), hi[1]))))
     paper = tuple(int(v) for v in paper_color(img))
     out = cv2.warpAffine(img, matrix, (w, h), flags=cv2.INTER_LINEAR,
                          borderMode=cv2.BORDER_CONSTANT,
                          borderValue=paper if img.ndim == 3 else paper[0])
-    moved = []
-    for cls, (x0, y0, x1, y1) in boxes:
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        nx, ny = matrix @ np.array([cx, cy, 1.0])
-        bw, bh = x1 - x0, y1 - y0
-        box = (max(0., nx - bw / 2), max(0., ny - bh / 2), min(float(w), nx + bw / 2), min(float(h), ny + bh / 2))
-        if (box[2] - box[0]) * (box[3] - box[1]) >= .9 * bw * bh:
-            moved.append((cls, box))
     return out, moved
 
 

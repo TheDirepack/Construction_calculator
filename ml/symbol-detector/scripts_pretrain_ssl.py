@@ -640,6 +640,8 @@ def save_checkpoints(
     atomic_save(bb_payload, out_dir / 'last_yolo26n_p2_backbone.pt')
     if is_best:
         atomic_save(bb_payload, out_dir / 'best_yolo26n_p2_backbone.pt')
+    if (epoch + 1) % 10 == 0:
+        atomic_save(bb_payload, out_dir / f'epoch_{epoch+1:03d}_backbone.pt')
 
 
 def build_musgd_optimizer(model: torch.nn.Module, *, lr: float, momentum: float = 0.937, weight_decay: float = 5e-4) -> torch.optim.Optimizer:
@@ -820,6 +822,12 @@ def build_ssl_optimizer(model: torch.nn.Module, name: str, *, lr: float) -> torc
         return torch.optim.SGD((p for p in model.parameters() if p.requires_grad),
                                lr=lr, momentum=0.937, nesterov=True, weight_decay=5e-4)
     raise ValueError(f"unknown SSL optimizer: {name}")
+
+
+def ssl_checkpoint_monitor(train_loss: float, val_loss: float, *, has_validation: bool) -> float:
+    """Never rank a failed validation pass using the incomparable training loss."""
+    value = val_loss if has_validation else train_loss
+    return value if math.isfinite(value) else float('inf')
 
 
 def train(args: argparse.Namespace) -> None:
@@ -1026,7 +1034,7 @@ def train(args: argparse.Namespace) -> None:
         loader_iter = iter(train_loader)
         updates_per_epoch = len(train_loader) // accumulate
         for step in range(1, updates_per_epoch + 1):
-            # The DataLoader shuffles microbatches; each optimizer update sees
+            # The dataset schedules source views; each optimizer update sees
             # exactly the requested logical batch, without needing 14 images
             # and their full-resolution feature maps on the GPU at once.
             stats = accumulated_training_update(
@@ -1051,6 +1059,7 @@ def train(args: argparse.Namespace) -> None:
                     flush=True,
                 )
 
+        epoch_lr = optimizer.param_groups[0]['lr']
         scheduler.step()
 
         # Read-only validation monitor (no gradients, no weight updates)
@@ -1074,7 +1083,10 @@ def train(args: argparse.Namespace) -> None:
                 val_loss, val_l1, val_edge = torch.stack((vl, vl1, ve)).div(vitems).cpu().tolist()
 
         dt = time.time() - t0
-        monitor = val_loss if math.isfinite(val_loss) else (tr_loss / max(1, steps))
+        monitor = ssl_checkpoint_monitor(tr_loss / max(1, steps), val_loss,
+                                         has_validation=val_loader is not None)
+        if val_loader is not None and not math.isfinite(val_loss):
+            print('WARNING: non-finite SSL validation loss; best checkpoint not updated', flush=True)
         is_best = monitor < best_val
         if is_best:
             best_val = monitor
@@ -1087,7 +1099,7 @@ def train(args: argparse.Namespace) -> None:
             'val_loss': round(val_loss, 5) if math.isfinite(val_loss) else None,
             'val_l1': round(val_l1, 5) if math.isfinite(val_l1) else None,
             'val_edge': round(val_edge, 5) if math.isfinite(val_edge) else None,
-            'lr': optimizer.param_groups[0]['lr'],
+            'lr': epoch_lr,
             'seconds': round(dt, 1),
             'is_best': is_best,
         }
@@ -1104,11 +1116,7 @@ def train(args: argparse.Namespace) -> None:
         )
 
         save_checkpoints(out_dir, model, optimizer, scheduler, scaler, epoch, best_val, history, is_best, identity)
-        if (epoch + 1) % 10 == 0:
-            torch.save(
-                {'epoch': epoch + 1, 'backbone_neck_state_dict': model.backbone_neck_state_dict()},
-                out_dir / f'epoch_{epoch+1:03d}_backbone.pt',
-            )
+
 
 
 def main() -> None:
