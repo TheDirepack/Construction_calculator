@@ -258,7 +258,8 @@ def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings) ->
             negative_pages.name_last(str(path))
             negative_digests[digest]=str(path)
         by_hash[digest]='__real_holdout__'
-        out.append({'annotation':str(path),'image':str(img),'image_sha256':digest,
+        out.append({'annotation':str(path),'annotation_sha256':annotation_sha256(path),
+                    'image':str(img),'image_sha256':digest,
                     'document_id':str(data.get('document_id') or ''),
                     'page_index':int(data.get('page_index') or 0),
                     'verified_no_symbols':blank,
@@ -389,7 +390,7 @@ def _split(docs, by_group, counts, group_counts, warnings, duplicate_negatives, 
                             'training_performed':False}}
 
 
-def validate_manifest_sources(manifest: dict) -> None:
+def validate_manifest_sources(manifest: dict, *, require_holdout_hashes: bool = False) -> None:
     """Recheck immutable inputs after split creation, before exporting labels.
 
     A manifest with changed source annotations/images is not a reproducible
@@ -419,6 +420,15 @@ def validate_manifest_sources(manifest: dict) -> None:
         image=Path(row['image'])
         if _sha(image) != row['image_sha256']:
             raise ValueError(f'source image changed after manifest creation: {image}')
+    for row in manifest.get('real_holdout', []):
+        annotation = row['annotation']
+        if 'annotation_sha256' not in row:
+            if require_holdout_hashes:
+                raise ValueError('manifest predates holdout annotation hashes; prepare a fresh dataset')
+        elif annotation_sha256(annotation) != row['annotation_sha256']:
+            raise ValueError(f'holdout annotation changed after manifest creation: {annotation}')
+        if _sha(Path(row['image'])) != row['image_sha256']:
+            raise ValueError(f'holdout image changed after manifest creation: {row["image"]}')
 
 
 def _evaluation_folder_split(docs, by_group, groups, counts, group_counts, warnings,

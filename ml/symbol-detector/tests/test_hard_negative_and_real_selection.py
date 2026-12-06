@@ -272,3 +272,24 @@ def test_main_plan_only_with_weights_and_hard_neg_flags_without_torch(tmp_path):
     assert '"patience_evals": 3' in out and '"patience": 0' in out
     assert '"hard_neg_topk": 16.0' in out and '"hard_neg_mining": 1.0' in out
     assert "PLAN ONLY" in out
+
+
+def test_ineligible_real_score_cannot_displace_eligible_best(tmp_path):
+    trainer = _fake_trainer(tmp_path)
+    callbacks = build_real_selection_callbacks(patience=0)
+    callbacks["on_train_start"](trainer)
+    trainer.save_model()
+    trainer.real_eval_metrics = {"real_score": 0.99, "eligible": False, "epoch": 1}
+    callbacks["on_fit_epoch_end"](trainer)
+    assert callbacks["state"]["best_score"] is None
+
+    _run_epoch(trainer, callbacks, 1, score=0.2)
+    assert callbacks["state"]["best_score"] == 0.2
+    assert trainer.best.read_text() == "epoch1"
+
+    trainer.epoch = 2
+    trainer.save_model()
+    trainer.real_eval_metrics = {"real_score": 1.0, "eligible": False, "epoch": 3}
+    callbacks["on_fit_epoch_end"](trainer)
+    assert callbacks["state"]["best_score"] == 0.2
+    assert trainer.best.read_text() == "epoch1"

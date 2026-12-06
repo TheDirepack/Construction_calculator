@@ -398,7 +398,11 @@ journalctl --user -fu bps-phase2-v4.service
 The script writes to `work/phase2_v4/` by default, preserves incomplete
 exports rather than deleting them (`rm -rf`), and defaults to batch 12,
 512px tiles, and 200 epochs (`PHASE2_BATCH`, `PHASE2_EPOCHS`, `PHASE2_RUN_NAME`,
-`PHASE2_WORK`). Training completion still does not prove real-world precision or
+`PHASE2_WORK`). A prepared directory freezes the input inventory; preflight
+rechecks annotation and image hashes, including held-out pages. Use a new
+`PHASE2_WORK` after editing labels or changing data-preparation settings.
+Older prepared manifests lacking holdout annotation hashes must be rebuilt.
+Training completion still does not prove real-world precision or
 recall; measure held-out per-class recall/precision, false positives per negative
 page, and localization errors before app integration.
 

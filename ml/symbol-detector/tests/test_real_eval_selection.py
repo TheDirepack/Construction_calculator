@@ -423,7 +423,9 @@ def test_training_page_fallback_cannot_save_real_checkpoint(tmp_path, monkeypatc
     mf["real_holdout"] = []
     mf_path.write_text(json.dumps(mf))
     # Good detections on training pages are still not independent validation.
-    _fake_detector(monkeypatch, _table(tmp_path / "data", mf), [_det(REC, 0.95, GT_BOX)])
+    table = {_image_key(p): [_det(REC, 0.95, GT_BOX)] if "_comp_" in p.name else []
+             for p in (tmp_path / "data").glob("t_*.json")}
+    _fake_detector(monkeypatch, table, [])
     fake_torch = types.ModuleType("torch")
     fake_torch.cuda = SimpleNamespace(is_available=lambda: False)
     fake_torch.save = lambda *_: pytest.fail("diagnostic checkpoint was promoted")
@@ -433,6 +435,7 @@ def test_training_page_fallback_cannot_save_real_checkpoint(tmp_path, monkeypatc
                               model=_FakeModel(), ema=None, data={"names": NAMES},
                               args=SimpleNamespace(model="yolo26n-p2.yaml"))
     cb(trainer)
+    assert trainer.real_eval_metrics["chosen_threshold"]["recall"] == 1.0
     assert trainer.real_eval_metrics["page_pool"] == "training_pages_fallback"
     assert not trainer.real_eval_metrics["eligible"]
     assert trainer.real_eval_metrics["recommended_confidence"] is None
