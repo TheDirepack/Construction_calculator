@@ -418,6 +418,34 @@ class from penalizing otherwise useful detections of every other class.
 `PHASE2_LR_FINAL_FACTOR` and `PHASE2_WARMUP_EPOCHS` configure the optimizer
 schedule without changing the prepared data. The nominal batch defaults to
 Ultralytics' 64 (gradient accumulation/weight decay), not the physical GPU batch.
+Native loss gains can be varied through `PHASE2_BOX_GAIN`, `PHASE2_CLS_GAIN`,
+and `PHASE2_DISTANCE_GAIN` (YOLO26's `dfl` parameter weights normalized L1 box
+distances, not distribution focal loss). All existing role/hard-negative
+weights are exposed as `PHASE2_*` overrides in the launcher.
+
+Training comparisons (hypotheses, not measured improvements):
+- Keep prepared data, initial weights, training seed and evaluation settings
+  fixed. Use a fresh run name for each comparison.
+- First test `PHASE2_SCALE_AUG=0.2` against 0.5. Existing tile export already
+  varies symbol size; excessive online scaling may erase small distinctions.
+- If recall is poor while blank-page FPs are low, test a lower
+  `PHASE2_HARD_NEG_BASE_WEIGHT` (e.g. 0.25) without changing hard-negative
+  boosts or partial-label masks. If FPs increase, reject the setting.
+- If localization recall is high but IoU is poor, compare the native
+  box/distance gain ratio with the baseline. The published YOLO26n fine-tuning
+  recipe uses 5.63/0.56/9.04 for box/cls/dfl; this is a candidate comparison,
+  not a default for blueprint-specific training.
+- Use full-page per-class metrics, location recall and blank FP counts;
+  repeat promising runs at another seed before adopting settings.
+
+References: [YOLO26 training recipe](https://docs.ultralytics.com/guides/yolo26-training-recipe),
+[engineering schematic detection study](https://doi.org/10.3390/electronics15173785),
+[Focal Loss](https://arxiv.org/abs/1708.02002),
+[Equalization Loss v2](https://arxiv.org/abs/2012.08548).
+The published schematic study used fully annotated single-supplier sheets
+and COCO initialization; its results are not a direct benchmark for this
+partial-label, blueprint-only detector.
+
 Existing run directories are preserved: use a new run name when warm-starting.
 SSL warm-start verifies the complete model or exact backbone tensor map; SGD
 and MuSGD both exclude the frozen Detect head. SSL aggregates detached metrics
