@@ -119,8 +119,8 @@ exec "$PY" scripts_pretrain_ssl.py \
   --crop-bank-size "${SSL_CROP_BANK_SIZE:-32}" \
   --fresh-crop-probability "${SSL_FRESH_CROP_PROBABILITY:-0.20}" \
   --val-items "$SSL_VAL_ITEMS" \
-  --optimizer MuSGD \
-  --lr 5e-3 \
+  --optimizer "${SSL_OPTIMIZER:-MuSGD}" \
+  --lr "${SSL_LR:-5e-3}" \
   --max-symbols 16 \
   --symbol-min-px 12 \
   --symbol-max-px 80 \

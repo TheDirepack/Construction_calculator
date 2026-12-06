@@ -68,6 +68,7 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
         'scale': scale, 'shear': 0.0, 'perspective': 0.0,
         'patience': 40, 'cos_lr': True, 'seed': seed,
         'nbs': nominal_batch, 'lrf': lr_final_factor, 'warmup_epochs': warmup_epochs,
+        'planned_effective_batch': batch * max(round(nominal_batch / batch), 1),
         'box': box_gain, 'cls': cls_gain, 'dfl': distance_gain,
         'notes': [
             'Only annotations converted from blueprint/CAD sources are accepted as input.',

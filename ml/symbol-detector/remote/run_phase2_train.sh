@@ -23,12 +23,29 @@ WORK="${PHASE2_WORK:-$BASE/work/phase2_v4}"
 # from another SSL backbone or a Phase-2 detector checkpoint (best.pt).
 PRETRAIN_WEIGHTS="${PRETRAIN_WEIGHTS:-$BASE/work/best_pretrain/backbone.pt}"
 INIT_WEIGHTS="${PHASE2_INIT_WEIGHTS:-$PRETRAIN_WEIGHTS}"
-RUN_NAME="${PHASE2_RUN_NAME:-phase2_mixed_ssl_v4}"
+# A supervised scratch baseline uses the same prepared data and loss. Do not
+# silently substitute random weights when a checkpoint is missing.
+PHASE2_FROM_SCRATCH="${PHASE2_FROM_SCRATCH:-0}"
+case "$PHASE2_FROM_SCRATCH" in
+  0) DEFAULT_RUN_NAME=phase2_mixed_ssl_v5 ;;
+  1)
+    if [[ -n "${PHASE2_INIT_WEIGHTS:-}" ]]; then
+      echo "PHASE2_FROM_SCRATCH=1 conflicts with PHASE2_INIT_WEIGHTS" >&2
+      exit 2
+    fi
+    DEFAULT_RUN_NAME=phase2_scratch_v5 ;;
+  *) echo "PHASE2_FROM_SCRATCH must be 0 or 1" >&2; exit 2 ;;
+esac
+RUN_NAME="${PHASE2_RUN_NAME:-$DEFAULT_RUN_NAME}"
 PHASE2_BATCH="${PHASE2_BATCH:-12}"
-PHASE2_EPOCHS="${PHASE2_EPOCHS:-200}"
-PHASE2_LR0="${PHASE2_LR0:-0.0015}"
+# YOLO26's supervised Objects365 stage used lr0=.01 at batch128, dfl=6.
+# Smaller effective batch, P2 and role-weighted BCE warrant a conservative LR.
+# 300 epochs is a cap, not a mandatory duration; real-page patience applies.
+PHASE2_EPOCHS="${PHASE2_EPOCHS:-300}"
+PHASE2_LR0="${PHASE2_LR0:-0.003}"
+PHASE2_DISTANCE_GAIN="${PHASE2_DISTANCE_GAIN:-6.0}"
 PHASE2_OPTIMIZER="${PHASE2_OPTIMIZER:-MuSGD}"
-PHASE2_REAL_PATIENCE="${PHASE2_REAL_PATIENCE:-8}"
+PHASE2_REAL_PATIENCE="${PHASE2_REAL_PATIENCE:-12}"
 PHASE2_TRAIN_SEED="${PHASE2_TRAIN_SEED:-2026}"
 PHASE2_NOMINAL_BATCH="${PHASE2_NOMINAL_BATCH:-64}"
 PHASE2_LR_FINAL_FACTOR="${PHASE2_LR_FINAL_FACTOR:-0.01}"
@@ -50,8 +67,9 @@ PHASE2_LARGE_SHARE="${PHASE2_LARGE_SHARE:-0.35}"
 # concentric circles, trees, dimension text) per composite on attested
 # symbol-free backgrounds; 0 = off.
 PHASE2_DISTRACTORS_PER_PAGE="${PHASE2_DISTRACTORS_PER_PAGE:-16}"
-# Ultralytics scale augmentation (+-50%): symbol sizes on top of the export's.
-PHASE2_SCALE_AUG="${PHASE2_SCALE_AUG:-0.5}"
+# The export already samples broad symbol sizes. Restrict extra online scaling
+# to preserve small strokes and text; override for a controlled 0.5 comparison.
+PHASE2_SCALE_AUG="${PHASE2_SCALE_AUG:-0.2}"
 PY="$BASE/.venv/bin/python"
 
 export PYTHONPATH="$CODE"
@@ -87,13 +105,18 @@ if [[ "${PHASE2_ALLOW_UNVERIFIED:-0}" != "0" ]]; then
   echo 'ERROR: PHASE2_ALLOW_UNVERIFIED is forbidden. Use class-masked --allow-partial-training.' >&2
   exit 2
 fi
-if [[ ! -s "$INIT_WEIGHTS" ]]; then
-  echo "Missing fresh SSL or Phase-2 checkpoint: $INIT_WEIGHTS" >&2
-  exit 2
+INIT_ARGS=()
+if [[ "$PHASE2_FROM_SCRATCH" == "1" ]]; then
+  echo "=== [1/6] Random initialization (no checkpoint transfer) ==="
+else
+  if [[ ! -s "$INIT_WEIGHTS" ]]; then
+    echo "Missing fresh SSL or Phase-2 checkpoint: $INIT_WEIGHTS" >&2
+    exit 2
+  fi
+  echo "=== [1/6] VERIFY CHECKPOINT TRANSFER BEFORE EXPENSIVE DATA PREP ==="
+  "$PY" scripts_verify_ssl_transfer.py "$INIT_WEIGHTS" --classes 6
+  INIT_ARGS=(--weights "$INIT_WEIGHTS")
 fi
-
-echo "=== [1/6] VERIFY CHECKPOINT TRANSFER BEFORE EXPENSIVE DATA PREP ==="
-"$PY" scripts_verify_ssl_transfer.py "$INIT_WEIGHTS" --classes 6
 
 echo "=== [2/6] LABEL STORE: PAGES WITH VERIFIED LABELS ==="
 PYTHONPATH="$CODE" "$PY" - "$LABELS" "$DATA" <<'PY'
@@ -249,14 +272,16 @@ echo "=== [6/6] VERIFY DYNAMIC-CLASS CHECKPOINT TRANSFER, THEN TRAIN YOLO26N-P2 
 # One class per catalog device that occurs in the training split.
 NCLASSES=$("$PY" -c "import json,sys; print(len(json.load(open(sys.argv[1]))['class_ids']))" "$WORK/prepared/source_manifest.json")
 echo "device classes: $NCLASSES"
-"$PY" scripts_verify_ssl_transfer.py "$INIT_WEIGHTS" --data-yaml "$WORK/prepared/yolo/data.yaml"
+if [[ "$PHASE2_FROM_SCRATCH" == "0" ]]; then
+  "$PY" scripts_verify_ssl_transfer.py "$INIT_WEIGHTS" --data-yaml "$WORK/prepared/yolo/data.yaml"
+fi
 # No flips: a mirrored tile shows mirrored text and arrows (S3, GFI, WP, exit
 # arrows) that never occur in drawings. Rotation is done per device class in
 # the export (catalog "augmentation": 90/270 for all, 180 for purely graphic
 # symbols), so Ultralytics' own rotation stays off.
 TRAIN_ARGS=(
   "$WORK/prepared/yolo/data.yaml"
-  --weights "$INIT_WEIGHTS"
+  "${INIT_ARGS[@]}"
   --imgsz 512 --batch "$PHASE2_BATCH" --epochs "$PHASE2_EPOCHS"
   --optimizer "$PHASE2_OPTIMIZER" --lr0 "$PHASE2_LR0" \
   --real-patience "$PHASE2_REAL_PATIENCE"
