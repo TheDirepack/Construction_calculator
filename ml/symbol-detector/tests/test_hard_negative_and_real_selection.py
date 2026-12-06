@@ -451,3 +451,35 @@ def test_class_weight_power_plan(tmp_path):
     for invalid in (-.1, 1.1, float("nan")):
         with pytest.raises(ValueError, match="class weight power"):
             plan(data, class_weight_power=invalid)
+
+
+def test_both_yolo26_heads_use_native_class_weights_once():
+    torch = pytest.importorskip("torch")
+    ultralytics = pytest.importorskip("ultralytics")
+    if ultralytics.__version__ != "8.4.216":
+        pytest.skip("criterion pinned to ultralytics==8.4.216")
+    from ultralytics.cfg import get_cfg
+    from blueprint_symbols.partial_yolo import PartialDetectionModel
+
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(min(previous_threads, 2))
+    try:
+        model = PartialDetectionModel("yolo26n-p2.yaml", nc=3, verbose=False)
+        model.args = get_cfg()
+        # Simulate the frequency weights installed by BaseTrainer.set_class_weights.
+        model.class_weights = torch.tensor([0.25, 5.0, 1.25])
+        criterion = model.init_criterion()
+        for loss in (criterion.one2many, criterion.one2one):
+            assert loss.class_weights is None  # no second upstream multiplier
+            assert torch.equal(loss.bce.positive_class_weights.flatten(),
+                               torch.tensor([1., 3., 1.25]))
+            # Validation (no role) remains ordinary fully supervised BCE.
+            loss.bce.verified_class_mask = torch.ones((1, 3), dtype=torch.bool)
+            logits = torch.zeros((1, 2, 3))
+            scores = torch.zeros_like(logits)
+            scores[0, 0, 1] = 1.0
+            assert torch.equal(loss.bce(logits, scores),
+                               torch.nn.functional.binary_cross_entropy_with_logits(
+                                   logits, scores, reduction="none"))
+    finally:
+        torch.set_num_threads(previous_threads)
