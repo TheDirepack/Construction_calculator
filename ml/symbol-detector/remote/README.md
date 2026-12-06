@@ -410,7 +410,13 @@ and optional loss overrides (`PHASE2_FP_BOOST`, `PHASE2_HARD_NEG_TOPK`,
 `PHASE2_PARTIAL_WRONG_CLS_WEIGHT`) are recorded by the trainer. Full-page
 metrics include per-device precision/recall, confusion, macro recall and disabled
 classes at the selected cutoffs. Role-aware loss applies to complete as well as
-partial exports.
+partial exports. `PHASE2_TRAIN_SEED`, `PHASE2_NOMINAL_BATCH`,
+`PHASE2_LR_FINAL_FACTOR` and `PHASE2_WARMUP_EPOCHS` configure the optimizer
+schedule without changing the prepared data. The nominal batch defaults to
+Ultralytics' 64 (gradient accumulation/weight decay), not the physical GPU batch.
+Existing run directories are preserved: use a new run name when warm-starting.
+SSL warm-start verifies the complete model or exact backbone tensor map; SGD
+and MuSGD both exclude the frozen Detect head.
 
 Training completion still does not prove real-world precision or
 recall; measure held-out per-class recall/precision, false positives per negative

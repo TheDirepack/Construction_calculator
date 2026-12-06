@@ -325,3 +325,12 @@ def test_hard_negative_half_precision_reduction_does_not_overflow():
     assert torch.isfinite(loss).all()
     # 23,040 hard entries at mean modulation capped to 2: weight 1 + 10*2.
     assert weights.float().mean().item() == pytest.approx(21.0, abs=0.15)
+
+
+def test_training_schedule_options_are_recorded(tmp_path):
+    data = tmp_path / "data.yaml"
+    data.write_text("names:\n  0: receptacle.duplex\n")
+    cfg = plan(data, seed=42, nominal_batch=24, lr_final_factor=.05, warmup_epochs=.5)
+    assert (cfg["seed"], cfg["nbs"], cfg["lrf"], cfg["warmup_epochs"]) == (42, 24, .05, .5)
+    with pytest.raises(ValueError, match="invalid seed"):
+        plan(data, nominal_batch=0)

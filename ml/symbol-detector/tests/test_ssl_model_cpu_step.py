@@ -119,3 +119,29 @@ def test_real_yolo26n_p2_effective_batch16_musgd_cpu():
         assert torch.isfinite(first_conv).all()
     finally:
         torch.set_num_threads(old_threads)
+
+
+def test_ssl_warmstart_checks_full_and_legacy_backbone_weights():
+    from scripts_pretrain_ssl import install_ssl_initialization, build_ssl_optimizer
+
+    source = Yolo26P2SSLModel("yolo26n-p2.yaml", imgsz=128)
+    target = Yolo26P2SSLModel("yolo26n-p2.yaml", imgsz=128)
+    assert install_ssl_initialization(target, {"model": source.state_dict()}) == "full SSL model"
+    assert all(torch.equal(v, target.state_dict()[k]) for k, v in source.state_dict().items())
+    backbone = source.backbone_neck_state_dict()
+    assert install_ssl_initialization(target, {"backbone_neck_state_dict": backbone}) == "backbone+neck"
+    before = target.det_model.model[0].conv.weight.detach().clone()
+    incomplete = dict(backbone)
+    incomplete.pop(next(iter(incomplete)))
+    with pytest.raises(ValueError, match="key mismatch"):
+        install_ssl_initialization(target, {"backbone_neck_state_dict": incomplete})
+    assert torch.equal(before, target.det_model.model[0].conv.weight)
+    invalid = dict(source.state_dict())
+    invalid.pop(next(iter(invalid)))
+    with pytest.raises(ValueError, match="key mismatch"):
+        install_ssl_initialization(target, {"model": invalid})
+    target.det_model.model[target.detect_idx].requires_grad_(False)
+    optimizer = build_ssl_optimizer(target, "SGD", lr=.005)
+    params = [id(p) for group in optimizer.param_groups for p in group["params"]]
+    assert len(params) == len(set(params))
+    assert set(params) == {id(p) for p in target.parameters() if p.requires_grad}

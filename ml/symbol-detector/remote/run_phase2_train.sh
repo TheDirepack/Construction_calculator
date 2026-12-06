@@ -29,6 +29,10 @@ PHASE2_EPOCHS="${PHASE2_EPOCHS:-200}"
 PHASE2_LR0="${PHASE2_LR0:-0.0015}"
 PHASE2_OPTIMIZER="${PHASE2_OPTIMIZER:-MuSGD}"
 PHASE2_REAL_PATIENCE="${PHASE2_REAL_PATIENCE:-8}"
+PHASE2_TRAIN_SEED="${PHASE2_TRAIN_SEED:-2026}"
+PHASE2_NOMINAL_BATCH="${PHASE2_NOMINAL_BATCH:-64}"
+PHASE2_LR_FINAL_FACTOR="${PHASE2_LR_FINAL_FACTOR:-0.01}"
+PHASE2_WARMUP_EPOCHS="${PHASE2_WARMUP_EPOCHS:-3.0}"
 PHASE2_REAL_BLANK_TILES="${PHASE2_REAL_BLANK_TILES:-64}"
 PHASE2_REAL_COMPLETE_TILES="${PHASE2_REAL_COMPLETE_TILES:-64}"
 PHASE2_VERIFIED_BLANK_PAGES="${PHASE2_VERIFIED_BLANK_PAGES:-150}"
@@ -256,6 +260,8 @@ TRAIN_ARGS=(
   --imgsz 512 --batch "$PHASE2_BATCH" --epochs "$PHASE2_EPOCHS"
   --optimizer "$PHASE2_OPTIMIZER" --lr0 "$PHASE2_LR0" \
   --real-patience "$PHASE2_REAL_PATIENCE"
+  --seed "$PHASE2_TRAIN_SEED" --nominal-batch "$PHASE2_NOMINAL_BATCH"
+  --lr-final-factor "$PHASE2_LR_FINAL_FACTOR" --warmup-epochs "$PHASE2_WARMUP_EPOCHS"
   --fliplr 0 --flipud 0 --scale "$PHASE2_SCALE_AUG" --translate 0.05
   --real-eval-every "$PHASE2_REAL_EVAL_EVERY"
   --real-eval-manifest "$WORK/prepared/source_manifest.json"
@@ -263,8 +269,13 @@ TRAIN_ARGS=(
   --real-eval-complete-pages "$PHASE2_REAL_EVAL_COMPLETE_PAGES"
   --workers 2 --project "$WORK/runs"
   --name "$RUN_NAME"
-  --exist-ok
 )
+# Reusing a prepared dataset is safe; overwriting an existing training run is not.
+# A warm-start is a new run, not an optimizer-state resume.
+if [[ "${PHASE2_DRY_RUN:-0}" != "1" && -e "$WORK/runs/$RUN_NAME" ]]; then
+  echo "Training run already exists: $WORK/runs/$RUN_NAME; choose a fresh PHASE2_RUN_NAME." >&2
+  exit 2
+fi
 # Optional loss overrides for controlled comparisons; omitted values retain
 # the Python trainer's tested defaults.
 for pair in \
