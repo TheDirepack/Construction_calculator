@@ -292,6 +292,10 @@ def main():
                         help='Focal-style attenuation of non-mined verified far background (0 disables)')
     parser.add_argument('--hard-neg-tile-cap', type=float, default=DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
                         help='per-tile cap on mean hard-negative modulation (<=0 disables)')
+    parser.add_argument('--cls-neg-scale', type=float, default=1.0,
+                        help='Weight of the separately-normalised negative term of the '
+                             'classification loss (1.0 = the historical relative strength; '
+                             'lower means fewer false positives suppressed, higher means more)')
     parser.add_argument('--run', action='store_true', help='Explicitly start training on your machine')
     args = parser.parse_args()
     loss_cfg = {
@@ -309,6 +313,7 @@ def main():
         'hard_neg_base_weight': args.hard_neg_base_weight,
         'hard_neg_tile_cap': args.hard_neg_tile_cap,
         'easy_neg_gamma': args.easy_neg_gamma,
+        'cls_neg_scale': args.cls_neg_scale,
     }
     eval_manifest = args.real_eval_manifest
     if eval_manifest is None and args.real_eval_every > 0:
