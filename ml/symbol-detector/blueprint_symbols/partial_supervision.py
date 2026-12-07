@@ -48,6 +48,11 @@ DEFAULT_PHASE2_LOSS_CFG = {
     # Optional focal-style weighting of ordinary verified far negatives only.
     'easy_neg_gamma': 0.0,
     'hard_neg_tile_cap': 2.0,
+    # Weight of the separately-normalised negative term of the classification
+    # loss (see PartialDetectionLoss._classification_loss). 1.0 preserves the
+    # historical relative negative strength without the head/batch imbalance
+    # of dividing the whole BCE sum by the positive count.
+    'cls_neg_scale': 1.0,
 }
 
 

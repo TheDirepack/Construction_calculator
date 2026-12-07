@@ -804,3 +804,65 @@ def test_score_full_pages_handles_verified_no_symbols_blank_pages(tmp_path: Path
         score_full_pages(mf_path, pred_path, split="test")
     with pytest.raises(ValueError, match="missing complete target class annotations"):
         predict_split(_EmptyStubModel(), mf, split="test", scales=(1.0,), confidence=0.1, device="cpu")
+
+
+# ---------------------------------------------------------------------------
+# 7. Classification-loss normalisation: head balance and batch composition
+# ---------------------------------------------------------------------------
+
+@pytest.mark.torch_cpu
+def test_classification_loss_is_head_balanced_and_composition_stable() -> None:
+    """The deployed one2one head must not be normalised ~8-10x harder than the
+    one2many head, and a batch with no positives must not explode the loss.
+
+    Ultralytics divides the whole weighted BCE sum by the head's positive count
+    (``max(target_scores.sum(), 1)``). With ``tal_topk`` 10 on one2many and 1 on
+    one2one the denominator differs ~10x for the same negative mass, so the head
+    that is actually deployed gets ~10x the negative gradient; and a 0-positive
+    microbatch floors the denominator at 1, so the full negative mass becomes
+    the loss. ``PartialDetectionLoss._classification_loss`` normalises the two
+    terms over their own supports instead - these are the invariants.
+    """
+    torch, _ = _require_pinned_torch_ultralytics()
+    from ultralytics.cfg import get_cfg
+    from ultralytics.utils.loss import E2ELoss
+    from blueprint_symbols.partial_yolo import PartialDetectionLoss, PartialDetectionModel
+
+    torch.manual_seed(0)
+    model = PartialDetectionModel("yolo26n-p2.yaml", nc=3, verbose=False)
+    model.args = get_cfg()
+    model.criterion = E2ELoss(model, PartialDetectionLoss)
+    one2many, one2one = model.criterion.one2many, model.criterion.one2one
+
+    anchors, classes = 64, 3
+    torch.manual_seed(11)
+    logits = (torch.randn(anchors, classes) * 2.0)
+    # Negative mass: every anchor/class entry carries the same weighted BCE,
+    # exactly as a blank-tile batch does under the role weights.
+    base = torch.nn.functional.binary_cross_entropy_with_logits(
+        logits, torch.zeros_like(logits), reduction="none")
+    weighted = base * 7.0
+
+    def cls_loss(loss_obj, positives: int) -> torch.Tensor:
+        target_scores = torch.zeros(anchors, classes)
+        for i in range(positives):
+            target_scores[i, i % classes] = 1.0
+        allowed = torch.ones_like(logits, dtype=torch.bool)
+        loss_obj.bce.last_allowed_mask = allowed
+        return loss_obj._classification_loss(weighted, target_scores, target_scores.sum().clamp(min=1))
+
+    # Head balance: 10 positives (one2many) vs 1 positive (one2one) over the
+    # same negative mass must not differ by anywhere near 10x.
+    many = float(cls_loss(one2many, 10))
+    one = float(cls_loss(one2one, 1))
+    assert many > 0 and one > 0
+    ratio = one / many
+    assert ratio < 2.0, f"one2one cls loss is {ratio:.2f}x one2many's (expected < 2x)"
+    # Composition stability: a 0-positive batch must not dwarf the positive one.
+    empty = float(cls_loss(one2many, 0))
+    assert empty / many < 2.0, f"0-positive batch cls loss is {empty / many:.2f}x the positive batch"
+
+    # The two terms stay separately weighted, so cls_neg_scale still bites.
+    one2one.cls_neg_scale = 4.0
+    scaled = float(cls_loss(one2one, 1))
+    assert scaled > one, "cls_neg_scale must weight the negative term"

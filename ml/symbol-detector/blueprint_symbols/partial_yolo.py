@@ -32,6 +32,24 @@ ROLE_NAME_TO_ID = {
     'real_blank': ROLE_REAL_BLANK,
 }
 
+# Ultralytics version whose v8DetectionLoss normalisation this module overrides.
+PINNED_ULTRALYTICS = '8.4.216'
+
+
+def _upstream_normalization() -> bool:
+    """True when the installed Ultralytics is not the pinned version.
+
+    The normalisation override below mirrors v8DetectionLoss 8.4.216 line by
+    line apart from the classification term. On any other version the safest
+    behaviour is the stock one, so a version bump degrades to upstream instead
+    of silently mis-normalising.
+    """
+    try:
+        import ultralytics
+    except Exception:  # pragma: no cover - ultralytics is a hard dependency
+        return True
+    return ultralytics.__version__ != PINNED_ULTRALYTICS
+
 
 def hard_negative_mask(logits: torch.Tensor, eligible: torch.Tensor, topk: int) -> torch.Tensor:
     """Top-``topk`` eligible anchors per (tile, class) by predicted score.
@@ -71,6 +89,7 @@ class PositiveAwareBCE(nn.Module):
         hard_neg_base_weight: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_base_weight'],
         hard_neg_tile_cap: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
         easy_neg_gamma: float = DEFAULT_PHASE2_LOSS_CFG['easy_neg_gamma'],
+        cls_neg_scale: float = DEFAULT_PHASE2_LOSS_CFG['cls_neg_scale'],
     ):
         super().__init__()
         self.real_blank_neg_weight = float(real_blank_neg_weight)
@@ -87,6 +106,9 @@ class PositiveAwareBCE(nn.Module):
         self.hard_neg_base_weight = float(hard_neg_base_weight)
         self.hard_neg_tile_cap = float(hard_neg_tile_cap)
         self.easy_neg_gamma = float(easy_neg_gamma)
+        # Weight of the (separately normalised) negative term of the
+        # classification loss; 1.0 keeps the historical relative strength.
+        self.cls_neg_scale = float(cls_neg_scale)
         self.positive_class_weights = None
         if not math.isfinite(self.easy_neg_gamma) or self.easy_neg_gamma < 0:
             raise ValueError('easy_neg_gamma must be finite and nonnegative')
@@ -97,6 +119,9 @@ class PositiveAwareBCE(nn.Module):
         self.verified_class_mask = None
         self.sample_role = None
         self.near_gt_mask = None
+        # Trainable-entry mask of the last forward pass, published for the
+        # head-balanced classification normalisation in PartialDetectionLoss.
+        self.last_allowed_mask = None
 
     def forward(self, logits: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         coverage = self.verified_class_mask
@@ -125,6 +150,7 @@ class PositiveAwareBCE(nn.Module):
         p_det = torch.sigmoid(logits.detach()).to(dtype=logits.dtype)
         fp_factor = 1.0 + self.fp_boost * p_det
         half_fp_factor = 1.0 + 0.5 * self.fp_boost * p_det
+        self.last_allowed_mask = weights > 0
 
         near_mask = self.near_gt_mask
         if near_mask is not None:
@@ -250,12 +276,116 @@ class PartialDetectionLoss(v8DetectionLoss):
         raw_cfg = getattr(model, 'phase2_loss_cfg', None) or {}
         loss_kwargs = {k: float(raw_cfg[k]) for k in DEFAULT_PHASE2_LOSS_CFG if k in raw_cfg}
         self.bce = PositiveAwareBCE(**loss_kwargs)
+        self.cls_neg_scale = self.bce.cls_neg_scale
         if self.class_weights is not None:
             # Reuse Ultralytics' train-label counts and normalized inverse
             # frequency weights. A bounded boost avoids suppressing common
             # classes or extreme changes in the gradient for very rare ones.
             self.bce.positive_class_weights = self.class_weights.detach().clamp(1.0, 3.0)
             self.class_weights = None
+
+    def _classification_loss(self, bce_loss: torch.Tensor, target_scores: torch.Tensor,
+                             target_scores_sum: torch.Tensor) -> torch.Tensor:
+        """Head-balanced, batch-composition-stable classification loss.
+
+        Ultralytics normalises the whole (already weighted) BCE sum by the
+        head's positive count: ``bce.sum() / max(target_scores.sum(), 1)``.
+        Two consequences this project cannot accept:
+
+        * **Head imbalance.** ``one2one`` assigns a single positive per ground
+          truth where ``one2many`` assigns up to ``tal_topk`` (10), so its
+          denominator is ~8-10x smaller while its numerator - the weighted mass
+          over every anchor and all 176 classes - is the same size. Every
+          negative gradient on the head that is actually deployed is therefore
+          amplified ~8-10x, and ProgLoss shifts the training weight onto
+          exactly that head over the run (o2m 0.8 -> 0.1, o2o 0.2 -> 0.9).
+        * **Batch-composition dependence.** A microbatch with no positives
+          floors the denominator at 1, so the full weighted negative mass
+          becomes the loss. Identical blank tiles then produce 10-100x larger
+          gradients in a 0-positive microbatch than in one that happens to
+          contain a symbol, which is what made an untested recipe diverge
+          (box head to 1e12 px, classifier saturated at 1.0).
+
+        Normalising the positive and negative terms over their own supports
+        makes both heads, both batch compositions and all four sample roles
+        comparable, and ``cls_neg_scale`` keeps the old relative negative
+        strength an explicit knob instead of an accident of head assignment.
+        """
+        if _upstream_normalization() or getattr(self.bce, 'last_allowed_mask', None) is None:
+            return bce_loss.sum() / target_scores_sum
+        pos = target_scores > 0
+        allowed = self.bce.last_allowed_mask.to(device=bce_loss.device)
+        neg = (~pos) & allowed
+        pos_loss = (bce_loss * pos.to(bce_loss.dtype)).sum() / pos.sum().clamp(min=1)
+        neg_loss = (bce_loss * neg.to(bce_loss.dtype)).sum() / neg.sum().clamp(min=1)
+        return pos_loss + self.cls_neg_scale * neg_loss
+
+    def get_assigned_targets_and_loss(self, preds, batch, **assign_kwargs):
+        """v8DetectionLoss.get_assigned_targets_and_loss (ultralytics 8.4.216)
+        with the balanced classification normalisation above.
+
+        Everything except ``loss[1]`` is the upstream computation, verbatim;
+        see ``_classification_loss`` for what changed and why.
+        """
+        loss = torch.zeros(3, device=self.device)  # box, cls, dfl
+        pred_distri, pred_scores = (
+            preds["boxes"].permute(0, 2, 1).contiguous(),
+            preds["scores"].permute(0, 2, 1).contiguous(),
+        )
+        anchor_points, stride_tensor = make_anchors(preds["feats"], self.stride, 0.5)
+
+        dtype = pred_scores.dtype
+        batch_size = pred_scores.shape[0]
+        imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
+
+        # Targets
+        targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1)
+        targets = self.preprocess(targets.to(self.device), batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
+        gt_labels, gt_bboxes = targets.split((1, 4), 2)  # cls, xyxy
+        mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+
+        # Pboxes
+        pred_bboxes = self.bbox_decode(anchor_points, pred_distri)  # xyxy, (b, h*w, 4)
+
+        _, target_bboxes, target_scores, fg_mask, target_gt_idx = self.assigner(
+            pred_scores.detach().sigmoid(),
+            (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
+            anchor_points * stride_tensor,
+            gt_labels,
+            gt_bboxes,
+            mask_gt,
+            **assign_kwargs,
+        )
+
+        target_scores_sum = target_scores.sum().clamp_(min=1)  # on the device: no host sync
+
+        # Cls loss with optional class weighting
+        bce_loss = self.bce(pred_scores, target_scores.to(dtype))  # (bs, num_anchors, nc)
+        if self.class_weights is not None:
+            bce_loss *= self.class_weights
+        loss[1] = self._classification_loss(bce_loss, target_scores.to(dtype), target_scores_sum)
+
+        # Bbox loss: zero on an empty foreground, and pred_distri stays in the graph either way
+        loss[0], loss[2] = self.bbox_loss(
+            pred_distri,
+            pred_bboxes,
+            anchor_points,
+            target_bboxes / stride_tensor,
+            target_scores,
+            target_scores_sum,
+            fg_mask,
+            imgsz,
+            stride_tensor,
+        )
+
+        loss[0] *= self.hyp.box  # box gain
+        loss[1] *= self.hyp.cls  # cls gain
+        loss[2] *= self.hyp.dfl  # dfl gain
+        return (
+            (fg_mask, target_gt_idx, target_bboxes, anchor_points, stride_tensor),
+            loss,
+            dict(zip(self.loss_names, loss.detach())),
+        )  # loss(box, cls, dfl)
 
     def _compute_near_gt_mask(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> torch.Tensor:
         pred_scores = preds['scores']
