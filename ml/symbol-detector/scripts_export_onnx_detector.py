@@ -236,6 +236,11 @@ def validate_promotion_metadata(meta: dict) -> None:
     on the single traced image, is not a promotable artifact.
     """
     summary = meta.get("real_eval_summary") or {}
+    if summary.get("margin_ok") is not True and summary.get("page_pool") == "real_holdout":
+        raise ValueError(
+            "model promotion requires a cutoff that clears the blank-page "
+            "maximum by the margin (margin_ok)"
+        )
     if (summary.get("eligible") is not True
             or summary.get("page_pool") != "real_holdout"
             or summary.get("val_test_independent") is not True
@@ -541,6 +546,11 @@ def export_onnx_detector(
         "parity_max_abs_diff": parity["max_abs_diff"],
         "parity_tolerance": {k: v for k, v in PARITY_LIMITS.items()},
     }
+    # The export IS the promotion: the sidecar must pass the promotion gate
+    # before anything is written, or an ineligible checkpoint still ships as a
+    # deployable artifact (which is how r11's margin-failing best_real.pt got
+    # exported and deployed).
+    validate_promotion_metadata(meta)
     tmp_meta = out_meta.with_name(f".{out_meta.name}.{os.getpid()}.tmp")
     tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp_meta, out_meta)

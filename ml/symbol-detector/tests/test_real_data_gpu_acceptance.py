@@ -26,6 +26,7 @@ from blueprint_symbols.multiscale import plan_pyramid_tiles
 from blueprint_symbols.neca_svg_compositor import NecaSymbolBank
 from blueprint_symbols.page_detector import LocalPageDetector, decode_onnx_tile_outputs, is_blank_tile
 from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG, read_supervision
+from blueprint_symbols.ssl_transfer import read_blueprint_weights
 from scripts_export_onnx_detector import LAYOUT_XYWH_CLS_PROBS, export_onnx_detector
 from scripts_export_yolo_tiles import run as export_yolo_tiles
 from scripts_phase2_readiness import audit_prepared_evaluation, audit_training_negatives
@@ -793,6 +794,8 @@ def test_real_phase2_checkpoint_onnx_export_and_full_page_parity(
     assert cv2.imwrite(str(verify_tile), crop)
 
     onnx_path = tmp_path / "best_real.onnx"
+    payload_eval = read_blueprint_weights(ckpt_path).get("real_eval") or {}
+    checkpoint_margin_ok = payload_eval.get("margin_ok") is True
     torch.cuda.empty_cache()
     try:
         export_report = export_onnx_detector(
@@ -801,8 +804,21 @@ def test_real_phase2_checkpoint_onnx_export_and_full_page_parity(
             imgsz=512,
             verify_image=verify_tile,
         )
+    except ValueError as exc:
+        # The promotion gate is the point of this check: a checkpoint whose
+        # cutoff does not clear the blank-page maximum must not become a
+        # deployable artifact. r11's best_real.pt is exactly that case
+        # (real_score -0.644, tier 1, margin_ok false, 31 blank false
+        # positives on the locked test pages), so it is expected to be
+        # refused here rather than silently exported as before.
+        assert "blank-page" in str(exc), f"unexpected export refusal: {exc}"
+        assert not checkpoint_margin_ok
+        pytest.skip(f"{ckpt_path.name} fails the blank-margin promotion gate: {exc}")
     finally:
         torch.cuda.empty_cache()
+    assert checkpoint_margin_ok, (
+        "an export that passed the promotion gate must have had margin_ok"
+    )
 
     meta_path = Path(f"{onnx_path}.json")
     assert onnx_path.is_file() and meta_path.is_file()

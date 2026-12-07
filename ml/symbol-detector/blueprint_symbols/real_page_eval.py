@@ -709,7 +709,9 @@ def choose_operating_point(records: list[dict], *, margin: float = DEFAULT_BLANK
     2: the best ``fp_score`` cutoff that clears the blank maximum by ``margin``
        and reaches ``min_recall`` (with at least one symbol found);
     1: no cutoff does both: the fewest-blank-FP cutoff reaching ``min_recall``
-       (``margin_ok`` false);
+       (``margin_ok`` false). A tier-1 *global* cutoff is never selected from on
+       its own - only a per-class calibration with zero blank false positives
+       rescues it, via ``checkpoint_selection_score`` returning tier 2;
     0: nothing reaches ``min_recall`` (or there are no labelled pages): never
        saved as ``best_real.pt`` and no recommended cutoff.
 
@@ -1037,16 +1039,26 @@ def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: i
         "fp_score_beta": FP_SCORE_BETA,
         "sweep": sweep,
         "chosen_threshold": chosen,
-        "selection_tier": choice["tier"],
-        "eligible": choice["eligible"],
-        "ineligible_reason": choice["reason"] if not choice["eligible"] else None,
+        "selection_tier": score_tier,
+        # Selection and export read THIS field, not choose_operating_point's
+        # tier-1 diagnostic eligibility. A tier-1 global cutoff does not clear
+        # the blank-page maximum - it predicts false positives on sheets known
+        # to be empty, which is exactly how a margin-failing checkpoint (r11:
+        # real_score -0.644, 31 blank false positives on the locked test pages)
+        # became the deployed best_real.pt. checkpoint_selection_score returns
+        # tier 2 only when a per-class calibration reaches zero blank FPs, so
+        # score_tier >= 2 keeps that legitimate rescue path.
+        "eligible": score_tier >= 2,
+        "ineligible_reason": (
+            choice["reason"] if score_tier < 2 else None),
+        "global_tier": int(choice["tier"]),
         "selection_note": choice["reason"],
         "margin": margin,
         "min_recall": min_recall,
         "blank_max_conf_bound": choice["blank_max_conf_bound"],
         "margin_cutoff": choice["margin_cutoff"],
         "blank_margin_gap": choice["margin_gap"],
-        "margin_ok": choice["margin_ok"],
+        "margin_ok": score_tier == 2,
         "recommended_confidence": threshold,
         "recommended_class_base_confidence": class_base,
         "recommended_class_confidence": class_cut,
