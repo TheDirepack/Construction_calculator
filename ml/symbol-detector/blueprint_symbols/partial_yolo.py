@@ -142,6 +142,12 @@ class PositiveAwareBCE(nn.Module):
 
         role = self.sample_role
         if role is None:
+            # Validation (and any unroled caller) has no role weighting. Drop
+            # the mask with it: leaving the previous training call's mask in
+            # place would make PartialDetectionLoss normalise the *validation*
+            # loss over the training allowed set, which is a different set of
+            # entries and produces a meaningless metric.
+            self.last_allowed_mask = None
             return base_loss * weights
         if role.ndim != 1 or role.shape[0] != logits.shape[0]:
             raise ValueError('phase-two sample_role mismatches batch size')
