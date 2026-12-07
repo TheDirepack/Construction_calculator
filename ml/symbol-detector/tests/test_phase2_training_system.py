@@ -831,6 +831,10 @@ def test_classification_loss_is_head_balanced_and_composition_stable() -> None:
     torch.manual_seed(0)
     model = PartialDetectionModel("yolo26n-p2.yaml", nc=3, verbose=False)
     model.args = get_cfg()
+    # This test pins the balanced normalisation, which is opt-in because it
+    # measured worse on the project's own metrics (see
+    # partial_supervision.DEFAULT_PHASE2_LOSS_CFG and the audit document).
+    model.phase2_loss_cfg = {'cls_normalization': 'balanced'}
     model.criterion = E2ELoss(model, PartialDetectionLoss)
     one2many, one2one = model.criterion.one2many, model.criterion.one2one
 

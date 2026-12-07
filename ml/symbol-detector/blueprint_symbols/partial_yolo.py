@@ -90,6 +90,7 @@ class PositiveAwareBCE(nn.Module):
         hard_neg_tile_cap: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
         easy_neg_gamma: float = DEFAULT_PHASE2_LOSS_CFG['easy_neg_gamma'],
         cls_neg_scale: float = DEFAULT_PHASE2_LOSS_CFG['cls_neg_scale'],
+        cls_normalization: str = DEFAULT_PHASE2_LOSS_CFG['cls_normalization'],
     ):
         super().__init__()
         self.real_blank_neg_weight = float(real_blank_neg_weight)
@@ -109,6 +110,9 @@ class PositiveAwareBCE(nn.Module):
         # Weight of the (separately normalised) negative term of the
         # classification loss; 1.0 keeps the historical relative strength.
         self.cls_neg_scale = float(cls_neg_scale)
+        self.cls_normalization = str(cls_normalization)
+        if self.cls_normalization not in ('upstream', 'balanced'):
+            raise ValueError("cls_normalization must be 'upstream' or 'balanced'")
         self.positive_class_weights = None
         if not math.isfinite(self.easy_neg_gamma) or self.easy_neg_gamma < 0:
             raise ValueError('easy_neg_gamma must be finite and nonnegative')
@@ -280,7 +284,10 @@ class PartialDetectionLoss(v8DetectionLoss):
     def __init__(self, model, tal_topk=10, tal_topk2=None):
         super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
         raw_cfg = getattr(model, 'phase2_loss_cfg', None) or {}
-        loss_kwargs = {k: float(raw_cfg[k]) for k in DEFAULT_PHASE2_LOSS_CFG if k in raw_cfg}
+        loss_kwargs = {
+            k: (raw_cfg[k] if k == 'cls_normalization' else float(raw_cfg[k]))
+            for k in DEFAULT_PHASE2_LOSS_CFG if k in raw_cfg
+        }
         self.bce = PositiveAwareBCE(**loss_kwargs)
         self.cls_neg_scale = self.bce.cls_neg_scale
         if self.class_weights is not None:
@@ -317,7 +324,9 @@ class PartialDetectionLoss(v8DetectionLoss):
         comparable, and ``cls_neg_scale`` keeps the old relative negative
         strength an explicit knob instead of an accident of head assignment.
         """
-        if _upstream_normalization() or getattr(self.bce, 'last_allowed_mask', None) is None:
+        if (self.bce.cls_normalization != 'balanced'
+                or _upstream_normalization()
+                or getattr(self.bce, 'last_allowed_mask', None) is None):
             return bce_loss.sum() / target_scores_sum
         pos = target_scores > 0
         allowed = self.bce.last_allowed_mask.to(device=bce_loss.device)

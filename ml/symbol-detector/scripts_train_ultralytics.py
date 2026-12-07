@@ -296,6 +296,11 @@ def main():
                         help='Weight of the separately-normalised negative term of the '
                              'classification loss (1.0 = the historical relative strength; '
                              'lower means fewer false positives suppressed, higher means more)')
+    parser.add_argument('--cls-norm', choices=('upstream', 'balanced'), default='upstream',
+                        help='Classification-loss normalisation: upstream divides the BCE sum '
+                             'by the head positive count; balanced normalises positive and '
+                             'negative terms over their own supports (measured worse on this '
+                             'dataset, opt-in)')
     parser.add_argument('--run', action='store_true', help='Explicitly start training on your machine')
     args = parser.parse_args()
     loss_cfg = {
@@ -314,6 +319,7 @@ def main():
         'hard_neg_tile_cap': args.hard_neg_tile_cap,
         'easy_neg_gamma': args.easy_neg_gamma,
         'cls_neg_scale': args.cls_neg_scale,
+        'cls_normalization': args.cls_norm,
     }
     eval_manifest = args.real_eval_manifest
     if eval_manifest is None and args.real_eval_every > 0:

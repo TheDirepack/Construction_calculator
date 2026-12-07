@@ -53,6 +53,13 @@ DEFAULT_PHASE2_LOSS_CFG = {
     # historical relative negative strength without the head/batch imbalance
     # of dividing the whole BCE sum by the positive count.
     'cls_neg_scale': 1.0,
+    # 'upstream' divides the whole weighted BCE sum by the head's positive count
+    # (Ultralytics' v8DetectionLoss normalisation). 'balanced' normalises the
+    # positive and negative terms over their own supports, which removes the
+    # one2one amplification and the 0-positive-microbatch spike but measured
+    # worse on this dataset's own metrics (mAP50 0 at epochs 1-2 for scales
+    # 0.25/1.0 against 0.0006/0.00445 for upstream), so it is opt-in.
+    'cls_normalization': 'upstream',
 }
 
 
