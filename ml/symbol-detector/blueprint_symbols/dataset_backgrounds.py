@@ -69,6 +69,9 @@ def _write_page(out_dir: Path, stem: str, img: np.ndarray, *, source: Path,
                       width=img.shape[1], height=img.shape[0])
     doc.update(completeness(verified_no_symbols=symbol_free))
     doc['symbol_free_reason'] = reason if symbol_free else None
+    if symbol_free:
+        doc['wall_only_background_verified'] = True
+        doc['synthetic_targets_only'] = True
     json_path = out_dir / f'{stem}.json'
     json_path.write_text(json.dumps(doc, indent=1))
     return json_path

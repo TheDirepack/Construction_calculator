@@ -893,7 +893,7 @@ def build_ssl_dataloaders(train_ds, val_ds, args: argparse.Namespace, microbatch
     common = {
         "batch_size": microbatch,
         "shuffle": False,
-        "pin_memory": bool(getattr(args, "pin_memory", True)),
+        "pin_memory": torch.cuda.is_available() and bool(getattr(args, "pin_memory", True)),
         "worker_init_fn": _worker_init,
         "persistent_workers": persistent,
     }
@@ -928,7 +928,12 @@ def evaluate_ssl_model(model, criterion, loader, *, device: torch.device) -> dic
             items += count
     if not items:
         return {"loss": float("nan"), "l1": float("nan"), "edge": float("nan")}
-    return {key: value / items for key, value in totals.items()}
+    if any(isinstance(v, torch.Tensor) for v in totals.values()):
+        vals = torch.stack(
+            [torch.as_tensor(v, device=device, dtype=torch.float32) / items for v in totals.values()]
+        ).cpu().tolist()
+        return {key: float(val) for key, val in zip(totals.keys(), vals)}
+    return {key: float(value) / items for key, value in totals.items()}
 
 
 def train(args: argparse.Namespace) -> None:
@@ -1032,11 +1037,10 @@ def train(args: argparse.Namespace) -> None:
     microbatch, accumulate = resolve_batch_plan(
         args.batch, configured_microbatch(args)
     )
-    # Views of one source burst are spread `microbatch` items apart so every
-    # physical batch is composed of `microbatch` distinct source crops: a
-    # contiguous 4-view burst would leave BatchNorm statistics computed over
-    # near-identical images (an effective batch of one drawing).
-    train_opts = {**data_opts, 'batch_interleave': microbatch}
+    # Views of one source burst are spread `args.batch` items apart so every
+    # physical microbatch and every accumulated optimizer step sees distinct
+    # source crops instead of repeated views of a single drawing.
+    train_opts = {**data_opts, 'batch_interleave': max(microbatch, int(args.batch))}
     train_ds = BlueprintSSLDataset(
         train_manifest, size=args.imgsz, items_per_epoch=args.items_per_epoch,
         seed=args.seed, uint8_output=True,
@@ -1076,20 +1080,27 @@ def train(args: argparse.Namespace) -> None:
 
     resume_ckpt = out_dir / 'last_pretrain.pt'
     if args.resume and resume_ckpt.is_file():
-        ckpt = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        # Load on CPU first so resuming on a 6 GiB GPU never allocates a duplicate
+        # model + MuSGD optimizer copy on CUDA alongside the live training model.
+        ckpt = torch.load(resume_ckpt, map_location="cpu", weights_only=False)
         if ckpt.get('run_fingerprint') != identity:
+            del ckpt
             raise ValueError('SSL resume dataset/configuration fingerprint differs from checkpoint')
         model.load_state_dict(ckpt['model'])
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
         scaler.load_state_dict(ckpt['scaler'])
         start_epoch = int(ckpt['epoch']) + 1
-        best_val = float(ckpt.get('best_val', float('inf')))
+        raw_best = float(ckpt.get('best_val', float('inf')))
+        best_val = raw_best if math.isfinite(raw_best) else float('inf')
         history = list(ckpt.get('history', []))
         if 'torch_rng_state' in ckpt:
             torch.set_rng_state(ckpt['torch_rng_state'].cpu())
-        if 'cuda_rng_state_all' in ckpt:
+        if 'cuda_rng_state_all' in ckpt and torch.cuda.is_available():
             torch.cuda.set_rng_state_all([state.cpu() for state in ckpt['cuda_rng_state_all']])
+        del ckpt
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         print(f'Resumed from epoch {start_epoch} (best_val={best_val:.5f})', flush=True)
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)

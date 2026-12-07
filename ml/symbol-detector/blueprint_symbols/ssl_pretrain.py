@@ -566,6 +566,13 @@ class BlueprintSSLDataset(Dataset):
         self.items_per_epoch = int(items_per_epoch)
         self.seed = int(seed)
         self.epoch = 0
+        # Shared integer so set_epoch(e) in the main process propagates to
+        # persistent_workers=True DataLoader workers on Linux fork().
+        import multiprocessing
+        try:
+            self._shared_epoch = multiprocessing.RawValue("i", 0)
+        except Exception:
+            self._shared_epoch = None
         self.deterministic_eval = bool(deterministic_eval)
         if not 1 <= crop_reuse_views <= 32 or not 1 <= crop_bank_size <= 128:
             raise ValueError("invalid crop reuse views or crop bank size")
@@ -749,6 +756,8 @@ class BlueprintSSLDataset(Dataset):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
+        if self._shared_epoch is not None:
+            self._shared_epoch.value = self.epoch
         self._source_plan, self._view_plan = self._build_source_plan(
             0 if self.deterministic_eval else self.epoch
         )
@@ -792,6 +801,11 @@ class BlueprintSSLDataset(Dataset):
         return None, len(group)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._shared_epoch is not None and not self.deterministic_eval:
+            shared_ep = int(self._shared_epoch.value)
+            if shared_ep != self.epoch:
+                self.epoch = shared_ep
+                self._source_plan, self._view_plan = self._build_source_plan(self.epoch)
         ep = 0 if self.deterministic_eval else self.epoch
         rng = np.random.default_rng(np.random.SeedSequence([self.seed, ep, index]))
 
@@ -1200,51 +1214,58 @@ class BlueprintSSLLoss(nn.Module):
         target: torch.Tensor,
         mask: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
-        # Weight masked regions without allowing empty paper to drown out
-        # the few real symbol strokes. Keep channel-sum error to preserve the
-        # previous L1 scale relative to the Sobel edge term.
-        lum = target.mean(dim=1, keepdim=True)
-        ink = self._ink_mask(lum)
-        weights = 1.0 + self.mask_weight * mask
+        # Always compute SSL loss in FP32 outside AMP autocast so Sobel edges do
+        # not quantize faint CAD strokes and paper_mass.sum() (~9e5 at 512px)
+        # cannot overflow FP16 max (65,504).
+        with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+            pred = pred.float()
+            target = target.float()
+            mask = mask.float()
+            # Weight masked regions without allowing empty paper to drown out
+            # the few real symbol strokes. Keep channel-sum error to preserve the
+            # previous L1 scale relative to the Sobel edge term.
+            lum = target.mean(dim=1, keepdim=True)
+            ink = self._ink_mask(lum)
+            weights = 1.0 + self.mask_weight * mask
 
-        pixel_l1 = (pred - target).abs().sum(dim=1, keepdim=True)
-        ink_mass = weights * ink
-        paper_mass = weights * (1.0 - ink)
-        axes = (1, 2, 3)
-        ink_den = ink_mass.sum(dim=axes)
-        paper_den = paper_mass.sum(dim=axes)
-        # Floor the ink denominator so ultra-sparse ink (a few stray pixels)
-        # cannot capture the whole ink share of the crop loss.
-        ink_floor = max(1.0, self.min_ink_fraction * float(np.prod(ink.shape[2:])))
-        ink_l1 = (pixel_l1 * ink_mass).sum(dim=axes) / ink_den.clamp_min(ink_floor)
-        paper_l1 = (pixel_l1 * paper_mass).sum(dim=axes) / paper_den.clamp_min(1.0)
-        ink_share = self.ink_weight / (1.0 + self.ink_weight)
-        balanced_l1 = ink_share * ink_l1 + (1.0 - ink_share) * paper_l1
-        # A genuinely all-white or all-ink crop must not lose loss scale.
-        balanced_l1 = torch.where(ink_den == 0, paper_l1, balanced_l1)
-        balanced_l1 = torch.where(paper_den == 0, ink_l1, balanced_l1)
-        # Per-sample (not per-batch) normalisation above keeps each crop's
-        # ink/paper balance intact, but it also cancels mask_weight ACROSS
-        # samples: a fully masked MIM crop and a clean one then contribute the
-        # same weight to the batch average, so the task's whole premise (restore
-        # the masked region) is diluted by whatever clean view shares the batch.
-        # Weight each sample's contribution by how much of it is masked.
-        contribution = 1.0 + self.mask_weight * mask.mean(dim=axes)
-        weighted_l1 = (balanced_l1 * contribution).sum() / contribution.sum().clamp_min(1e-6)
+            pixel_l1 = (pred - target).abs().sum(dim=1, keepdim=True)
+            ink_mass = weights * ink
+            paper_mass = weights * (1.0 - ink)
+            axes = (1, 2, 3)
+            ink_den = ink_mass.sum(dim=axes)
+            paper_den = paper_mass.sum(dim=axes)
+            # Floor the ink denominator so ultra-sparse ink (a few stray pixels)
+            # cannot capture the whole ink share of the crop loss.
+            ink_floor = max(1.0, self.min_ink_fraction * float(np.prod(ink.shape[2:])))
+            ink_l1 = (pixel_l1 * ink_mass).sum(dim=axes) / ink_den.clamp_min(ink_floor)
+            paper_l1 = (pixel_l1 * paper_mass).sum(dim=axes) / paper_den.clamp_min(1.0)
+            ink_share = self.ink_weight / (1.0 + self.ink_weight)
+            balanced_l1 = ink_share * ink_l1 + (1.0 - ink_share) * paper_l1
+            # A genuinely all-white or all-ink crop must not lose loss scale.
+            balanced_l1 = torch.where(ink_den == 0, paper_l1, balanced_l1)
+            balanced_l1 = torch.where(paper_den == 0, ink_l1, balanced_l1)
+            # Per-sample (not per-batch) normalisation above keeps each crop's
+            # ink/paper balance intact, but it also cancels mask_weight ACROSS
+            # samples: a fully masked MIM crop and a clean one then contribute the
+            # same weight to the batch average, so the task's whole premise (restore
+            # the masked region) is diluted by whatever clean view shares the batch.
+            # Weight each sample's contribution by how much of it is masked.
+            contribution = 1.0 + self.mask_weight * mask.mean(dim=axes)
+            weighted_l1 = (balanced_l1 * contribution).sum() / contribution.sum().clamp_min(1e-6)
 
-        px, py = self._edges(pred)
-        tx, ty = self._edges(target)
-        # The edge term used to be a plain mean over every pixel, i.e. ~95%
-        # flat paper, so neither the MIM mask nor the ink weighting touched it.
-        # Weight it by the same mask and ink emphasis and normalise over that
-        # support, which keeps it a mean (same scale) concentrated on strokes.
-        edge_err = (px - tx).abs() + (py - ty).abs()
-        edge_mass = weights * (1.0 + ink)
-        edge_l1 = (edge_err * edge_mass).sum(dim=axes) / edge_mass.sum(dim=axes).clamp_min(1.0)
-        edge_l1 = edge_l1.mean()
+            px, py = self._edges(pred)
+            tx, ty = self._edges(target)
+            # The edge term used to be a plain mean over every pixel, i.e. ~95%
+            # flat paper, so neither the MIM mask nor the ink weighting touched it.
+            # Weight it by the same mask and ink emphasis and normalise over that
+            # support, which keeps it a mean (same scale) concentrated on strokes.
+            edge_err = (px - tx).abs() + (py - ty).abs()
+            edge_mass = weights * (1.0 + ink)
+            edge_l1 = (edge_err * edge_mass).sum(dim=axes) / edge_mass.sum(dim=axes).clamp_min(1.0)
+            edge_l1 = edge_l1.mean()
 
-        loss = weighted_l1 + self.edge_weight * edge_l1
-        metrics = (loss.detach(), weighted_l1.detach(), edge_l1.detach())
+            loss = weighted_l1 + self.edge_weight * edge_l1
+            metrics = (loss.detach(), weighted_l1.detach(), edge_l1.detach())
         # The training loop aggregates on device until the optimizer update.
         # Keep the original float reporting API for callers outside training.
         values = metrics if self.tensor_stats else torch.stack(metrics).cpu().tolist()

@@ -509,51 +509,54 @@ def export_onnx_detector(
                 )
             parity = report
 
+        epoch_0idx = payload.get("epoch")
+        real_eval = payload.get("real_eval") if isinstance(payload.get("real_eval"), dict) else None
+        eval_meta = real_eval_metadata(real_eval)
+        if isinstance(epoch_0idx, int) and epoch_0idx >= 0:
+            epoch_1idx = int(epoch_0idx) + 1
+        elif isinstance((real_eval or {}).get("epoch"), int):
+            epoch_1idx = int(real_eval["epoch"])
+        else:
+            epoch_1idx = None
+        meta = {
+            "format_version": 1,
+            "kind": "blueprint_only_detector_onnx_yolo26n_p2",
+            "architecture": ARCHITECTURE,
+            "imgsz": imgsz,
+            "stride": [int(v) for v in model.stride],
+            "end2end": end2end,
+            "output_layout": layout,
+            "output_shape": list(ort_out.shape),
+            "classes": num_classes,
+            "num_anchors": int(ort_out.shape[2]) if ort_out.ndim == 3 else None,
+            "names": names,
+            "source_checkpoint": str(weights),
+            "source_pt_sha256": pt_sha,
+            "onnx_sha256": _sha256(tmp_onnx),
+            "epoch_0idx": epoch_0idx,
+            "epoch": epoch_1idx,
+            "best_fitness": payload.get("best_fitness"),
+            **eval_meta,
+            "parity_batches": [int(b) for b in batches],
+            "parity_probe_confidence": parity["probe_confidence"],
+            "parity_probe_detections": parity["probe_detection_count"],
+            "parity_detections_match": parity["detections_match"],
+            "parity_box_max_abs_diff": parity["box_max_abs_diff"],
+            "parity_cls_max_abs_diff": parity["cls_max_abs_diff"],
+            "parity_max_abs_diff": parity["max_abs_diff"],
+            "parity_tolerance": {k: v for k, v in PARITY_LIMITS.items()},
+        }
+        # The export IS the promotion: validate BEFORE committing either the .onnx
+        # or its sidecar so an ineligible checkpoint never writes a deployable file.
+        validate_promotion_metadata(meta)
         os.replace(tmp_onnx, out_onnx)
+        tmp_meta = out_meta.with_name(f".{out_meta.name}.{os.getpid()}.tmp")
+        tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_meta, out_meta)
     except Exception:
         if tmp_onnx.exists():
             tmp_onnx.unlink()
         raise
-
-    epoch_0idx = payload.get("epoch")
-    real_eval = payload.get("real_eval") if isinstance(payload.get("real_eval"), dict) else None
-    eval_meta = real_eval_metadata(real_eval)
-    meta = {
-        "format_version": 1,
-        "kind": "blueprint_only_detector_onnx_yolo26n_p2",
-        "architecture": ARCHITECTURE,
-        "imgsz": imgsz,
-        "stride": [int(v) for v in model.stride],
-        "end2end": end2end,
-        "output_layout": layout,
-        "output_shape": list(ort_out.shape),
-        "classes": num_classes,
-        "num_anchors": int(ort_out.shape[2]) if ort_out.ndim == 3 else None,
-        "names": names,
-        "source_checkpoint": str(weights),
-        "source_pt_sha256": pt_sha,
-        "onnx_sha256": _sha256(out_onnx),
-        "epoch_0idx": epoch_0idx,
-        "epoch": (int(epoch_0idx) + 1) if isinstance(epoch_0idx, int) else None,
-        "best_fitness": payload.get("best_fitness"),
-        **eval_meta,
-        "parity_batches": [int(b) for b in batches],
-        "parity_probe_confidence": parity["probe_confidence"],
-        "parity_probe_detections": parity["probe_detection_count"],
-        "parity_detections_match": parity["detections_match"],
-        "parity_box_max_abs_diff": parity["box_max_abs_diff"],
-        "parity_cls_max_abs_diff": parity["cls_max_abs_diff"],
-        "parity_max_abs_diff": parity["max_abs_diff"],
-        "parity_tolerance": {k: v for k, v in PARITY_LIMITS.items()},
-    }
-    # The export IS the promotion: the sidecar must pass the promotion gate
-    # before anything is written, or an ineligible checkpoint still ships as a
-    # deployable artifact (which is how r11's margin-failing best_real.pt got
-    # exported and deployed).
-    validate_promotion_metadata(meta)
-    tmp_meta = out_meta.with_name(f".{out_meta.name}.{os.getpid()}.tmp")
-    tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_meta, out_meta)
     return {
         "onnx": str(out_onnx),
         "metadata": str(out_meta),

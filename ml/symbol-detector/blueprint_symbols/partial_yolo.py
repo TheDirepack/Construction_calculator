@@ -447,6 +447,7 @@ class PartialDetectionLoss(v8DetectionLoss):
             self.bce.verified_class_mask = None
             self.bce.sample_role = None
             self.bce.near_gt_mask = None
+            self.bce.last_allowed_mask = None
 
 
 class PartialDetectionModel(DetectionModel):

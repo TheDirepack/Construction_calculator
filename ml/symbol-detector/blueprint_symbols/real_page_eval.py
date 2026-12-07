@@ -230,12 +230,23 @@ def predict_full_page_torch(
     try:
         model.eval()
         param = next(model.parameters(), None)
-        target_device = device if device is not None else (
-            param.device if param is not None else torch.device("cpu")
-        )
+        if device is None:
+            target_device = param.device if param is not None else torch.device("cpu")
+        elif isinstance(device, torch.device):
+            target_device = device
+        elif isinstance(device, int) or (isinstance(device, str) and device.isdigit()):
+            target_device = torch.device(f"cuda:{device}")
+        else:
+            target_device = torch.device(device)
+        if param is not None and param.device != target_device:
+            model.to(target_device)
+            param = next(model.parameters(), None)
         target_dtype = (
             param.dtype if (param is not None and param.is_floating_point()) else torch.float32
         )
+        if target_device.type == "cpu" and target_dtype == torch.float16:
+            model.float()
+            target_dtype = torch.float32
         layers = getattr(model, "model", None)
         detect = layers[-1] if layers is not None and len(layers) > 0 else None
         output_layout = (
@@ -1223,6 +1234,8 @@ def build_real_eval_callback(
     def on_fit_epoch_end(trainer) -> None:
         import torch
 
+        if int(os.environ.get("RANK", -1)) not in (-1, 0):
+            return
         if state["done"]:
             return
         epoch_0 = int(getattr(trainer, "epoch", 0))
@@ -1271,7 +1284,7 @@ def build_real_eval_callback(
             metrics, ev_state = evaluate_selection(eval_model, selected, names=names, margin=margin,
                                                    min_recall=min_recall, **kw)
             # Training-page fallback is useful for diagnosis, not checkpoint selection.
-            if selected["page_pool"] != "real_holdout" or selected.get("val_test_independent") is False:
+            if selected["page_pool"] != "real_holdout" or selected.get("val_test_independent") is not True:
                 metrics["eligible"] = False
                 metrics["ineligible_reason"] = "real checkpoint selection requires independent held-out evaluation"
                 metrics["recommended_confidence"] = None
@@ -1304,7 +1317,7 @@ def build_real_eval_callback(
                 weights_dir = save_dir / "weights"
                 weights_dir.mkdir(parents=True, exist_ok=True)
                 best_real_path = weights_dir / "best_real.pt"
-                ckpt_model = copy.deepcopy(eval_model).half().cpu().eval()
+                ckpt_model = copy.deepcopy(eval_model).cpu().half().eval()
                 if hasattr(ckpt_model, "criterion"):
                     ckpt_model.criterion = None
                 train_args = dict(vars(trainer.args)) if hasattr(trainer, "args") else {}

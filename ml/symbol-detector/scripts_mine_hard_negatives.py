@@ -185,7 +185,10 @@ def main() -> None:
     yolo = YOLO(str(a.weights))
     model = yolo.model
     names = {int(k): str(v) for k, v in yolo.names.items()}
-    device = torch.device(a.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
+    raw_dev = a.device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    if isinstance(raw_dev, str) and raw_dev.isdigit():
+        raw_dev = f'cuda:{raw_dev}'
+    device = torch.device(raw_dev)
     model.to(device)
     per_page: dict[str, list[dict]] = {}
     total = 0

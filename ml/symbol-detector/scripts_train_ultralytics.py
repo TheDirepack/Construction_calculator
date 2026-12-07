@@ -199,12 +199,16 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
                 # never becomes best.pt, like best_real.pt.
                 if _is_main_rank() and metrics.get('eligible', True) is not False:
                     last, best = Path(trainer.last), Path(trainer.best)
-                    if last.is_file():
+                    # Prefer best_real.pt (which carries real_eval metadata for
+                    # ONNX promotion), falling back to last.pt if absent.
+                    best_real = best.with_name('best_real.pt')
+                    src = best_real if best_real.is_file() else last
+                    if src.is_file():
                         tmp = best.with_name(f'.{best.name}.{os.getpid()}.tmp')
-                        shutil.copyfile(last, tmp)
+                        shutil.copyfile(src, tmp)
                         os.replace(tmp, best)
                     else:
-                        print(f'[RealSelection] WARNING: {last} missing; best.pt not updated', flush=True)
+                        print(f'[RealSelection] WARNING: {src} missing; best.pt not updated', flush=True)
             elif (state['best_score'] is None and metrics.get('eligible') is False
                   and metrics.get('page_pool') == 'real_holdout'
                   and metrics.get('val_test_independent') is True

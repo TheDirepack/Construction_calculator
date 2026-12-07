@@ -472,6 +472,55 @@ def _inspect_page(ref: Path) -> dict | None:
     }
 
 
+def _resolve_label_store_pages(root: Path, work_root: Path | None) -> dict[str, list[Path]]:
+    """Discover labeled pages from ``work_root/labels`` (remote workstation layout)
+    with fallback to ``root/1_blueprints``."""
+    candidates: list[Path] = []
+    if work_root is not None and (work_root / "labels").is_dir():
+        candidates.append(work_root / "labels")
+    candidates.append(root / "1_blueprints")
+    for store in candidates:
+        pages = label_store.labeled_pages(store, data_root=root)
+        if any(pages.values()):
+            return pages
+    return {"train": [], "holdout": [], "evaluation": []}
+
+
+def _discover_positive_real_annotations(work_root: Path | None, limit: int = 8) -> list[Path]:
+    """Find positive, complete real blueprint annotations from prepared runs when
+    the label store contains only verified-blank pages."""
+    if work_root is None:
+        return []
+    manifest_path = work_root / "phase2_v8_r11" / "prepared" / "source_manifest.json"
+    if not manifest_path.is_file():
+        return []
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    found: list[Path] = []
+    seen: set[str] = set()
+    for row in manifest.get("real_holdout") or []:
+        if row.get("verified_no_symbols"):
+            continue
+        ann = Path(str(row.get("annotation") or ""))
+        if ann.is_file() and str(ann) not in seen:
+            seen.add(str(ann))
+            found.append(ann)
+            if len(found) >= limit:
+                return found
+    for raw_path in (manifest.get("splits") or {}).get("train") or []:
+        if "composited" in str(raw_path):
+            continue
+        ann = Path(str(raw_path))
+        if not ann.is_file() or str(ann) in seen:
+            continue
+        info = _inspect_page(ann)
+        if info is not None and not info["is_blank"] and info["trusted_count"] > 0:
+            seen.add(str(ann))
+            found.append(ann)
+            if len(found) >= limit:
+                return found
+    return found
+
+
 @pytest.mark.real_data
 @pytest.mark.gpu
 @pytest.mark.slow
@@ -489,7 +538,7 @@ def test_phase2_real_data_micro_pipeline_gpu_2epochs(
     import scripts_train_ultralytics as train_cli
 
     root = _require_real_data_root(real_data_root)
-    pages = label_store.labeled_pages(root / "1_blueprints", data_root=root)
+    pages = _resolve_label_store_pages(root, real_work_root)
 
     # Select up to 2 evaluation pages from distinct project groups when available.
     eval_infos = [info for ref in pages["evaluation"] if (info := _inspect_page(ref)) is not None]
@@ -534,6 +583,19 @@ def test_phase2_real_data_micro_pipeline_gpu_2epochs(
         (i for i in train_infos if not i["is_blank"] and i["trusted_count"] > 0),
         key=lambda i: (not bool(i["classes"] & eval_classes), i["max_box"] > 180.0, i["trusted_count"]),
     )
+    if not train_complete:
+        extra_pos = [
+            info
+            for ref in _discover_positive_real_annotations(real_work_root, limit=8)
+            if (info := _inspect_page(ref)) is not None
+            and not info["is_blank"]
+            and info["trusted_count"] > 0
+            and info["group"] not in seen_eval_groups
+        ]
+        train_complete = sorted(
+            extra_pos,
+            key=lambda i: (i["max_box"] > 180.0, i["trusted_count"]),
+        )
     if not train_complete:
         pytest.skip("no positive complete train pages found in label store")
     selected_train_complete = train_complete[:4]
@@ -744,11 +806,11 @@ def test_real_phase2_checkpoint_onnx_export_and_full_page_parity(
     if not ckpt_path.is_file():
         pytest.skip(f"missing Phase-2 checkpoint: {ckpt_path}")
 
-    pages = label_store.labeled_pages(root / "1_blueprints", data_root=root)
-    # Prefer the building-disjoint evaluation set; fall back to the held-out
-    # pages of the training PDFs (the pool `best_real.pt` was selected on) when
-    # the label store has no evaluation pages registered.
-    eval_refs = pages.get("evaluation") or pages.get("holdout") or []
+    pages = _resolve_label_store_pages(root, work_root)
+    # Prefer positive held-out real pages (when present), then building-disjoint
+    # evaluation pages, then holdout pages.
+    pos_holdout = _discover_positive_real_annotations(work_root, limit=4)
+    eval_refs = pos_holdout + list(pages.get("evaluation") or []) + list(pages.get("holdout") or [])
     if not eval_refs:
         pytest.skip("no evaluation or holdout pages found in label store")
 
@@ -905,3 +967,88 @@ def test_real_phase2_checkpoint_onnx_export_and_full_page_parity(
         assert od["symbol_family"] == pd["symbol_family"]
         assert np.allclose(od["bbox_xyxy"], pd["bbox_xyxy"], atol=1e-2)
         assert np.isclose(od["confidence"], pd["confidence"], atol=1e-3)
+
+
+@pytest.mark.gpu
+def test_gpu_ssl_eval_amp_persistent_workers_and_torch_device_coercion(tmp_path: Path) -> None:
+    """Verify GPU-specific SSL & Phase-2 invariants on CUDA:
+    1. evaluate_ssl_model returns JSON-serializable Python floats under tensor_stats=True.
+    2. BlueprintSSLLoss runs in FP32 inside FP16 autocast without overflow at 512px.
+    3. BlueprintSSLDataset.set_epoch propagates across persistent_workers=True.
+    4. predict_full_page_torch handles string/int CUDA devices and FP16 models on CPU.
+    """
+    torch = _require_cuda()
+    pytest.importorskip("ultralytics")
+    from torch.utils.data import DataLoader
+
+    from blueprint_symbols.partial_yolo import PartialDetectionModel
+    from blueprint_symbols.ssl_pretrain import BlueprintSSLDataset, BlueprintSSLLoss, Yolo26P2SSLModel
+    from scripts_pretrain_ssl import _worker_init, evaluate_ssl_model
+
+    # 1 & 2: BlueprintSSLLoss inside FP16 autocast at 512px + evaluate_ssl_model JSON floats.
+    device = torch.device("cuda:0")
+    criterion = BlueprintSSLLoss(tensor_stats=True).to(device)
+    pred = torch.rand((2, 3, 512, 512), device=device, dtype=torch.float16)
+    target = torch.full((2, 3, 512, 512), 0.96, device=device, dtype=torch.float16)
+    target[:, :, 200:220, 200:220] = 0.05
+    mask = torch.ones((2, 1, 512, 512), device=device, dtype=torch.float16)
+    with torch.amp.autocast("cuda", dtype=torch.float16):
+        loss, stats = criterion(pred, target, mask)
+    assert loss.dtype == torch.float32
+    assert torch.isfinite(loss).all()
+
+    ssl_model = Yolo26P2SSLModel("yolo26n-p2.yaml", imgsz=128).to(device).eval()
+    batch_deg = torch.randint(0, 255, (2, 3, 128, 128), dtype=torch.uint8)
+    batch_clean = batch_deg.clone()
+    batch_mask = torch.zeros((2, 1, 128, 128), dtype=torch.uint8)
+    eval_metrics = evaluate_ssl_model(
+        ssl_model, criterion, [(batch_deg, batch_clean, batch_mask)], device=device
+    )
+    for k in ("loss", "l1", "edge"):
+        assert isinstance(eval_metrics[k], float), f"{k} must be Python float, got {type(eval_metrics[k])}"
+        assert math.isfinite(eval_metrics[k])
+    assert json.dumps(eval_metrics)
+    del ssl_model, pred, target, mask
+    torch.cuda.empty_cache()
+
+    # 3: persistent_workers=True must see set_epoch(1) updates.
+    img_path = tmp_path / "sheet.png"
+    sheet = np.full((256, 256, 3), 248, dtype=np.uint8)
+    cv2.rectangle(sheet, (40, 40), (210, 210), (20, 20, 20), 2)
+    cv2.circle(sheet, (128, 128), 24, (10, 10, 10), 2)
+    assert cv2.imwrite(str(img_path), sheet)
+    manifest = {
+        "buckets": {"rasters": {"weight": 1.0, "groups": {"g0": [str(img_path)]}}}
+    }
+    ds = BlueprintSSLDataset(
+        manifest, size=128, items_per_epoch=4, seed=42, uint8_output=True,
+        crop_reuse_views=1, batch_interleave=2, clean_fraction=0.0,
+    )
+    loader = DataLoader(
+        ds, batch_size=2, shuffle=False, num_workers=2,
+        worker_init_fn=_worker_init, persistent_workers=True,
+    )
+    ds.set_epoch(0)
+    ep0 = torch.cat([deg for deg, _, _ in loader], dim=0)
+    ds.set_epoch(1)
+    ep1 = torch.cat([deg for deg, _, _ in loader], dim=0)
+    assert not torch.equal(ep0, ep1), "persistent_workers froze dataset at epoch 0"
+
+    # 4: predict_full_page_torch handles string/int CUDA devices and FP16 models on CPU.
+    page = np.full((128, 128, 3), 245, dtype=np.uint8)
+    cv2.circle(page, (64, 64), 12, (15, 15, 15), 2)
+    det_model = PartialDetectionModel("yolo26n-p2.yaml", nc=2, verbose=False).eval()
+    dets_cuda_str, n1 = real_page_eval.predict_full_page_torch(
+        det_model, page, names={0: "a", 1: "b"}, imgsz=128, overlap=32, confidence=0.5, device="cuda:0"
+    )
+    dets_cuda_int, n2 = real_page_eval.predict_full_page_torch(
+        det_model, page, names={0: "a", 1: "b"}, imgsz=128, overlap=32, confidence=0.5, device=0
+    )
+    half_cpu = det_model.cpu().half()
+    dets_cpu_fp16, n3 = real_page_eval.predict_full_page_torch(
+        half_cpu, page, names={0: "a", 1: "b"}, imgsz=128, overlap=32, confidence=0.5, device="cpu"
+    )
+    assert n1 == n2 == n3 == 1
+    assert isinstance(dets_cuda_str, list) and isinstance(dets_cuda_int, list) and isinstance(dets_cpu_fp16, list)
+    del det_model, half_cpu
+    torch.cuda.empty_cache()
