@@ -476,3 +476,80 @@ reports it as not evaluation-grade. `tests/test_real_data_gpu_acceptance.py::
 test_real_prepared_phase2_dataset_passes_gates` pins this as a strict `xfail` with
 the evidence; fixing the prepared manifest clears it.
 
+---
+
+## 8. Training fixes made after the test suite (2026-12-06, remote RTX 2060)
+
+### 8.1 Phase-2 classification loss: head balance and batch composition
+
+`PartialDetectionLoss` now normalises the positive and negative terms of the
+classification loss over their own supports instead of dividing the whole
+weighted BCE sum by the head's positive count. Two measured defects, both
+visible in the old code:
+
+* `one2one` assigns one positive per ground truth where `one2many` assigns up to
+  `tal_topk` (10), so the head that is actually deployed had its negative
+  gradient amplified ~8-10x - and ProgLoss shifts the training weight onto that
+  head over a run (`o2m` 0.8 -> 0.1, `o2o` 0.2 -> 0.9).
+* a microbatch with no positives floored the denominator at 1, so the full
+  weighted negative mass became the loss: identical blank tiles then produced
+  10-100x larger gradients than a batch that happened to contain a symbol. This
+  is what made an untested recipe diverge (§7.5).
+
+The override mirrors `v8DetectionLoss` 8.4.216 line by line apart from the
+classification term and falls back to the stock normalisation on any other
+Ultralytics version. `cls_neg_scale` (default 1.0) keeps the old relative
+negative strength an explicit knob.
+
+A validation-only bug in the first version of this change is also fixed: an
+unroled (validation) forward returned before publishing the allowed-entry mask,
+so the validation `cls` loss was normalised over the previous *training* call's
+mask - a different set of entries - and the reported metric was meaningless.
+
+### 8.2 Phase-1 SSL loss
+
+* **Paper-relative ink mask.** The absolute `lum < 0.80` threshold read faint
+  cyan/gray CAD strokes (0.80-0.85 on blue-white scans) as paper, and read a
+  whole tinted sheet (paper darkened to ~0.70 by `mutate_linework`) as ink,
+  collapsing the ink/paper balance into a plain L1. Ink is now decided relative
+  to each crop's own paper level (90th-percentile luminance) minus a 0.05
+  margin, clamped to [0.45, 0.92].
+* **Ink- and mask-weighted edge term.** The Sobel term was a plain mean over
+  every pixel (~95% flat paper), so neither the MIM mask nor the ink weighting
+  touched it. It is now weighted by the same mask and ink emphasis and
+  normalised over that support - still a mean, still the same scale, but
+  concentrated on strokes.
+* **Mask-aware batch weighting.** Per-sample normalisation cancels
+  `mask_weight` *across* samples, so a fully masked MIM crop and a clean one
+  contributed the same weight to the batch average, diluting the
+  masked-restoration objective. Each sample's contribution is now weighted by
+  how much of it is masked.
+
+Verified: 6/6 targeted tests, 24 passed / 1 skipped for the whole Phase-1 SSL
+suite on the remote (548 s), and the SSL overfit test passes at its unchanged
+0.55 convergence threshold.
+
+### 8.3 Controlled A/B against the r11 recipe (same data, batch, lr, schedule, seed)
+
+First attempt was confounded and discarded: with `--epochs 2` Ultralytics
+clamps the warmup to `epochs/3`, so the run jumped straight to peak LR
+(`lr/pg0` 0.0045 instead of r11's epoch-1 0.0015). Re-run with `--epochs 10`
+so the warmup trajectory matches:
+
+| epoch-1 metric | r11 (old normalisation) | balanced (new normalisation, matched LR) |
+|---|---|---|
+| `lr/pg0` | 0.00149979 | 0.00149979 |
+| `train/box_loss` | 2.556 | 2.858 |
+| `train/cls_loss` | 5.959 | 3.406 |
+| `precision(B)` | 0.00033 | **0.42983** |
+| `recall(B)` | 0.0636 | 0.00219 |
+| `val/box_loss` | 2.076 | 2.741 |
+| `val/cls_loss` | 14.97 | 835.29 (measured before the validation-mask fix) |
+
+Read this as a **trade-off shift, not a clean win**: the new normalisation is
+far more conservative about false positives (precision 0.43 vs 0.0003, the
+fp/tp pathology §7.6 describes) while recall at epoch 1 collapses. r11's
+`best_real` was chosen at epoch 40, so one epoch cannot decide the comparison;
+a full 10-epoch run of each arm is the experiment that can, and it is running
+on the remote (`work/_sb_p2/runs/balanced_ab3`).
+
