@@ -219,6 +219,9 @@ def decode_onnx_tile_outputs(
             return []
         for row in arr:
             x0, y0, x1, y1, score, cls_raw = (float(v) for v in row[:6])
+            if not (math.isfinite(x0) and math.isfinite(y0) and math.isfinite(x1)
+                    and math.isfinite(y1) and math.isfinite(score) and math.isfinite(cls_raw)):
+                continue
             if score < confidence or x1 <= x0 or y1 <= y0:
                 continue
             results.append(((x0, y0, x1, y1), int(round(cls_raw)), score))

@@ -121,3 +121,60 @@ def test_six_gb_launcher_never_trains_without_explicit_run(tmp_path):
     assert conf['architecture']=='yolo26n-p2.yaml' and conf['cache'] is False
     assert conf['pretrained'] is False and conf['initialization']=='random'
     assert 'pretrained_weights' not in conf
+
+
+def test_blank_and_empty_tiles_receive_scan_random_variants(tmp_path):
+    """Blank/empty training tiles with n_variants < train_variants must still
+    receive scan_random variants instead of only clean + vector_random."""
+    ann = []
+    for i in range(3):
+        img = np.full((640, 640, 3), 255, np.uint8)
+        cv2.putText(img, f'BLDG {i}', (10, 620), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (i * 25, 0, 0), 1)
+        cv2.circle(img, (120, 120), 12, (0, 0, 0), 2)
+        p = tmp_path / f'pos_{i}.png'
+        cv2.imwrite(str(p), img)
+        data = {
+            'image_path': p.name, 'image_width': 640, 'image_height': 640,
+            'project_family_id': f'bldg-{i}', 'source_group_verified': True,
+            'source_type': 'synthetic_verified', 'exhaustive_families': ['receptacle'],
+            'instances': [{'instance_id': f'i{i}', 'symbol_family': 'receptacle',
+                           'symbol_variant': 'duplex', 'bbox_xyxy': [108, 108, 132, 132]}],
+        }
+        j = tmp_path / f'pos_{i}.json'
+        j.write_text(json.dumps(data))
+        ann.append(j)
+    for i in range(4):
+        img = np.full((640, 640, 3), 255, np.uint8)
+        # Nearly blank sheet (tiny unique corner mark so hashes differ).
+        img[10 + i, 10 + i] = (0, 0, 0)
+        p = tmp_path / f'blank_{i}.png'
+        cv2.imwrite(str(p), img)
+        data = {
+            'image_path': p.name, 'image_width': 640, 'image_height': 640,
+            'project_family_id': f'blank-{i}', 'source_group_verified': True,
+            'source_type': 'real_blueprint', 'verified_no_symbols': True,
+            'exhaustive_families': [], 'instances': [],
+        }
+        j = tmp_path / f'blank_{i}.json'
+        j.write_text(json.dumps(data))
+        ann.append(j)
+
+    manifest = build_manifest(ann)
+    mpath = tmp_path / 'manifest.json'
+    mpath.write_text(json.dumps(manifest))
+    out = tmp_path / 'yolo'
+    run(
+        mpath, out, samples=6, train_variants=3, blank_variants=2,
+        real_blank_tiles_per_page=6, real_blank_negative_fraction=1.0,
+        verified_wall_blank_fraction=1.0, blank_negative_fraction=1.0,
+        train_negative_fraction=1.0, seed=7,
+    )
+    rows = [json.loads(line) for line in (out / 'sample_provenance.jsonl').read_text().splitlines() if line.strip()]
+    blank_train_variants = {
+        (r.get('damage') or {}).get('variant')
+        for r in rows
+        if r.get('split') == 'train' and r.get('verified_page_negative')
+    }
+    assert 'clean' in blank_train_variants
+    assert 'vector_random' in blank_train_variants
+    assert 'scan_random' in blank_train_variants

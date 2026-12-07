@@ -93,7 +93,8 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
     if lr0 is not None:
         cfg['lr0'] = lr0
     if loss_cfg is not None:
-        cfg['phase2_loss_cfg'] = {k: float(v) for k, v in loss_cfg.items()}
+        cfg['phase2_loss_cfg'] = {k: (v if k == 'cls_normalization' else float(v))
+                        for k, v in loss_cfg.items()}
     if real_eval_every > 0:
         active = real_eval_manifest is not None and real_eval_manifest.is_file()
         cfg['real_eval'] = {

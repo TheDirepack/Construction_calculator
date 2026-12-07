@@ -189,7 +189,8 @@ def build_masked_detection_trainer(
             if type(model).__name__ != 'DetectionModel':
                 raise TypeError('unrecognized model type for phase-two partial supervision')
             if loss_cfg:
-                model.phase2_loss_cfg = {k: float(v) for k, v in loss_cfg.items()}
+                model.phase2_loss_cfg = {k: (v if k == 'cls_normalization' else float(v))
+                                for k, v in loss_cfg.items()}
             # Replace the method through a globally importable subclass.
             # Avoid setting a locally defined bound init_criterion function:
             # torch.save()/Ultralytics checkpoints must pickle this model.

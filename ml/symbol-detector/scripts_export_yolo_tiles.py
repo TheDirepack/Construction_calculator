@@ -425,7 +425,15 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
             n_variants = min(2, train_variants)
         else:
             n_variants = train_variants
-        for variant_index in range(n_variants):
+        if n_variants < train_variants and n_variants >= 2 and train_variants >= 3:
+            # Always keep v0 (clean), and cycle the remaining damaged variants
+            # (vector_random, scan_random, ...) so blank/empty tiles receive
+            # scan damage at the same rate as positive tiles instead of teaching
+            # a spurious "scanned/noisy tile => positive symbol" shortcut.
+            variant_indices = [0] + [1 + ((i + k) % (train_variants - 1)) for k in range(n_variants - 1)]
+        else:
+            variant_indices = list(range(n_variants))
+        for variant_index in variant_indices:
             variant,variant_targets,damage=train_variant(image,targets,classes,base_index=i,
                                                          variant_index=variant_index,seed=seed)
             name=f'train_{i:08d}_v{variant_index:02d}'

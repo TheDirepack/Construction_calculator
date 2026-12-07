@@ -54,3 +54,39 @@ def test_invalid_probability_rejected():
     for value in (-1., 1.01, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             wall_placement_probability("switch", "single_pole", value)
+
+
+def test_modern_catalog_ceiling_floor_and_wall_devices():
+    p = 0.6
+    # Ceiling and floor devices must prefer free space, not walls.
+    for fam, var in (
+        ("receptacle", "ceiling_mounted"),
+        ("receptacle", "floor_mounted"),
+        ("data_outlet", "data_floor"),
+        ("data_outlet", "wap"),
+        ("luminaire", "recessed_downlight"),
+        ("luminaire", "troffer_1x4"),
+        ("luminaire", "troffer_2x4_emergency"),
+        ("luminaire", "pendant"),
+        ("luminaire", "high_bay"),
+        ("luminaire", "strip_luminaire"),
+        ("fire_alarm_device", "smoke_detector_sounder_base"),
+        ("fire_alarm_device", "heat_detector_rate_of_rise"),
+        ("sensor", "occupancy_sensor_ceiling"),
+        ("sensor", "occupancy_sensor_wireless_ceiling"),
+    ):
+        assert wall_placement_probability(fam, var, p) < 0.15, f"{fam}.{var} should prefer free space"
+
+    # Wall-mounted devices must prefer walls.
+    for fam, var in (
+        ("luminaire", "wall_mounted"),
+        ("luminaire", "wall_sconce_emergency"),
+        ("luminaire", "wallpack"),
+        ("fire_alarm_device", "manual_pull_station"),
+        ("fire_alarm_device", "horn_and_strobe"),
+        ("sensor", "thermostat"),
+        ("sensor", "occupancy_sensor_wall"),
+        ("disconnect", "disconnect_switch"),
+        ("motor_control", "motor_starter"),
+    ):
+        assert wall_placement_probability(fam, var, p) > 0.80, f"{fam}.{var} should prefer walls"

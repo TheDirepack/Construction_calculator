@@ -26,7 +26,6 @@ from blueprint_symbols.multiscale import plan_pyramid_tiles
 from blueprint_symbols.neca_svg_compositor import NecaSymbolBank
 from blueprint_symbols.page_detector import LocalPageDetector, decode_onnx_tile_outputs, is_blank_tile
 from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG, read_supervision
-from blueprint_symbols.ssl_transfer import read_blueprint_weights
 from scripts_export_onnx_detector import LAYOUT_XYWH_CLS_PROBS, export_onnx_detector
 from scripts_export_yolo_tiles import run as export_yolo_tiles
 from scripts_phase2_readiness import audit_prepared_evaluation, audit_training_negatives
@@ -792,6 +791,8 @@ def test_real_phase2_checkpoint_onnx_export_and_full_page_parity(
         crop = pad
     verify_tile = tmp_path / "verify_tile.png"
     assert cv2.imwrite(str(verify_tile), crop)
+
+    from blueprint_symbols.ssl_transfer import read_blueprint_weights
 
     onnx_path = tmp_path / "best_real.onnx"
     payload_eval = read_blueprint_weights(ckpt_path).get("real_eval") or {}

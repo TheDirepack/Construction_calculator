@@ -734,3 +734,19 @@ def test_vectorized_tile_cover_matches_scalar_rule():
         box = (x, y, min(1500.0, x + rng.uniform(3, 60)), min(1100.0, y + rng.uniform(3, 60)))
         expected = {i for i, t in enumerate(tiles) if _tile_sees_whole(t, box)}
         assert cover.covering(box) == expected
+
+
+def test_decode_onnx_end2end_skips_nonfinite_rows():
+    raw = np.array(
+        [
+            [10.0, 10.0, 40.0, 40.0, float("nan"), 0.0],
+            [10.0, 10.0, 40.0, 40.0, 0.9, float("nan")],
+            [float("inf"), 10.0, 40.0, 40.0, 0.9, 1.0],
+            [12.0, 14.0, 42.0, 44.0, 0.85, 2.0],
+        ],
+        dtype=np.float32,
+    )
+    dets = decode_onnx_tile_outputs(raw, confidence=0.5, output_layout="end2end_xyxy_score_cls")
+    assert len(dets) == 1
+    assert dets[0][1] == 2
+    assert dets[0][2] == pytest.approx(0.85, abs=1e-5)
