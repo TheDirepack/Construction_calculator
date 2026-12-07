@@ -1136,13 +1136,30 @@ class BlueprintSSLLoss(nn.Module):
     """
 
     def __init__(self, mask_weight: float = 2.5, ink_weight: float = 2.0, edge_weight: float = 0.5,
-                 *, min_ink_fraction: float = 5e-4, tensor_stats: bool = False) -> None:
+                 *, min_ink_fraction: float = 5e-4, tensor_stats: bool = False,
+                 ink_margin: float = 0.05, min_ink_lum: float = 0.45,
+                 max_ink_lum: float = 0.92) -> None:
         super().__init__()
         if mask_weight < 0 or ink_weight <= 0 or edge_weight < 0:
             raise ValueError("SSL loss weights must be nonnegative (ink_weight > 0)")
         if not 0.0 <= min_ink_fraction <= 0.25:
             raise ValueError("min_ink_fraction must be in [0, 0.25]")
         self.mask_weight = float(mask_weight)
+        # Ink threshold, relative to each crop's own paper level rather than an
+        # absolute luminance. An absolute 0.80 both misses faint cyan/gray CAD
+        # strokes (which sit at 0.80-0.85) and calls a whole tinted sheet (paper
+        # darkened to ~0.70 by mutate_linework) "ink", collapsing the balance to
+        # a plain L1. Paper level is the crop's 90th-percentile luminance, so it
+        # follows the scan and the tint; the margin then keeps only pixels
+        # clearly darker than paper. The clamps bound the pathological cases
+        # (a nearly all-dark crop).
+        self.ink_margin = float(ink_margin)
+        self.min_ink_lum = float(min_ink_lum)
+        self.max_ink_lum = float(max_ink_lum)
+        if not 0.0 < self.ink_margin < 1.0:
+            raise ValueError("ink_margin must be in (0, 1)")
+        if not 0.0 < self.min_ink_lum <= self.max_ink_lum < 1.0:
+            raise ValueError("require 0 < min_ink_lum <= max_ink_lum < 1")
         # A handful of stray dark pixels (specks, sensor noise, a dust fleck on
         # a scanned blank margin) must not be able to claim the ink_weight
         # share of an entire crop. Below this fraction of the crop the ink
@@ -1165,6 +1182,18 @@ class BlueprintSSLLoss(nn.Module):
         gy = F.conv2d(gray, self.ky, padding=1)
         return gx, gy
 
+    def _ink_mask(self, lum: torch.Tensor) -> torch.Tensor:
+        """Paper-relative ink mask: pixels clearly darker than this crop's own
+        paper level (its 90th-percentile luminance).
+
+        An absolute luminance threshold both misses faint cyan/gray CAD strokes
+        and calls a whole tinted sheet ink; the per-crop paper level follows the
+        scan and the tint instead. The clamps bound a nearly all-dark crop.
+        """
+        paper = torch.quantile(lum.flatten(1), 0.90, dim=1).view(-1, 1, 1, 1).detach()
+        threshold = (paper - self.ink_margin).clamp(self.min_ink_lum, self.max_ink_lum)
+        return (lum < threshold).to(dtype=lum.dtype)
+
     def forward(
         self,
         pred: torch.Tensor,
@@ -1175,7 +1204,7 @@ class BlueprintSSLLoss(nn.Module):
         # the few real symbol strokes. Keep channel-sum error to preserve the
         # previous L1 scale relative to the Sobel edge term.
         lum = target.mean(dim=1, keepdim=True)
-        ink = (lum < 0.80).float()
+        ink = self._ink_mask(lum)
         weights = 1.0 + self.mask_weight * mask
 
         pixel_l1 = (pred - target).abs().sum(dim=1, keepdim=True)
@@ -1194,11 +1223,25 @@ class BlueprintSSLLoss(nn.Module):
         # A genuinely all-white or all-ink crop must not lose loss scale.
         balanced_l1 = torch.where(ink_den == 0, paper_l1, balanced_l1)
         balanced_l1 = torch.where(paper_den == 0, ink_l1, balanced_l1)
-        weighted_l1 = balanced_l1.mean()
+        # Per-sample (not per-batch) normalisation above keeps each crop's
+        # ink/paper balance intact, but it also cancels mask_weight ACROSS
+        # samples: a fully masked MIM crop and a clean one then contribute the
+        # same weight to the batch average, so the task's whole premise (restore
+        # the masked region) is diluted by whatever clean view shares the batch.
+        # Weight each sample's contribution by how much of it is masked.
+        contribution = 1.0 + self.mask_weight * mask.mean(dim=axes)
+        weighted_l1 = (balanced_l1 * contribution).sum() / contribution.sum().clamp_min(1e-6)
 
         px, py = self._edges(pred)
         tx, ty = self._edges(target)
-        edge_l1 = ((px - tx).abs() + (py - ty).abs()).mean()
+        # The edge term used to be a plain mean over every pixel, i.e. ~95%
+        # flat paper, so neither the MIM mask nor the ink weighting touched it.
+        # Weight it by the same mask and ink emphasis and normalise over that
+        # support, which keeps it a mean (same scale) concentrated on strokes.
+        edge_err = (px - tx).abs() + (py - ty).abs()
+        edge_mass = weights * (1.0 + ink)
+        edge_l1 = (edge_err * edge_mass).sum(dim=axes) / edge_mass.sum(dim=axes).clamp_min(1.0)
+        edge_l1 = edge_l1.mean()
 
         loss = weighted_l1 + self.edge_weight * edge_l1
         metrics = (loss.detach(), weighted_l1.detach(), edge_l1.detach())

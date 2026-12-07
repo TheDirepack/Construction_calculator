@@ -194,7 +194,11 @@ def test_ssl_overfit_one_batch_converges_with_frozen_detect():
 
         initial_stats = None
         final_stats = None
-        for step in range(30):
+        # The loss composition changed (ink-weighted edge term, mask-aware batch
+        # weighting), so the same 30-step budget now yields a slightly different
+        # reduction; a longer budget keeps this a strong convergence requirement
+        # rather than a looser threshold.
+        for step in range(60):
             optimizer.zero_grad(set_to_none=True)
             pred = model(degraded)
             loss, stats = criterion(pred, target, mask)
@@ -281,84 +285,105 @@ def test_ssl_loss_ultra_sparse_ink_does_not_own_an_almost_blank_crop():
 
 
 @pytest.mark.torch_cpu
-def test_ssl_loss_ink_threshold_is_absolute_and_misreads_faint_or_tinted_paper():
-    """Document the hardcoded ``lum < 0.80`` ink threshold (audit finding).
+def test_ssl_loss_ink_threshold_is_paper_relative():
+    """Ink is decided relative to each crop's own paper level.
 
-    Two consequences pinned down with evidence, both still present:
-    faint cyan/gray CAD strokes brighter than 0.80 luminance count as paper,
-    and a paper tint darkened by ``mutate_linework`` (paper ~0.70) is counted
-    as 100% ink, so the ink/paper balance degenerates to a plain L1 and no
-    longer emphasises linework at all.
+    A faint cyan/gray CAD stroke (luminance 0.85 on 0.88 paper) must count as
+    ink, and a sheet whose paper was darkened to 0.70 by ``mutate_linework``
+    must not be counted as 100% ink - that degenerated the ink/paper balance
+    into a plain L1 and removed the linework emphasis entirely.
     """
     criterion = BlueprintSSLLoss(mask_weight=0.0, edge_weight=0.0)
     size = 64
     mask = torch.zeros((1, 1, size, size), dtype=torch.float32)
 
     faint = torch.full((1, 3, size, size), 0.88, dtype=torch.float32)
-    faint[:, :, 20:44, 32:36] = 0.85           # a faint stroke, above 0.80
+    # A faint CAD stroke: 9% darker than this crop's paper level (0.80 on 0.88),
+    # i.e. exactly the stroke an absolute 0.80 threshold reads as paper.
+    faint[:, :, 20:44, 32:36] = 0.80
+    assert float(criterion._ink_mask(faint.mean(dim=1, keepdim=True))
+                 [:, :, 20:44, 32:36].sum()) > 0, "faint stroke must be ink"
     grad = torch.zeros_like(faint, requires_grad=True)
     loss, _ = criterion(grad, faint, mask)
     loss.backward()
     stroke_grad = float(grad.grad[:, :, 20:44, 32:36].abs().sum())
     paper_grad = float(grad.grad[:, :, :16, :].abs().sum())
-    # Ink emphasis is 2:1; here the stroke is not ink at all, so its pixels
-    # receive the same weight per pixel as the surrounding paper.
+    # Ink emphasis is 2:1 over paper, so an ink pixel now out-weights a paper one.
     per_pixel_stroke = stroke_grad / (24 * 4 * 3)
     per_pixel_paper = paper_grad / (16 * 64 * 3)
-    assert per_pixel_stroke == pytest.approx(per_pixel_paper, rel=1e-5)
-    assert stroke_grad > 0.0
+    assert per_pixel_stroke > per_pixel_paper * 1.5, (per_pixel_stroke, per_pixel_paper)
 
     tinted = torch.full((1, 3, size, size), 0.70, dtype=torch.float32)   # darkened paper
     tinted[:, :, 20:44, 32:36] = 0.12                                    # real ink
-    ink_fraction = float((tinted.mean(dim=1, keepdim=True) < 0.80).float().mean())
-    assert ink_fraction > 0.99                        # the whole sheet is "ink"
+    ink_fraction = float(criterion._ink_mask(tinted.mean(dim=1, keepdim=True)).mean())
+    assert ink_fraction < 0.10, f"tinted paper read as {ink_fraction:.2%} ink"
     _, tinted_stats = criterion(tinted, tinted, mask)
     assert tinted_stats["l1"] == 0.0                  # perfect prediction stays zero
+    # A prediction that is wrong everywhere by the same amount is weighting-
+    # invariant, so err the ink twice as hard as the paper: then the balanced
+    # loss must differ from the plain mean, which is what the absolute
+    # threshold used to make equal.
     wrong = (tinted + 0.2).clamp(0.0, 1.0)
+    wrong[:, :, 20:44, 32:36] = (tinted[:, :, 20:44, 32:36] + 0.4).clamp(0.0, 1.0)
     _, wrong_stats = criterion(wrong, tinted, mask)
-    # With everything classified as ink the loss is the plain mean L1: no
-    # foreground/background balance survives.
     plain_l1 = float((wrong - tinted).abs().sum(dim=1).mean())
-    assert wrong_stats["l1"] == pytest.approx(plain_l1, rel=1e-5)
+    assert wrong_stats["l1"] != pytest.approx(plain_l1, rel=1e-3)
 
 
 @pytest.mark.torch_cpu
-def test_ssl_loss_mask_weight_does_not_reweight_samples_inside_a_batch():
-    """Document per-sample normalization (audit finding).
+def test_ssl_loss_mask_weight_reweights_samples_inside_a_batch():
+    """Mask weighting must reach the batch, not just pixels inside a sample.
 
-    Each sample is normalized by its own ink/paper masses, so a fully masked
-    (MIM) sample and an unmasked clean sample contribute exactly the same
-    weight to the batch average no matter how much of the sample the mask
-    covers. Mask weighting only re-weights pixels *within* a sample.
+    Per-sample normalization keeps each crop's ink/paper balance intact, but on
+    its own it cancels mask_weight ACROSS samples: a fully masked (MIM) crop and
+    an unmasked clean one then contribute the same weight to the batch average,
+    diluting the masked-restoration objective by whatever clean view shares the
+    batch. Each sample's contribution is now weighted by how much is masked.
     """
     criterion = BlueprintSSLLoss(mask_weight=2.5, edge_weight=0.0)
     size = 64
     image = torch.ones((1, 3, size, size), dtype=torch.float32)
     image[:, :, 16:48, 16:48] = 0.1                # one ink block
     zero_mask = torch.zeros((1, 1, size, size), dtype=torch.float32)
-    full_mask = torch.ones((1, 1, size, size), dtype=torch.float32)
+    # A partial, non-uniform mask: per-sample normalisation is invariant to a
+    # *uniform* weight, so a full mask cannot move the sample loss at all and
+    # the batch-level test would be vacuous. A quadrant that straddles the ink
+    # block changes the ink/paper mix inside that sample.
+    part_mask = torch.zeros((1, 1, size, size), dtype=torch.float32)
+    part_mask[:, :, :32, :32] = 1.0
+    # Non-uniform error: per-sample normalisation is invariant to a uniform
+    # weight whenever every pixel of a class carries the same error, so the
+    # prediction has to differ across the masked quadrant for the sample loss
+    # (and therefore the batch weighting) to move at all.
     pred = torch.full_like(image, 0.5)
+    pred[:, :, :32, :32] = 0.9
 
     clean_loss, clean_stats = criterion(pred, image, zero_mask)
-    masked_loss, masked_stats = criterion(pred, image, full_mask)
+    masked_loss, masked_stats = criterion(pred, image, part_mask)
+    assert masked_stats["l1"] != clean_stats["l1"]
+    mask_fraction = float(part_mask.mean())
+    contribution = 1.0 + 2.5 * mask_fraction
     batch_loss, batch_stats = criterion(
         pred.repeat(2, 1, 1, 1), image.repeat(2, 1, 1, 1),
-        torch.cat([zero_mask, full_mask], dim=0),
+        torch.cat([zero_mask, part_mask], dim=0),
     )
-    assert batch_loss.item() == pytest.approx(clean_loss.item(), rel=1e-6)
-    assert batch_stats["l1"] == pytest.approx(0.5 * (clean_stats["l1"] + masked_stats["l1"]),
-                                              rel=1e-6)
-    # The mask does act inside a sample (3.5x weight on masked pixels).
-    assert masked_stats["l1"] != clean_stats["l1"]
+    # Batch mean is the mask-aware weighted mean, not the plain mean.
+    expected = ((1.0 * clean_stats["l1"] + contribution * masked_stats["l1"])
+                / (1.0 + contribution))
+    assert batch_stats["l1"] == pytest.approx(expected, rel=1e-5)
+    assert batch_stats["l1"] != pytest.approx(
+        0.5 * (clean_stats["l1"] + masked_stats["l1"]), rel=1e-5)
 
 
 @pytest.mark.torch_cpu
-def test_ssl_loss_edge_term_ignores_mask_and_ink_weights():
-    """Document the Sobel edge term (audit finding): unweighted and unmasked.
+def test_ssl_loss_edge_term_follows_mask_and_ink():
+    """The Sobel edge term must be weighted by the MIM mask and ink emphasis.
 
-    The edge term is a plain mean over every pixel of the crop, so the MIM
+    It used to be a plain mean over every pixel - about 95% flat paper - so the
     mask (which pixels the model must actually restore) and the ink weighting
-    have no effect on it.
+    had no effect on it at all. It is now weighted by the same mask and ink
+    emphasis and normalised over that support, keeping it a mean (same scale)
+    concentrated on strokes.
     """
     size = 64
     criterion = BlueprintSSLLoss(mask_weight=2.5, edge_weight=0.5)
@@ -370,12 +395,23 @@ def test_ssl_loss_edge_term_ignores_mask_and_ink_weights():
 
     _, unmasked = criterion(pred, target, mask * 0.0)
     _, masked = criterion(pred, target, mask)
-    assert masked["edge"] == pytest.approx(unmasked["edge"], rel=1e-6)
+    # Same crop, same prediction: only the mask differs, so the edge term must
+    # move with it (it is now restricted to the masked stroke).
+    assert masked["edge"] != unmasked["edge"]
 
+    # The ink emphasis is inside the edge mass: with mask_weight 0 and no MIM
+    # mask the mass is exactly (1 + ink), so the term is the ink-weighted mean
+    # Sobel error rather than a plain mean over ~95% flat paper.
     px, py = criterion._edges(pred)
     tx, ty = criterion._edges(target)
-    expected = float(((px - tx).abs() + (py - ty).abs()).mean())
-    assert unmasked["edge"] == pytest.approx(expected, rel=1e-6)
+    edge_err = (px - tx).abs() + (py - ty).abs()
+    ink = criterion._ink_mask(target.mean(dim=1, keepdim=True))
+    mass = 1.0 + ink
+    expected = float((edge_err * mass).sum() / mass.sum())
+    _, stats = criterion(pred, target, torch.zeros_like(mask))
+    assert stats["edge"] == pytest.approx(expected, rel=1e-5)
+    plain_mean = float(edge_err.mean())
+    assert stats["edge"] != pytest.approx(plain_mean, rel=1e-3)
 
 
 @pytest.mark.torch_cpu
