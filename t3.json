@@ -1,0 +1,11 @@
+{
+  "scripts": [
+    {
+      "name": "Sync agent library",
+      "command": "aglib sync --project",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    }
+  ]
+}
