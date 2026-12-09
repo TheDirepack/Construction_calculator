@@ -1,21 +1,15 @@
 {
-  "schema": 2,
+  "schema": 3,
   "slug": "construction-calculator",
-  "library": "~/.agents/library",
-  "categories": [
-    "infra-devops",
-    "testing"
-  ],
   "skills": {
-    "test-driven-development": {
-      "added": "2026-12-08T23:32:47Z",
-      "version": 1,
-      "category": "testing"
-    },
-    "run-app": {
-      "added": "2026-12-08T23:32:47Z",
-      "version": 1,
-      "category": "infra-devops"
-    }
+    "categories": [
+      "infra-devops",
+      "testing"
+    ],
+    "include": []
+  },
+  "agents": {
+    "categories": [],
+    "include": []
   }
 }

@@ -1,1 +1,0 @@
-/home/max/.agents/library/projects/construction-calculator/AGENTS.md
