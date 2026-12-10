@@ -54,21 +54,6 @@ TRAIN_PDFS=$(find "$DATA/1_blueprints" -maxdepth 1 -type f -iname '*.pdf' | wc -
 EVAL_PDFS=$(find "$DATA/1_blueprints/evaluation" -maxdepth 1 -type f -iname '*.pdf' 2>/dev/null | wc -l)
 echo "training PDFs: $TRAIN_PDFS   evaluation PDFs (never used here): $EVAL_PDFS"
 
-echo "=== INCREMENTAL NON-PDF BLUEPRINT SOURCE INGEST ==="
-"$PY" scripts_build_page_pool.py "$DATA" "$WORK/pool" \
-  --roles class_maps/page_roles.json --workers 5 --skip-pdfs --max-mp "$SSL_MAX_MP"
-"$PY" scripts_curate_pool.py "$WORK/pool"
-
-echo "=== TRAIN-SPLIT CAD/DRAWING LAYOUT BACKGROUNDS ==="
-LAYOUT_DIR="$WORK/pool/background_layouts"
-if [[ -d "$DATA/5_datasets" ]]; then
-  # Renderer skips existing pages by ID. Rerunning also completes a partially
-  # rendered dataset after a crash (existence of one JSON is not completion).
-  mkdir -p "$LAYOUT_DIR"
-  "$PY" adapters/render_layouts.py "$DATA/5_datasets" "$LAYOUT_DIR" \
-    --train-only --limit 1500 --seed 11
-fi
-
 # Reuse only known FloorPlanCAD training rasters. Do not infer a train/test
 # split from an unverified arbitrary FloorPlanCAD folder.
 FPCAD_ARGS=()
@@ -79,19 +64,42 @@ else
   echo "No verified FloorPlanCAD train directory; skipping optional FloorPlanCAD bucket"
 fi
 
-echo "=== BUILD DEVICE-POSITIVE CROP REFERENCES (NOT EXHAUSTIVE LABELS) ==="
-# Refresh on every new run. The previous .complete marker could silently
-# freeze the positive-crop pool even after more devices had been annotated.
-# Existing import output is regenerated; source PDFs/DEVICES.json are unchanged.
-# Rebuilt from scratch: a PDF moved to evaluation/ must not leave crops behind.
-rm -rf "$LABELS"
-"$PY" adapters/import_standardized_devices.py "$DATA" "$LABELS" --dpi 200
+# A resume must see exactly the data its run started with (the checkpoint's
+# fingerprint is checked), so it skips every data refresh. Refreshing is not
+# neutral even with unchanged sources: a dwg2dxf upgrade alone harvested new
+# symbols and would have made the checkpoint unusable.
+if [[ "${SSL_RESUME:-0}" == "1" ]]; then
+  echo "=== RESUME: REUSING THE RUN'S PREPARED DATA ==="
+else
+  echo "=== INCREMENTAL NON-PDF BLUEPRINT SOURCE INGEST ==="
+  "$PY" scripts_build_page_pool.py "$DATA" "$WORK/pool" \
+    --roles class_maps/page_roles.json --workers 5 --skip-pdfs --max-mp "$SSL_MAX_MP"
+  "$PY" scripts_curate_pool.py "$WORK/pool"
 
-echo "=== SYMBOL DRAWINGS FROM CAD BLOCK LIBRARIES (INCREMENTAL) ==="
-# Every block / single-symbol file / symbol sheet in 2_component_libraries;
-# sources harvested before are skipped, so this is quick after the first run.
-"$PY" scripts_harvest_symbols.py --sources "$DATA/2_component_libraries" --out "$HARVESTED" \
-  harvest --workers "${SSL_HARVEST_WORKERS:-8}"
+  echo "=== TRAIN-SPLIT CAD/DRAWING LAYOUT BACKGROUNDS ==="
+  LAYOUT_DIR="$WORK/pool/background_layouts"
+  if [[ -d "$DATA/5_datasets" ]]; then
+    # Renderer skips existing pages by ID. Rerunning also completes a partially
+    # rendered dataset after a crash (existence of one JSON is not completion).
+    mkdir -p "$LAYOUT_DIR"
+    "$PY" adapters/render_layouts.py "$DATA/5_datasets" "$LAYOUT_DIR" \
+      --train-only --limit 1500 --seed 11
+  fi
+
+  echo "=== BUILD DEVICE-POSITIVE CROP REFERENCES (NOT EXHAUSTIVE LABELS) ==="
+  # Refresh on every new run. The previous .complete marker could silently
+  # freeze the positive-crop pool even after more devices had been annotated.
+  # Existing import output is regenerated; source PDFs/DEVICES.json are unchanged.
+  # Rebuilt from scratch: a PDF moved to evaluation/ must not leave crops behind.
+  rm -rf "$LABELS"
+  "$PY" adapters/import_standardized_devices.py "$DATA" "$LABELS" --dpi 200
+
+  echo "=== SYMBOL DRAWINGS FROM CAD BLOCK LIBRARIES (INCREMENTAL) ==="
+  # Every block / single-symbol file / symbol sheet in 2_component_libraries;
+  # sources harvested before are skipped, so this is quick after the first run.
+  "$PY" scripts_harvest_symbols.py --sources "$DATA/2_component_libraries" --out "$HARVESTED" \
+    harvest --workers "${SSL_HARVEST_WORKERS:-8}"
+fi
 
 LIBRARY_ARGS=()
 for lib in "$LEGEND_CROPS" "$HARVESTED"; do
