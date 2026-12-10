@@ -1146,12 +1146,12 @@ def test_ssl_accumulated_update_rejects_nonfinite_and_incomplete_batches():
 
 
 @pytest.mark.torch_cpu
-def test_ssl_dataloaders_keep_worker_caches_and_diverse_batches(tmp_path):
-    """Loader wiring: persistent workers, no shuffling, microbatch batches.
+def test_ssl_dataloaders_recycle_workers_and_keep_diverse_batches(tmp_path):
+    """Loader wiring: workers recycled per epoch, no shuffling, microbatch batches.
 
-    Audit findings: ``persistent_workers=False`` threw away every worker's
-    raster/crop cache at each epoch boundary, and ``shuffle=False`` combined
-    with contiguous bursts gave BatchNorm one drawing per forward pass.
+    Persistent workers grew without bound and the kernel OOM-killed
+    pretrain_v9 in epoch 5; ``shuffle=False`` combined with contiguous bursts
+    once gave BatchNorm one drawing per forward pass.
     """
     from torch.utils.data import DataLoader, SequentialSampler
 
@@ -1172,7 +1172,7 @@ def test_ssl_dataloaders_keep_worker_caches_and_diverse_batches(tmp_path):
     assert isinstance(val_loader.sampler, SequentialSampler)
     assert train_loader.drop_last is True and val_loader.drop_last is False
     assert train_loader.num_workers == 2 and val_loader.num_workers == 2
-    assert train_loader.persistent_workers is True and val_loader.persistent_workers is True
+    assert train_loader.persistent_workers is False and val_loader.persistent_workers is False
     assert train_loader.pin_memory is False
 
     # Every physical batch is made of distinct source crops (the BatchNorm

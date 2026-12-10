@@ -885,17 +885,19 @@ def build_ssl_dataloaders(train_ds, val_ds, args: argparse.Namespace, microbatch
     whole epoch. Batch diversity comes from ``batch_interleave`` on the
     dataset instead, which spreads one burst's views across the epoch while
     keeping every physical batch made of distinct source crops.
-    ``persistent_workers`` keeps the worker-local raster/crop caches alive
-    across epochs instead of re-reading every source image each epoch.
+    Workers are recycled every epoch on purpose. Their caches are small
+    (~120 MB) and each epoch plans new sources, while native PDF/image memory
+    keeps growing in a long-lived worker: with ``persistent_workers`` one
+    validation worker reached ~4.6 GB by epoch 5 and the kernel OOM-killed the
+    run on the 7.7 GB training machine (pretrain_v9, 2026-12-07).
     """
     workers = int(getattr(args, "workers", 0))
-    persistent = workers > 0
     common = {
         "batch_size": microbatch,
         "shuffle": False,
         "pin_memory": torch.cuda.is_available() and bool(getattr(args, "pin_memory", True)),
         "worker_init_fn": _worker_init,
-        "persistent_workers": persistent,
+        "persistent_workers": False,
     }
     train_loader = DataLoader(train_ds, num_workers=workers, drop_last=True, **common)
     val_loader = (
@@ -1162,6 +1164,10 @@ def train(args: argparse.Namespace) -> None:
                     f'vram_allocated={vram_mb:.0f}MB vram_reserved={reserved_mb:.0f}MB',
                     flush=True,
                 )
+
+        # Exits the training workers now; otherwise they stay resident next to
+        # the validation workers until the next epoch rebinds the iterator.
+        del loader_iter
 
         epoch_lr = optimizer.param_groups[0]['lr']
         scheduler.step()
