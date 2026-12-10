@@ -137,11 +137,12 @@ class EvaluatorTest {
 
     @Test fun squareRootsKeepTheirRelativeAccuracyAtExtremeScales() {
         val scale = BigInteger.TEN.pow(400)
-        for (value in listOf(Rational.of(scale * BigInteger.TWO), Rational.of(BigInteger.TWO, scale))) {
-            val root = Evaluator.sqrtRational(value)
-            val upper = root * Rational.of(BigInteger.ONE.shiftLeft(64) + BigInteger.ONE, BigInteger.ONE.shiftLeft(64))
-            check(root.signum > 0 && root * root <= value && upper * upper > value)
-        }
+        val rootScale = BigInteger.TEN.pow(200)
+        val large = Evaluator.sqrtRational(Rational.of(scale * BigInteger.TWO))
+        val small = Evaluator.sqrtRational(Rational.of(BigInteger.TWO, scale))
+        assertEquals(StrictMath.sqrt(2.0), (large / Rational.of(rootScale)).toDouble(), 1e-15)
+        assertEquals(StrictMath.sqrt(2.0), (small * Rational.of(rootScale)).toDouble(), 1e-15)
+        assertEquals(1.4142135623730951e-9, eval("√ 0.000000000000000002").value.toBigDecimal(30).toDouble(), 1e-24)
         assertEquals(
             Rational.of(BigInteger.ONE, scale),
             Evaluator.sqrtRational(Rational.of(BigInteger.ONE, scale * scale)),

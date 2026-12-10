@@ -126,7 +126,7 @@ object Evaluator {
 
     fun applySqrt(q: Quantity): Quantity = Quantities.Root(q.toVerified()).toQuantity()
 
-    /** Exact for rational squares, otherwise a bounded approximation. */
+    /** Exact for rational squares, otherwise an approximation using the Java math library. */
     internal fun sqrtRational(value: Rational): Rational {
         require(value.signum >= 0)
         return Rational.fromVerified(Roots.Sqrt(value.fraction))

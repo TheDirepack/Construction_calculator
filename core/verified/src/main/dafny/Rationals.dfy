@@ -20,6 +20,15 @@ module Rationals {
 
   type Rational = f: Fraction | f.Valid() witness Fraction(0, 1)
 
+  function Whole(n: int): (r: Rational)
+    ensures r.num == n && r.den == 1
+    ensures r.Value() == n as real
+  {
+    assert Abs(n) % 1 == 0;
+    assert Gcd(Abs(n), 1) == 1;
+    Fraction(n, 1)
+  }
+
   /** n/d in lowest terms. */
   function Of(n: int, d: int): (r: Rational)
     requires d != 0

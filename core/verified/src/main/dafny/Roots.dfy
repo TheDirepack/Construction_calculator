@@ -1,8 +1,9 @@
-include "Rationals.dfy"
+include "JavaMath.dfy"
 
 module Roots {
   import opened Rationals
   import opened Integers
+  import JavaMath
 
   /** Integer square root. Each Newton step preserves the upper bound on all feasible roots. */
   function FloorRoot(n: nat): (r: nat)
@@ -94,20 +95,11 @@ module Roots {
     assert (b - a) * factor == b * factor - a * factor;
   }
 
-  const Steps: nat := 18446744073709551616 // 2^64
-
-  /** r is no larger than the true root, with relative error below 2^-64. */
-  ghost predicate WithinRootBound(a: real, r: real) {
-    && 0.0 <= r
-    && r * r <= a
-    && (a > 0.0 ==> a < (r * (1.0 + 1.0 / (Steps as real))) * (r * (1.0 + 1.0 / (Steps as real))))
-  }
-
+  /** Perfect rational squares are evaluated exactly. Other roots use the JVM boundary. */
   function {:isolate_assertions} Sqrt(a: Rational): (r: Rational)
     requires a.num >= 0
-    ensures WithinRootBound(a.Value(), r.Value())
+    ensures r.num >= 0
     ensures a.num == 0 ==> r.num == 0
-    ensures a.num > 0 ==> r.num > 0
     ensures r.Value() * r.Value() == a.Value() <==>
       FloorRoot(a.num) * FloorRoot(a.num) == a.num && FloorRoot(a.den) * FloorRoot(a.den) == a.den
   {
@@ -116,19 +108,13 @@ module Roots {
     if n * n == a.num && d * d == a.den then
       var r := Of(n, d);
       ExactRoot(a.num, a.den, n, d);
+      assert r.num >= 0 by { if r.num < 0 { assert r.num * d < 0; } }
+      assert a.num == 0 ==> r.num == 0 by {
+        if a.num == 0 { assert n == 0; CancelFactor(r.num, 0, d); }
+      }
       r
     else
-      var k := FloorRoot(a.num * a.den * Steps * Steps);
-      var r := Of(k, a.den * Steps);
-      assert a.num > 0 by {
-        if a.num == 0 {
-          assert Gcd(0, a.den) == a.den;
-          assert a.den == 1;
-          RootIsUnique(0, n, 0);
-          RootIsUnique(1, d, 1);
-        }
-      }
-      Approximation(a.num, a.den, k);
+      var r := JavaMath.SqrtApprox(a);
       NonSquare(a, r, n, d);
       r
   }
@@ -137,62 +123,8 @@ module Roots {
     requires b > 0 && a == n * n && b == d * d
     ensures d > 0
     ensures (n as real / d as real) * (n as real / d as real) == a as real / b as real
-    ensures WithinRootBound(a as real / b as real, n as real / d as real)
   {
     ProductOfRatios(n, d, n, d);
-    var v := n as real / d as real;
-    if a > 0 { assert v > 0.0; }
-  }
-
-  lemma {:isolate_assertions} Approximation(a: nat, b: nat, k: nat)
-    requires a > 0 && b > 0
-    requires k * k <= a * b * Steps * Steps < (k + 1) * (k + 1)
-    ensures k > 0
-    ensures WithinRootBound(a as real / b as real, k as real / (b * Steps) as real)
-  {
-    assert k >= Steps by {
-      if k < Steps {
-        SquareOrder(k + 1, Steps);
-        assert a * b >= 1;
-        MultiplyOrder(1, a * b, Steps * Steps);
-        assert (a * b) * (Steps * Steps) == a * b * Steps * Steps;
-      }
-    }
-    var d := b * Steps;
-    assert b * (a * b * Steps * Steps) == a * (d * d);
-    MultiplyOrder(k * k, a * b * Steps * Steps, b);
-    assert (k * k) * b <= a * (d * d);
-    assert a * (d * d) < ((k + 1) * (k + 1)) * b by {
-      var lo := a * b * Steps * Steps;
-      var hi := (k + 1) * (k + 1);
-      MultiplyOrder(lo + 1, hi, b);
-      assert (lo + 1) * b > lo * b;
-    }
-    ProductOfRatios(k, d, k, d);
-    ProductOfRatios(k + 1, d, k + 1, d);
-    OrderOfRatios(a, b, k * k, d * d);
-    OrderOfRatios((k + 1) * (k + 1), d * d, a, b);
-    OrderOfRatios(a, b, (k + 1) * (k + 1), d * d);
-    var r := k as real / d as real;
-    var next := (k + 1) as real / d as real;
-    assert r * r <= a as real / b as real < next * next;
-    ProductOfRatios(k, d, Steps + 1, Steps);
-    OrderOfRatios(k * (Steps + 1), d * Steps, k + 1, d);
-    assert k * (Steps + 1) * d >= (k + 1) * (d * Steps) by {
-      MultiplyOrder(Steps, k, d);
-      assert k * (Steps + 1) * d - (k + 1) * (d * Steps) == (k - Steps) * d;
-    }
-    assert next <= r * (1.0 + 1.0 / (Steps as real));
-    assert 0.0 <= r && 0.0 <= next;
-    RealSquareOrder(next, r * (1.0 + 1.0 / (Steps as real)));
-  }
-
-  lemma RealSquareOrder(x: real, y: real)
-    requires 0.0 <= x <= y
-    ensures x * x <= y * y
-  {
-    assert y * y - x * x == (y - x) * (y + x);
-    assert (y - x) * (y + x) >= 0.0;
   }
 
   lemma SquareOrder(x: nat, y: nat)

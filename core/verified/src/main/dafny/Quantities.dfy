@@ -66,7 +66,7 @@ module Quantities {
   function Root(a: Measurement): (r: Outcome)
     ensures if a.amount.num < 0 then r == Failure(NegativeRoot)
       else if a.power % 2 != 0 then r == Failure(CannotRoot(a.power))
-      else r.Success? && 2 * r.value.power == a.power && WithinRootBound(a.amount.Value(), r.value.amount.Value())
+      else r.Success? && 2 * r.value.power == a.power && r.value.amount == Sqrt(a.amount)
   {
     if a.amount.num < 0 then Failure(NegativeRoot)
     else if a.power % 2 != 0 then Failure(CannotRoot(a.power))

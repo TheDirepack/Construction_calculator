@@ -95,4 +95,12 @@ class SpacingTest {
         assertNull(Spacing.equalSpaces(totalSpan = ft(8), spaces = 0))
         assertNull(Spacing.bySpacing(totalSpan = Quantity.number(Rational.of(96)), onCenter = inch(16)))
     }
+
+    @Test
+    fun centeredMarkAllowsAZeroUsableSpan() {
+        val layout = Spacing.equalCount(inch(10), 1, inch(3), inch(7))
+        assertEquals(listOf(inch(3)), layout?.marks)
+        assertEquals(inch(0), layout?.usableSpan)
+        assertNull(Spacing.equalSpaces(inch(10), 1, inch(3), inch(7)))
+    }
 }
