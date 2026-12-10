@@ -9,7 +9,7 @@ discarded. Detections come back as pending proposals, never as verified labels.
 
 The model runs in a persistent ``sam3-worker`` process (see
 ``ml/symbol-detector/sam3_local/README.md`` for building it) so the weights are
-loaded once.
+loaded once per session of use; it is stopped after a few idle minutes.
 """
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+from blueprint_symbols.idle_release import IdleRelease
 
 CANVAS = 1008                 # SAM 3 input size; fed unscaled so boxes stay exact
 STRIP_MAX = 300               # tallest exemplar strip
@@ -74,6 +76,7 @@ class Sam3Worker:
     def run(self, image_path: str, threshold: float, boxes: list[tuple[float, float, float, float, int]]):
         req = [f"RUN {image_path} {threshold:.3f} {len(boxes)}"]
         req += [f"{b[0]:.2f} {b[1]:.2f} {b[2]:.2f} {b[3]:.2f} {int(b[4])}" for b in boxes]
+        _WORKER_IDLE.touch()
         with self._lock:
             if self._proc.poll() is not None:
                 raise Sam3Unavailable("sam3-worker exited")
@@ -108,8 +111,21 @@ _WORKER: Sam3Worker | None = None
 _WORKER_LOCK = threading.Lock()
 
 
+def _release_worker() -> None:
+    global _WORKER
+    with _WORKER_LOCK:
+        worker, _WORKER = _WORKER, None
+    if worker is not None:
+        with worker._lock:                      # let a request in progress finish first
+            worker.close()
+
+
+_WORKER_IDLE = IdleRelease(_release_worker)
+
+
 def get_worker() -> Sam3Worker:
     global _WORKER
+    _WORKER_IDLE.touch()
     with _WORKER_LOCK:
         if _WORKER is not None and _WORKER._proc.poll() is None:
             return _WORKER
