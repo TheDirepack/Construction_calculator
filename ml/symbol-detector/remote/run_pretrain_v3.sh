@@ -70,8 +70,9 @@ fi
 # fingerprint is checked), so it skips every data refresh. Refreshing is not
 # neutral even with unchanged sources: a dwg2dxf upgrade alone harvested new
 # symbols and would have made the checkpoint unusable.
-if [[ "${SSL_RESUME:-0}" == "1" ]]; then
-  echo "=== RESUME: REUSING THE RUN'S PREPARED DATA ==="
+# SSL_REFRESH=0 skips it for a new run too, to compare runs on the same data.
+if [[ "${SSL_RESUME:-0}" == "1" || "${SSL_REFRESH:-1}" == "0" ]]; then
+  echo "=== REUSING THE PREPARED DATA ==="
 else
   echo "=== INCREMENTAL NON-PDF BLUEPRINT SOURCE INGEST ==="
   "$PY" scripts_build_page_pool.py "$DATA" "$WORK/pool" \
