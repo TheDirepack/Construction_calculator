@@ -561,6 +561,17 @@ FloorPlanCAD's nor ArchCAD's own splits matter here, since the detector is
 evaluated on `1_blueprints/evaluation` only. A run stopped to add data can be
 restarted warm with `SSL_INIT_WEIGHTS=<old run>/last_pretrain.pt`.
 
+**Labelled pages come up more often.** They get 30% of all samples although
+they are under 1% of the PDF pages: the label store's training pages, the
+imported Google Drive labels (`work/drive_labels_*/training`) and the DEVICES
+files. Unreviewed model boxes count, because a box only says where to look; no
+class is taught here. Held-out test pages and evaluation drawings stay out.
+65% of those samples (`--labeled-focus-probability`) show a labelled device,
+and **label boxes cover the crop evenly**: summed over many crops, every part
+of the crop holds about the same amount of device, edges and corners included
+(`PdfCropSampler.sample_device`). If labels are given but none is usable, the
+run stops.
+
 **What each dataset holds, and its flag** (reviewed 2026-11-25; none has
 electrical labels, so none adds detector labels of its own):
 
@@ -601,15 +612,19 @@ and uniform/stratified positions, fresh rotations, and degradations generate
 many distinct views from each available page. Original image/scan
 sources retain a bounded 96 MB LRU cache per worker. Source groups are
 weighted by 45% uniform plus 55% sqrt(page count), allowing longer sets more
-views without overwhelming small projects.
+views without overwhelming small projects. For the training PDFs, half of the
+draws follow plain page count instead, and a project shows every page once
+before any page repeats, across epochs: a 60-epoch run uses all ~76,000 pages.
 
 The remote SSL launcher now **skips full-page PDF rasterization** in the
 generic pool builder; other programs retain its previous behavior. Earlier
 pool PNGs from the same indexed PDF are skipped to prevent double weighting.
-The dataset now deliberately **reuses the same physical source region**
-across multiple independent SSL views (default 4, configurable 1–32).
-Crucially, each PDF view chooses its **own randomized real rendering DPI**
-within 100–400. The four default views use independently randomized DPI
+By default every sample moves on to another page. With
+`--crop-reuse-views` N (2–32) the dataset **reuses the same physical source
+region** for N samples; at 4, the setting up to pretrain_v10, a whole run used
+only 38% of the PDF pages.
+Each PDF view chooses its **own randomized real rendering DPI**
+within 100–400. With four views they use independently randomized DPI
 values from different subranges to cover the full range, centered on the
 same source location in PDF coordinates. On subsequent epochs, each source
 region receives **new random DPI values**, not a permanently fixed set of
@@ -651,7 +666,7 @@ location; it also increases the number of PDF renders per source burst. Preview
 reports unique clean crops, repeated views, bank grid coordinates and cache hits. Any change
 invalidates the run fingerprint.
 
-Verified device-centered raster crops remain available. Existing receptacles,
+Existing receptacles,
 labels and other symbols remain in the original image and are valid **SSL**
 training content. New glyphs are additive and their generated boxes are
 tracked only to protect augmentation and support future review. Existing

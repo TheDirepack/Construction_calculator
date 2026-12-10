@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fresh, blueprint-only SSL pretraining (random initialization, no generic weights).
-# Samples raw/real drawings, verified device-centered crops, and overlays NECA
+# Samples labelled pages (and the areas around their devices, at random positions
+# in the crop) more often than other drawings, and overlays NECA
 # vector symbols, symbols cut from legend sheets and CAD block libraries,
 # crops of verified labels, and procedural CAD-style symbols. Runtime overlay count: uniform 0..16.
 set -euo pipefail
@@ -36,6 +37,7 @@ LEGEND_CROPS="$DATA/2_component_libraries/legend_symbol_crops"
 HARVESTED="$DATA/2_component_libraries/harvested_symbols"
 LABEL_STORE="${BPS_LABELS_DIR:-$DATA/1_blueprints}"   # labels: devices/ beside each PDF
 LABELS="$WORK/ssl_real_device_labels"
+DRIVE_LABELS="$WORK/drive_labels_*/training/*.json"   # scripts_import_drive_reviews.py
 
 export PYTHONPATH="$CODE"
 export PYTHONUNBUFFERED=1
@@ -114,6 +116,7 @@ exec "$PY" scripts_pretrain_ssl.py \
   --work-root "$WORK" \
   "${FPCAD_ARGS[@]}" \
   --labeled-annotations "$LABELS/*.json" \
+  --labeled-annotations "$DRIVE_LABELS" \
   --neca-dir "$NECA" \
   "${LIBRARY_ARGS[@]}" \
   --library-symbol-share "${SSL_LIBRARY_SYMBOL_SHARE:-0.5}" \
@@ -123,7 +126,7 @@ exec "$PY" scripts_pretrain_ssl.py \
   --microbatch "$SSL_MICROBATCH" \
   --epochs "$SSL_EPOCHS" \
   --items-per-epoch "$SSL_ITEMS_PER_EPOCH" \
-  --crop-reuse-views "${SSL_CROP_REUSE_VIEWS:-4}" \
+  --crop-reuse-views "${SSL_CROP_REUSE_VIEWS:-1}" \
   --crop-bank-size "${SSL_CROP_BANK_SIZE:-32}" \
   --fresh-crop-probability "${SSL_FRESH_CROP_PROBABILITY:-0.20}" \
   --val-items "$SSL_VAL_ITEMS" \

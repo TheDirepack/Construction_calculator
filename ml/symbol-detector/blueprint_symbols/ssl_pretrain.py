@@ -648,9 +648,14 @@ class BlueprintSSLDataset(Dataset):
             # Mix per-project uniform coverage with square-root page-count
             # weighting. Hundreds-page construction PDFs get sampled more,
             # without monopolizing the epoch at the expense of short jobs.
-            sizes = np.sqrt(np.array([len(g) for g in groups], np.float64))
+            # ``page_share`` of the draws instead goes to projects by plain
+            # page count, so every page of a long set gets its turn.
+            pages = np.array([len(g) for g in groups], np.float64)
+            sizes = np.sqrt(pages)
+            by_page = float(info.get('page_share', 0.0))
             self.bucket_group_probs[name] = (
-                .45 / len(groups) + .55 * sizes / sizes.sum()
+                by_page * pages / pages.sum()
+                + (1 - by_page) * (.45 / len(groups) + .55 * sizes / sizes.sum())
             )
 
         if not self.bucket_names:
@@ -668,7 +673,38 @@ class BlueprintSSLDataset(Dataset):
         self._source_burst = self.crop_reuse_views
         self._source_plan: np.ndarray | None = None
         self._view_plan: np.ndarray | None = None
+        # Bursts each project got before epoch N, to carry on with its next page.
+        self._visits_epoch = 0
+        self._visits = {n: np.zeros(len(g), np.int64) for n, g in self.bucket_groups.items()}
         self.set_epoch(0)
+
+    def _project_draws(self, epoch: int) -> tuple[np.random.Generator, np.ndarray, np.ndarray]:
+        """The epoch's plan RNG, and the bucket and project of each burst."""
+        rng = np.random.default_rng(
+            np.random.SeedSequence([self.seed, epoch, 0x5A2CE])
+        )
+        bursts = (self.items_per_epoch + self._source_burst - 1) // self._source_burst
+        buckets = rng.choice(len(self.bucket_names), size=bursts, p=self.bucket_probs)
+        projects = np.zeros(bursts, np.int64)
+        for b, name in enumerate(self.bucket_names):
+            mine = buckets == b
+            projects[mine] = rng.choice(len(self.bucket_groups[name]), size=int(mine.sum()),
+                                        p=self.bucket_group_probs[name])
+        return rng, buckets, projects
+
+    def _visits_before(self, epoch: int) -> dict[str, np.ndarray]:
+        """Bursts every project got in epochs 0..epoch-1. Replayed from the
+        seed, so resumed runs and recycled workers agree without saved state."""
+        if epoch < self._visits_epoch:
+            self._visits_epoch = 0
+            for counts in self._visits.values():
+                counts[:] = 0
+        for past in range(self._visits_epoch, epoch):
+            _, buckets, projects = self._project_draws(past)
+            for b, name in enumerate(self.bucket_names):
+                self._visits[name] += np.bincount(projects[buckets == b], minlength=len(self._visits[name]))
+        self._visits_epoch = epoch
+        return self._visits
 
     def _build_source_plan(self, epoch: int) -> tuple[np.ndarray, np.ndarray]:
         """Arrange consecutive *views* of a shared base crop.
@@ -677,7 +713,8 @@ class BlueprintSSLDataset(Dataset):
         a common physical center but independently choose real 100–400 DPI
         rasterization scales. Symbol, rotation, warp, and degradation RNGs
         remain independent; raster scans use exact replayed source pixels.
-        Small stable per-page banks get revisited across epochs; an optional
+        A project shows each of its pages once before any page repeats, across
+        epochs; a repeated page moves to its next spatial slot. An optional
         fresh-site fraction prevents limited-bank spatial overfitting.
 
         Emission order: bursts are handled in blocks of ``batch_interleave``
@@ -687,9 +724,8 @@ class BlueprintSSLDataset(Dataset):
         which is what BatchNorm statistics need, while the views of one burst
         stay close together for the worker-local raster/crop caches.
         """
-        rng = np.random.default_rng(
-            np.random.SeedSequence([self.seed, epoch, 0x5A2CE])
-        )
+        before = self._visits_before(epoch)
+        rng, buckets, projects = self._project_draws(epoch)
         count = self.items_per_epoch
         # columns: bucket, project group, page/image, crop slot
         plan = np.zeros((count, 4), dtype=np.int32)
@@ -697,28 +733,19 @@ class BlueprintSSLDataset(Dataset):
         view_plan = np.zeros((count,), dtype=np.int32)
         cursors: dict[tuple[int, int], int] = {}
         permutations: dict[tuple[int, int], np.ndarray] = {}
-        page_visits: dict[tuple[int, int, int], int] = {}
         bursts: list[tuple[int, int, int, int]] = []
-        for burst in range((count + self._source_burst - 1) // self._source_burst):
-            b = int(rng.choice(len(self.bucket_names), p=self.bucket_probs))
+        for burst, key in enumerate(zip(buckets.tolist(), projects.tolist())):
+            b, g = key
             name = self.bucket_names[b]
-            g = int(rng.choice(len(self.bucket_groups[name]),
-                               p=self.bucket_group_probs[name]))
-            key = (b, g)
             if key not in permutations:
-                entries = len(self.bucket_groups[name][g])
-                permutations[key] = rng.permutation(entries)
-                cursors[key] = int(rng.integers(entries))
+                permutations[key] = np.random.default_rng(
+                    np.random.SeedSequence([self.seed, b, g, 0x9A6E])
+                ).permutation(len(self.bucket_groups[name][g]))
+                cursors[key] = int(before[name][g])
             order = permutations[key]
-            idx = int(order[cursors[key] % len(order)])
+            visit, turn = divmod(cursors[key], len(order))
+            idx = int(order[turn])
             cursors[key] += 1
-            # Each visited page cycles across the full spatial slot bank
-            # without replacement *within this epoch*. Epoch offset changes
-            # the starting slot; long pages do not keep revisiting a handful
-            # of randomly chosen regions while others are never sampled.
-            visit_key = (b, g, idx)
-            visit = page_visits.get(visit_key, 0)
-            page_visits[visit_key] = visit + 1
             if rng.random() < self.fresh_crop_probability:
                 # Fresh view is a new location outside the stable bank.
                 slot = -1 - burst
@@ -727,7 +754,7 @@ class BlueprintSSLDataset(Dataset):
                 start = int.from_bytes(
                     hashlib.sha256(page_id.encode()).digest()[:4], "big"
                 ) % self.crop_bank_size
-                slot = (start + epoch + visit) % self.crop_bank_size
+                slot = (start + visit) % self.crop_bank_size
             bursts.append((b, g, idx, slot))
 
         interleave = self.batch_interleave
@@ -790,9 +817,15 @@ class BlueprintSSLDataset(Dataset):
             if not (isinstance(entry, dict) and "pdf_page_index" in entry):
                 return entry, skipped
             try:
-                duplicate = self._page_hashes.is_duplicate(
-                    entry["source_pdf"], entry["pdf_page_index"],
-                    claim=self._claim_page_ownership,
+                # A labelled page keeps its place even when an unlabelled copy
+                # of the sheet was drawn first; only evaluation copies go.
+                duplicate = (
+                    self._page_hashes.is_evaluation_copy(
+                        entry["source_pdf"], entry["pdf_page_index"])
+                    if "boxes_pt" in entry else
+                    self._page_hashes.is_duplicate(
+                        entry["source_pdf"], entry["pdf_page_index"],
+                        claim=self._claim_page_ownership)
                 )
             except Exception:           # unreadable page or busy cache: never block training
                 duplicate = False
@@ -855,14 +888,20 @@ class BlueprintSSLDataset(Dataset):
                     self._pdf_sampler = PdfCropSampler(
                         thumbnail_cache_dir=self.pdf_thumbnail_cache_dir)
                 try:
-                    clean, pdf_crop_meta = self._pdf_sampler.sample(
-                        entry, self.size, crop_rng, crop_seed=crop_seed,
-                        crop_slot=crop_slot if crop_slot >= 0 else None,
-                        bank_size=self.crop_bank_size if crop_slot >= 0 else None,
-                        dpi_variant=view,
-                        dpi_variants=self.crop_reuse_views,
-                        dpi_epoch=ep,
-                    )
+                    if entry.get("boxes_pt") and rng.random() < self.labeled_focus_probability:
+                        # Drawn from the view's own RNG, not the replayed crop
+                        # bank: the device moves in every view and epoch.
+                        clean, pdf_crop_meta = self._pdf_sampler.sample_device(
+                            entry, self.size, rng)
+                    else:
+                        clean, pdf_crop_meta = self._pdf_sampler.sample(
+                            entry, self.size, crop_rng, crop_seed=crop_seed,
+                            crop_slot=crop_slot if crop_slot >= 0 else None,
+                            bank_size=self.crop_bank_size if crop_slot >= 0 else None,
+                            dpi_variant=view,
+                            dpi_variants=self.crop_reuse_views,
+                            dpi_epoch=ep,
+                        )
                 except (OSError, ValueError, IndexError, RuntimeError):
                     continue
                 break

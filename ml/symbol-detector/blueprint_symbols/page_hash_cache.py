@@ -112,6 +112,12 @@ class PageHashCache:
                 claimed += 1
         return claimed
 
+    def is_evaluation_copy(self, pdf: str | Path, page: int) -> bool:
+        """Whether an evaluation drawing has a page with the same content."""
+        row = self._db().execute("SELECT role FROM owners WHERE hash=?",
+                                 (self.page_hash(pdf, page),)).fetchone()
+        return row is not None and row[0] == EVALUATION
+
     def is_duplicate(self, pdf: str | Path, page: int, *, claim: bool = True) -> bool:
         """Whether another page (any PDF) already owns this page's content,
         or an evaluation page has the same content.

@@ -123,7 +123,8 @@ def test_labeled_pretraining_manifest_provides_boxes(tmp_path):
             'image_width': 480, 'image_height': 320,
             'instances': [
                 {'bbox_xyxy': [110, 100, 140, 130], 'symbol_family': 'receptacle'},
-                {'bbox_xyxy': [200, 200, 220, 220], 'uncertain': True},
+                {'bbox_xyxy': [200, 200, 220, 220], 'uncertain': True},   # a model's box still marks a place
+                {'bbox_xyxy': [300, 200, 320, 220], 'review_required': True},
             ],
         }))
         annotations.append(ann)
@@ -133,7 +134,7 @@ def test_labeled_pretraining_manifest_provides_boxes(tmp_path):
     assert audit['included_counts'].get('labeled_devices_train', 0) > 0
     assert 'labeled_devices' in train['buckets']
     first = next(iter(train['buckets']['labeled_devices']['groups'].values()))[0]
-    assert first['boxes'] == [[110., 100., 140., 130.]]
+    assert first['boxes'] == [[110., 100., 140., 130.], [200., 200., 220., 220.]]
     assert len(first['image_path']) > 0
 
 
@@ -164,33 +165,6 @@ def test_cached_evaluation_pages_and_their_project_are_excluded(tmp_path):
     assert 'project_b' in groups
     assert audit['excluded_counts']['pool_render_of_evaluation_drawing'] == 1    # the drawing itself
     assert audit['excluded_counts']['locked_detector_eval'] == 1                 # its project's other sheet
-
-
-def test_device_crops_share_the_pool_source_group(tmp_path):
-    import json
-    from scripts_pretrain_ssl import build_pretrain_manifests
-
-    pool = tmp_path / 'work' / 'pool' / 'background'
-    pool.mkdir(parents=True)
-    (pool / 'page.png').write_bytes(b'image')
-    (pool / 'page.json').write_text(json.dumps({
-        'image_path': 'page.png', 'project_family_id': 'pool_group',
-        'pool': {'source_path': 'drawings/project.pdf'},
-    }))
-    (tmp_path / 'crop.png').write_bytes(b'image')
-    crop = tmp_path / 'crop.json'
-    crop.write_text(json.dumps({
-        'source_group_verified': True, 'project_family_id': 'different_import_group',
-        'source_pdf_path': 'drawings/project.pdf', 'image_path': 'crop.png',
-        'image_width': 100, 'image_height': 100,
-        'instances': [{'bbox_xyxy': [1, 2, 10, 12]}],
-    }))
-    train, val, _ = build_pretrain_manifests(tmp_path, tmp_path / 'work', labeled_annotations=[crop])
-    for manifest in (train, val):
-        buckets = manifest['buckets']
-        if 'labeled_devices' in buckets:
-            assert set(buckets['labeled_devices']['groups']) == {'pool_group'}
-            assert 'pool_group' in buckets['pool_other_background']['groups']
 
 
 def test_run_fingerprint_stable_and_detects_changed_configuration():

@@ -135,6 +135,11 @@ def _normalize_bucket_weights(buckets: dict[str, dict[str, Any]]) -> dict[str, f
     return {name: float(info["weight"]) for name, info in buckets.items()}
 
 
+# 30% of all samples when every source is present: the labelled pages are under
+# 1% of the PDF pages but are each drawn far more often than an unlabelled one.
+LABELED_WEIGHT = 0.69
+
+
 def build_pretrain_manifests(
     data_root: Path,
     work_root: Path,
@@ -143,6 +148,7 @@ def build_pretrain_manifests(
     pool_val_fraction: float = 0.10,
     include_reserve: bool = False,
     labeled_annotations: list[Path] | None = None,
+    label_stores: list[Path] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Discover all eligible blueprint training images and strictly exclude val/test plans."""
     pool_dir = work_root / 'pool'
@@ -175,7 +181,6 @@ def build_pretrain_manifests(
         re.sub(r'[^a-zA-Z0-9_-]+', '_', Path(name).stem).strip('_').lower()
         for name in eval_sources
     )
-    source_groups: dict[str, set[str]] = defaultdict(set)
     for role in ('label_queue', 'background', 'reserve', 'negative'):
         for jpath in (pool_dir / role).glob('*.json'):
             try:
@@ -185,7 +190,6 @@ def build_pretrain_manifests(
             source = str((doc.get('pool') or {}).get('source_path') or '')
             gid = str(doc.get('project_family_id') or '').strip()
             if source and gid:
-                source_groups[Path(source).name.casefold()].add(gid)
                 if Path(source).name.casefold() in eval_sources or '/evaluation/' in source.lower():
                     locked_eval_groups.add(gid)
 
@@ -300,22 +304,24 @@ def build_pretrain_manifests(
                     audit['included_counts']['pool_other_background'] += 1
 
     if pdf_train:
-        train_buckets['real_pdf_pages'] = {'weight': 0.62, 'groups': dict(pdf_train)}
+        # Half the draws follow plain page count: enough for one pass over all
+        # 76,000 pages in a 60-epoch run at one sample per page visit.
+        train_buckets['real_pdf_pages'] = {'weight': 0.80, 'page_share': 0.5, 'groups': dict(pdf_train)}
         audit['included_counts']['direct_pdf_pages'] = sum(
             len(v) for v in pdf_train.values()
         )
     if pdf_val:
-        val_buckets['real_pdf_pages'] = {'weight': 0.62, 'groups': dict(pdf_val)}
+        val_buckets['real_pdf_pages'] = {'weight': 0.80, 'groups': dict(pdf_val)}
         audit['val_monitor_counts']['direct_pdf_pages'] = sum(
             len(v) for v in pdf_val.values()
         )
     if real_tr:
         train_buckets['real_construction_drawings'] = {
-            'weight': 0.30 if pdf_train else 0.55, 'groups': dict(real_tr)
+            'weight': 0.12 if pdf_train else 0.55, 'groups': dict(real_tr)
         }
     if real_va:
         val_buckets['real_construction_drawings'] = {
-            'weight': 0.30 if pdf_val else 0.55, 'groups': dict(real_va)
+            'weight': 0.12 if pdf_val else 0.55, 'groups': dict(real_va)
         }
     if other_tr:
         train_buckets['pool_other_background'] = {'weight': 0.08, 'groups': dict(other_tr)}
@@ -435,33 +441,62 @@ def build_pretrain_manifests(
             train_buckets['rendered_layouts_train'] = {'weight': 0.06, 'symbol_free': True,
                                                        'groups': bl_groups}
 
-    # 5. Real, verified positive device boxes guide SSL crop selection. This
-    # does NOT assert that all symbols have been labeled, and it never turns
-    # unannotated regions into supervised detection negatives.
+    # 5. Labelled pages. Boxes only say where devices are, so that pretraining
+    # looks there more often: unreviewed model boxes count too, nothing is
+    # taught as a class and unlabelled regions never become negatives. Pages of
+    # training PDFs reuse their direct-PDF entry (and its project group and
+    # partition) and are rendered on demand. Held-out test pages stay out.
+    from annotator import label_store
+    labeled_paths: list[Path] = []
+    held_out: set[tuple[str, int]] = set()
+    for store in label_stores or []:
+        roles = label_store.labeled_pages(store, data_root=data_root)
+        labeled_paths += roles['train']
+        for ref in roles['holdout']:
+            doc, number = label_store.page_source(ref)
+            held_out.add((Path(doc.source).name.casefold(), number - 1))
+    pdf_pages = {
+        (Path(page['source_pdf']).name.casefold(), page['pdf_page_index']): (page, is_val)
+        for groups, is_val in ((pdf_train, False), (pdf_val, True))
+        for pages in groups.values() for page in pages
+    }
+    seen_labeled: set[tuple[str, int]] = set()
     labeled_tr: dict[str, list[dict[str, Any]]] = defaultdict(list)
     labeled_va: dict[str, list[dict[str, Any]]] = defaultdict(list)
     from blueprint_symbols.label_schema import expand_page_paths, read_page
-    for jpath in sorted(set(expand_page_paths(labeled_annotations or []))):
+    # Human labels first: they win over model boxes on the same page.
+    labeled_paths += sorted(set(expand_page_paths(labeled_annotations or [])))
+    for jpath in labeled_paths:
         try:
             doc = read_page(jpath)
         except (OSError, ValueError):
             audit['excluded_counts']['invalid_labeled_json'] += 1
+            continue
+        if doc.get('verified_no_symbols') is True:
+            audit['excluded_counts']['labeled_blank_page'] += 1
             continue
         if not doc.get('source_group_verified'):
             audit['excluded_counts']['unverified_labeled_group'] += 1
             continue
         gid = str(doc.get('project_family_id') or '').strip()
         source = str(doc.get('source_pdf_path') or '')
+        document = str(doc.get('document_id') or '')
+        if not source and document.lower().endswith('.pdf'):
+            source = document
         source_name = Path(source).name.casefold()
-        groups = source_groups.get(source_name, set()) if source else set()
         if source and (source_name in eval_sources or '/evaluation/' in source.lower()):
             audit['excluded_counts']['labeled_evaluation_source'] += 1
             continue
-        if len(groups) > 1:
-            audit['excluded_counts']['labeled_ambiguous_source_groups'] += 1
+        pdf_key = (source_name, int(doc.get('page_index') or 0))
+        if pdf_key in held_out:
+            audit['excluded_counts']['labeled_held_out_test_page'] += 1
             continue
-        if groups:
-            gid = next(iter(groups))
+        if pdf_key in seen_labeled:
+            audit['excluded_counts']['labeled_page_repeated'] += 1
+            continue
+        pdf_page, pdf_is_val = pdf_pages.get(pdf_key, (None, False))
+        if pdf_page is not None:
+            gid = pdf_page['project_family_id']
         if source and sets.role(source) != 'train':
             audit['excluded_counts']['labeled_not_a_training_drawing'] += 1
             continue
@@ -469,13 +504,13 @@ def build_pretrain_manifests(
             audit['excluded_counts']['labeled_locked_or_missing_group'] += 1
             continue
         imgpath = (jpath.parent / str(doc.get('image_path', ''))).resolve()
-        if not imgpath.is_file():
+        if pdf_page is None and not imgpath.is_file():
             audit['excluded_counts']['labeled_image_missing'] += 1
             continue
         boxes = []
         w, h = doc.get('image_width', 0), doc.get('image_height', 0)
         for inst in doc.get('instances', []):
-            if inst.get('uncertain') or inst.get('review_required'):
+            if inst.get('review_required'):
                 continue
             box = inst.get('bbox_xyxy')
             if not isinstance(box, list) or len(box) != 4:
@@ -489,16 +524,34 @@ def build_pretrain_manifests(
         if not boxes:
             audit['excluded_counts']['labeled_no_usable_boxes'] += 1
             continue
-        record = {'image_path': str(imgpath), 'boxes': boxes}
-        target = labeled_va if group_is_holdout(gid, val_fraction=pool_val_fraction) else labeled_tr
+        if pdf_page is not None:
+            sx, sy = pdf_page['pdf_width_pt'] / w, pdf_page['pdf_height_pt'] / h
+            if abs(sx / sy - 1) > .01:       # labelled on a different page than this one
+                audit['excluded_counts']['labeled_page_shape_changed'] += 1
+                continue
+            record = {**pdf_page, 'boxes_pt': [
+                [round(x0 * sx, 3), round(y0 * sy, 3), round(x1 * sx, 3), round(y1 * sy, 3)]
+                for x0, y0, x1, y1 in boxes]}
+            is_val = pdf_is_val
+            seen_labeled.add(pdf_key)
+        else:
+            record = {'image_path': str(imgpath), 'boxes': boxes}
+            is_val = group_is_holdout(gid, val_fraction=pool_val_fraction)
+        target = labeled_va if is_val else labeled_tr
         target[gid].append(record)
+        audit['labeled_boxes'] = audit.get('labeled_boxes', 0) + len(boxes)
         key = 'labeled_devices_train' if target is labeled_tr else 'labeled_devices_val'
         audit['included_counts' if target is labeled_tr else 'val_monitor_counts'][key] += 1
 
+    if labeled_paths and not (labeled_tr or labeled_va):
+        # pretrain_v5 to v10 rejected every labelled page and trained on without
+        # them; the only trace was these counts in the audit.
+        rejected = {k: v for k, v in audit['excluded_counts'].items() if 'labeled' in k}
+        raise ValueError(f'none of the {len(labeled_paths)} labelled pages is usable: {rejected}')
     if labeled_tr:
-        train_buckets['labeled_devices'] = {'weight': 0.24, 'groups': dict(labeled_tr)}
+        train_buckets['labeled_devices'] = {'weight': LABELED_WEIGHT, 'groups': dict(labeled_tr)}
     if labeled_va:
-        val_buckets['labeled_devices'] = {'weight': 0.24, 'groups': dict(labeled_va)}
+        val_buckets['labeled_devices'] = {'weight': LABELED_WEIGHT, 'groups': dict(labeled_va)}
 
     audit['excluded_counts'] = dict(audit['excluded_counts'])
     audit['included_counts'] = dict(audit['included_counts'])
@@ -597,8 +650,9 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     # optimizer state must not be resumed across objective revisions.
     conf["ssl_objective"] = "ink-paper-balanced-v2"
     conf["training_step_policy"] = "effective_batch_gradient_accumulation_v1"
-    conf["source_sampling_policy"] = "replayed_spatial_crop_bank_cycling_v4_interleaved_bursts"
-    conf["native_pdf_rendering"] = "random_100_to_400_per_view_per_epoch_fixed_source_anchor_v6"
+    conf["source_sampling_policy"] = "every_page_before_repeats_across_epochs_v5"
+    conf["labeled_device_sampling"] = "even_over_crop_v1"
+    conf["native_pdf_rendering"] = "random_100_to_400_per_view_per_epoch_to_page_edge_v7"
     conf["neca_composition_policy"] = "standalone_figure_variants_v2"
     conf["synthetic_placement_policy"] = "contextual_class_mount_odds_v1"
     conf["wall_alignment_policy"] = "raster_hough_tangent_alpha_contact_v1"
@@ -951,6 +1005,7 @@ def train(args: argparse.Namespace) -> None:
         labeled_annotations=[
             Path(f) for pattern in args.labeled_annotations for f in glob.glob(pattern, recursive=True)
         ],
+        label_stores=getattr(args, 'label_store', None),
     )
     extra_glyphs, extra_report = load_extra_glyphs(args)
     audit['extra_symbol_glyphs'] = {'total': len(extra_glyphs), 'sources': extra_report,
@@ -1236,14 +1291,16 @@ def main() -> None:
     p.add_argument('--pool-val-fraction', type=float, default=0.10)
     p.add_argument('--seed', type=int, default=2026)
     p.add_argument('--labeled-annotations', action='append', default=[], metavar='GLOB',
-                   help='Verified positive device JSONs used for device-centered SSL crops')
+                   help='Page JSONs with device boxes (reviewed or not); these pages and the areas '
+                        'around their boxes are sampled more often')
     p.add_argument('--neca-dir', type=Path, default=None,
                    help='NECA_100_Vector_Library containing symbols.json and all vector SVGs')
     p.add_argument('--symbol-library', type=Path, action='append', default=[],
                    help='Crop library (legend_symbol_crops, harvested_symbols) whose non-rejected drawings '
                         'are composited next to NECA glyphs; repeatable')
     p.add_argument('--label-store', type=Path, action='append', default=[],
-                   help='Also composite crops of human-verified boxes from this label store '
+                   help='Sample this label store\'s labelled pages and areas more often, and composite '
+                        'crops of its human-verified boxes '
                         '(training drawings only: 1_blueprints/*.pdf, never 1_blueprints/evaluation)')
     p.add_argument('--library-symbol-share', type=float, default=0.5,
                    help='Probability an inserted symbol comes from the libraries instead of NECA')
@@ -1254,8 +1311,8 @@ def main() -> None:
     p.add_argument('--symbol-augment-probability', type=float, default=1.00)
     p.add_argument('--procedural-fraction', type=float, default=0.25)
     p.add_argument('--clean-fraction', type=float, default=0.20)
-    p.add_argument('--crop-reuse-views', type=int, default=4,
-                   help='Independent augmentations of each exact source crop before selecting a new page/site')
+    p.add_argument('--crop-reuse-views', type=int, default=1,
+                   help='Samples taken from one spot before moving to the next page; 1 uses the most pages')
     p.add_argument('--crop-bank-size', type=int, default=32,
                    help='Stable region slots per PDF page or source image; reused across epochs')
     p.add_argument('--fresh-crop-probability', type=float, default=.20,

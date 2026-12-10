@@ -788,9 +788,9 @@ def test_built_manifests_carry_normalized_bucket_shares(tmp_path):
     train_manifest, val_manifest, audit = build_pretrain_manifests(root, work)
     train_buckets = train_manifest["buckets"]
     assert train_buckets, "expected real PDF and CAD buckets"
-    # Buckets found here: real_pdf_pages 0.62, floorplancad 0.18, archcad 0.12,
-    # walls_only 0.10 => declared total 1.02, which must be normalized away.
-    declared = {"real_pdf_pages": 0.62, "floorplancad_train": 0.18,
+    # Buckets found here: real_pdf_pages 0.80, floorplancad 0.18, archcad 0.12,
+    # walls_only 0.10 => declared total 1.20, which must be normalized away.
+    declared = {"real_pdf_pages": 0.80, "floorplancad_train": 0.18,
                 "archcad_train": 0.12, "walls_only_cad": 0.10}
     declared_total = sum(declared.values())
     assert set(train_buckets) == set(declared), sorted(train_buckets)
