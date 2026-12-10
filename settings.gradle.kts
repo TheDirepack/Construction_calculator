@@ -15,8 +15,18 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        google()
+        google { content { excludeGroup("org.dafny") } }
         mavenCentral()
+        // The Dafny compiler, for :core:verified.
+        exclusiveContent {
+            forRepository {
+                ivy("https://github.com/dafny-lang/dafny/releases/download") {
+                    patternLayout { artifact("v[revision]/[module]-[revision]-[classifier].[ext]") }
+                    metadataSources { artifact() }
+                }
+            }
+            filter { includeModule("dafny-lang", "dafny") }
+        }
     }
 }
 
@@ -25,6 +35,7 @@ rootProject.name = "ConstructionCalculator"
 include(":app")
 
 // Shared foundations (see docs/ARCHITECTURE.md)
+include(":core:verified") // Dafny: proven arithmetic and rules, translated to Java
 include(":core:measure") // pure Kotlin: exact fractions, measurements, calculator engine
 include(":core:model")   // pure Kotlin: projects, runs, items, result values, file format
 include(":core:electrical") // pure Kotlin: NEC tables & electrical formulas shared by tools
