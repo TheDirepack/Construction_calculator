@@ -382,6 +382,10 @@ Proven symbol-free walls-only backgrounds and optional `PHASE2_WALL_MANIFEST`
 sources supplement background rejection, but do not replace fully supervised
 real-negative training tiles. Missing real-negative tiles, overlapping projects
 or empty held-out positives **fail closed** before GPU training starts.
+Until such pages exist, `PHASE2_HOLDOUT_EVAL=1` explicitly scores on the
+held-out pages of training drawings instead (1 in 4 verified pages, never
+trained, checked the same way). Those scores compare runs with each other; they
+are no evidence about drawings the model has never seen.
 Training-page fallback is diagnostic only. `remote/pull_best_model.sh`
 requires an eligible real checkpoint with independent positive test reports;
 diagnostic checkpoints can still be exported directly without promotion.

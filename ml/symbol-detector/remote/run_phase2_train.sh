@@ -72,6 +72,15 @@ PHASE2_DISTRACTORS_PER_PAGE="${PHASE2_DISTRACTORS_PER_PAGE:-16}"
 # Keep geometry disabled by default; nonzero overrides are experimental.
 PHASE2_SCALE_AUG="${PHASE2_SCALE_AUG:-0.0}"
 PHASE2_TRANSLATE_AUG="${PHASE2_TRANSLATE_AUG:-0.0}"
+# By default validation and test must be fully labelled evaluation drawings.
+# PHASE2_HOLDOUT_EVAL=1 scores on the held-out pages of training drawings
+# instead (1 in 4 verified pages, never trained); val/test tiles are then
+# synthetic. It is no evidence about drawings the model has never seen.
+case "${PHASE2_HOLDOUT_EVAL:-0}" in
+  0) PREPARE_EVAL_ARGS=(--require-real-eval); READINESS_EVAL_ARGS=() ;;
+  1) PREPARE_EVAL_ARGS=(); READINESS_EVAL_ARGS=(--holdout-eval) ;;
+  *) echo "PHASE2_HOLDOUT_EVAL must be 0 or 1" >&2; exit 2 ;;
+esac
 PY="$BASE/.venv/bin/python"
 
 export PYTHONPATH="$CODE"
@@ -260,12 +269,13 @@ if [[ ! -f "$WORK/prepared/yolo/data.yaml" ]]; then
     --eval-scales 1 \
     --eval-overlap 192 \
     --seed "$PHASE2_SEED" \
-    --require-real-eval --require-independent-test \
+    "${PREPARE_EVAL_ARGS[@]}" --require-independent-test \
     --allow-partial-training
 fi
 
 echo "=== [5/6] VERIFY EXPORT, HELD-OUT READINESS, AND NEGATIVE-TILE MASKS ==="
-"$PY" scripts_phase2_readiness.py --prepared-manifest "$WORK/prepared/source_manifest.json"
+"$PY" scripts_phase2_readiness.py --prepared-manifest "$WORK/prepared/source_manifest.json" \
+  "${READINESS_EVAL_ARGS[@]}"
 "$PY" scripts_verify_yolo_export.py "$WORK/prepared/yolo"
 "$PY" scripts_preflight_training.py "$WORK/prepared/source_manifest.json"
 "$PY" scripts_phase2_readiness.py --training-yaml "$WORK/prepared/yolo/data.yaml"
