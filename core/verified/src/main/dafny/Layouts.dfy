@@ -21,11 +21,18 @@ module Layouts {
     Add(start, Mul(Whole(i), step))
   }
 
+  /**
+   * Built by appending one mark at a time rather than with a `seq` comprehension: the comprehension
+   * compiles to a runtime helper that calls `BigInteger.intValueExact`, which Android only has
+   * from API 31 while this app supports API 26.
+   */
   function Marks(start: Rational, step: Rational, count: nat): (marks: seq<Rational>)
+    decreases count
     ensures |marks| == count
     ensures forall i: nat | i < count :: marks[i].Value() == start.Value() + (i as real) * step.Value()
   {
-    seq(count, i requires 0 <= i < count => Position(start, step, i))
+    if count == 0 then []
+    else Marks(start, step, count - 1) + [Position(start, step, count - 1)]
   }
 
   function {:isolate_assertions} Regular(span: Rational, step: Rational, start: Rational, end: Rational,
