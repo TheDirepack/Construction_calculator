@@ -12,7 +12,7 @@ import com.thedirepack.constructioncalc.verified.Rationals.__default as Rational
  * The arithmetic is proven in Rationals.dfy (:core:verified). This class checks the preconditions
  * those proofs rely on and converts to and from Java number types and text.
  */
-class Rational private constructor(private val fraction: Fraction) : Comparable<Rational> {
+class Rational private constructor(internal val fraction: Fraction) : Comparable<Rational> {
 
     val numerator: BigInteger get() = fraction.dtor_num()
     val denominator: BigInteger get() = fraction.dtor_den()
@@ -72,6 +72,8 @@ class Rational private constructor(private val fraction: Fraction) : Comparable<
     override fun toString() = if (isInteger) "$numerator" else "$numerator/$denominator"
 
     companion object {
+        internal fun fromVerified(fraction: Fraction) = Rational(fraction)
+
         val ZERO = of(0)
         val ONE = of(1)
 

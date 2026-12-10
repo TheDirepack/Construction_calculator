@@ -4,6 +4,7 @@ import com.thedirepack.constructioncalc.core.math.Rational
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.math.BigInteger
 
 class EvaluatorTest {
 
@@ -132,6 +133,30 @@ class EvaluatorTest {
         assertEquals(Quantity.inches(Rational.of(10)), eval("25.4cm"))
         assertEquals(Quantity.inches(Rational.of(13)), eval("1' + 25.4mm"))
         assertEquals("1' 1\"", fmt("1' + 25.4mm"))
+    }
+
+    @Test fun squareRootsKeepTheirRelativeAccuracyAtExtremeScales() {
+        val scale = BigInteger.TEN.pow(400)
+        for (value in listOf(Rational.of(scale * BigInteger.TWO), Rational.of(BigInteger.TWO, scale))) {
+            val root = Evaluator.sqrtRational(value)
+            val upper = root * Rational.of(BigInteger.ONE.shiftLeft(64) + BigInteger.ONE, BigInteger.ONE.shiftLeft(64))
+            check(root.signum > 0 && root * root <= value && upper * upper > value)
+        }
+        assertEquals(
+            Rational.of(BigInteger.ONE, scale),
+            Evaluator.sqrtRational(Rational.of(BigInteger.ONE, scale * scale)),
+        )
+    }
+
+    @Test fun retainsEntryAndUnitErrorOrder() {
+        fun error(expression: String) = runCatching { eval(expression) }.exceptionOrNull()?.message
+
+        assertEquals("Can't divide by zero", error("5 ÷ 0'"))
+        assertEquals("Can't take square root of a negative value", error("√ − 1'"))
+        assertEquals("Can't combine area and a number", error("1' ² + 1 + 0/0"))
+        assertEquals("Can't divide by zero", error("1' ² + 1 × 0/0"))
+        assertEquals("Check the entry", error("1 0/0"))
+        assertEquals("Incomplete entry", error("( 1 + 2"))
     }
 
     private inline fun <reified T : Throwable> assertThrows(block: () -> Unit) {
