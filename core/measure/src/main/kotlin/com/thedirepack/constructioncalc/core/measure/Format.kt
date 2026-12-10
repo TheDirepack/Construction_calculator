@@ -1,6 +1,7 @@
 package com.thedirepack.constructioncalc.core.measure
 
 import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.verified.Formats.__default as Formats
 import java.math.BigInteger
 
 /** The smallest fraction results are rounded to. */
@@ -47,21 +48,16 @@ object MeasureFormat {
         val den = precision.denominator
         val steps = roundSteps(totalInches, den.toLong(), rounding)
         val exact = Rational.of(steps, BigInteger.valueOf(den.toLong())) == totalInches
-        val negative = steps.signum() < 0
-        val abs = steps.abs()
-        val stepsPerFoot = BigInteger.valueOf(12L * den)
-        val feet = if (style == LengthStyle.FEET_INCHES) abs / stepsPerFoot else BigInteger.ZERO
-        val remainder = if (style == LengthStyle.FEET_INCHES) abs % stepsPerFoot else abs
         val denBig = BigInteger.valueOf(den.toLong())
-        val inches = remainder / denBig
-        var fracNum = (remainder % denBig).toInt()
-        var fracDen = den
-        if (fracNum != 0) {
-            val g = gcd(fracNum, fracDen)
-            fracNum /= g
-            fracDen /= g
-        }
-        return FeetInches(negative, feet, inches, fracNum, fracDen, exact)
+        val parts = Formats.Split(steps, denBig, style == LengthStyle.FEET_INCHES)
+        return FeetInches(
+            negative = parts.dtor_sign().toInt() < 0,
+            feet = parts.dtor_feet(),
+            inches = parts.dtor_inches(),
+            fractionNumerator = parts.dtor_numerator().toInt(),
+            fractionDenominator = parts.dtor_denominator().toInt(),
+            exact = exact,
+        )
     }
 
     /**
@@ -185,8 +181,7 @@ object MeasureFormat {
     ): Int {
         if (q.dimension != Dimension.LENGTH) return 0
         val steps = roundSteps(q.value, precision.denominator.toLong(), rounding)
-        val shown = Rational.of(steps, BigInteger.valueOf(precision.denominator.toLong()))
-        return shown.compareTo(q.value)
+        return Formats.RoundedDirection(q.value.fraction, BigInteger.valueOf(precision.denominator.toLong()), steps).toInt()
     }
 
     /** [roundingDirection] using [format]'s precision and rounding mode (0 for metric or non-lengths). */
@@ -237,11 +232,8 @@ object MeasureFormat {
     fun forClipboard(text: String): String =
         text.replace('−', '-').replace(WHOLE_AND_FRACTION, "$1-$2")
 
-    private fun roundSteps(value: Rational, denominator: Long, rounding: FractionRounding): BigInteger = when (rounding) {
-        FractionRounding.NEAREST -> value.roundToSteps(denominator)
-        FractionRounding.UP -> value.ceilToSteps(denominator)
-        FractionRounding.DOWN -> value.floorToSteps(denominator)
-    }
+    private fun roundSteps(value: Rational, denominator: Long, rounding: FractionRounding): BigInteger =
+        Formats.Round(value.fraction, BigInteger.valueOf(denominator), BigInteger.valueOf(rounding.code.toLong()))
 
     private fun formatArchitectural(fi: FeetInches): String = buildString {
         if (fi.negative) append('−')
@@ -271,5 +263,11 @@ object MeasureFormat {
     private val MILLION = Rational.of(1_000_000)
     private val BILLION = Rational.of(1_000_000_000)
 
-    private tailrec fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
+    /** Dafny side of [FractionRounding]: 0 nearest, 1 up, 2 down. */
+    private val FractionRounding.code: Int
+        get() = when (this) {
+            FractionRounding.NEAREST -> 0
+            FractionRounding.UP -> 1
+            FractionRounding.DOWN -> 2
+        }
 }

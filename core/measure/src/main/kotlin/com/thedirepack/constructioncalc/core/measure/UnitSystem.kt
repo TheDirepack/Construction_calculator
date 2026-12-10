@@ -1,6 +1,8 @@
 package com.thedirepack.constructioncalc.core.measure
 
 import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.verified.Formats.__default as Formats
+import java.math.BigInteger
 import java.math.RoundingMode
 
 /** Imperial or metric: what every tool shows and expects by default. Stored values never change. */
@@ -76,26 +78,24 @@ data class LengthFormat(
 
 /** Metric display of exact inch-based quantities (1 in = 25.4 mm exactly). */
 object MetricFormat {
-    private val SQ_MM_PER_SQ_M = Rational.of(1_000_000)
-    private val CU_MM_PER_LITER = Rational.of(1_000_000)
-    private val LITERS_PER_CU_M = Rational.of(1000)
-
-    fun millimeters(inches: Rational): Rational = inches * Units.MM_PER_INCH
+    fun millimeters(inches: Rational): Rational =
+        Rational.fromVerified(Formats.ToMillimeters(inches.fraction, BigInteger.ONE))
 
     /** The unit [display] picks for a length of [mm]. */
-    fun unitFor(mm: Rational, display: MetricDisplay): MetricLengthUnit = when (display) {
-        MetricDisplay.MILLIMETERS -> MetricLengthUnit.MILLIMETERS
-        MetricDisplay.CENTIMETERS -> MetricLengthUnit.CENTIMETERS
-        MetricDisplay.METERS -> MetricLengthUnit.METERS
-        MetricDisplay.AUTO -> if (mm.abs() < Rational.of(1000)) MetricLengthUnit.MILLIMETERS else MetricLengthUnit.METERS
-    }
+    fun unitFor(mm: Rational, display: MetricDisplay): MetricLengthUnit =
+        MetricLengthUnit.entries.first {
+            it.millimeters == Formats.MetricUnit(mm.fraction, BigInteger.valueOf(display.code.toLong())).toInt()
+        }
 
     /** [inches] rounded to [resolution] and shown in the unit [display] picks: `1250 mm`, `3.048 m`. */
     fun length(inches: Rational, display: MetricDisplay = MetricDisplay.AUTO, resolution: MetricResolution = MetricResolution.MILLIMETER): String {
-        val stepsPerMm = 10L / resolution.tenthsOfMm
-        val mm = Rational.of(millimeters(inches).roundToSteps(stepsPerMm), java.math.BigInteger.valueOf(stepsPerMm))
-        val unit = unitFor(mm, display)
-        val value = mm / Rational.of(unit.millimeters.toLong())
+        val shown = Formats.LengthDisplay(
+            inches.fraction,
+            BigInteger.valueOf(display.code.toLong()),
+            BigInteger.valueOf(resolution.tenthsOfMm.toLong()),
+        )
+        val unit = MetricLengthUnit.entries.first { it.millimeters == shown.dtor_millimetersPerUnit().toInt() }
+        val value = Rational.fromVerified(shown.dtor_amount())
         val mmDecimals = if (resolution == MetricResolution.MILLIMETER) 0 else 1
         val decimals = mmDecimals + when (unit) {
             MetricLengthUnit.MILLIMETERS -> 0
@@ -108,15 +108,26 @@ object MetricFormat {
 
     /** m² from 0.01 m² up, mm² below (conduit and wire areas). */
     fun area(squareInches: Rational): String {
-        val sqMm = squareInches * Units.MM_PER_INCH * Units.MM_PER_INCH
-        return if (sqMm.abs() >= Rational.of(10_000)) fixed(sqMm / SQ_MM_PER_SQ_M, 3) + " m²" else MeasureFormat.decimal(sqMm, 1) + " mm²"
+        val shown = Formats.AreaDisplay(squareInches.fraction)
+        val amount = Rational.fromVerified(shown.dtor_amount())
+        return if (shown.dtor_useMeters()) fixed(amount, 3) + " m²" else MeasureFormat.decimal(amount, 1) + " mm²"
     }
 
     /** m³ from 0.1 m³ up, liters below. */
     fun volume(cubicInches: Rational): String {
-        val liters = cubicInches * Units.MM_PER_INCH * Units.MM_PER_INCH * Units.MM_PER_INCH / CU_MM_PER_LITER
-        return if (liters.abs() >= Rational.of(100)) fixed(liters / LITERS_PER_CU_M, 3) + " m³" else MeasureFormat.decimal(liters, 2) + " L"
+        val shown = Formats.VolumeDisplay(cubicInches.fraction)
+        val amount = Rational.fromVerified(shown.dtor_amount())
+        return if (shown.dtor_useMeters()) fixed(amount, 3) + " m³" else MeasureFormat.decimal(amount, 2) + " L"
     }
+
+    /** Dafny side of [MetricDisplay]: 0 auto, otherwise whole millimeters per unit. */
+    private val MetricDisplay.code: Int
+        get() = when (this) {
+            MetricDisplay.AUTO -> 0
+            MetricDisplay.MILLIMETERS -> 1
+            MetricDisplay.CENTIMETERS -> 10
+            MetricDisplay.METERS -> 1000
+        }
 
     private fun fixed(value: Rational, decimals: Int): String {
         val text = value.toBigDecimal(decimals + 2).setScale(decimals, RoundingMode.HALF_UP).toPlainString()

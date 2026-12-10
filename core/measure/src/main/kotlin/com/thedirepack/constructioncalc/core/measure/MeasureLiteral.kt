@@ -1,6 +1,8 @@
 package com.thedirepack.constructioncalc.core.measure
 
 import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.verified.Formats.__default as Formats
+import java.math.BigInteger
 
 /**
  * Parses a single typed measurement, the way it is entered on a construction calculator keypad.
@@ -95,15 +97,20 @@ object MeasureLiteral {
     }
 
     fun toQuantity(parts: Parts): Quantity {
+        val inchValue = parts.inches?.let(::number) ?: Rational.ZERO
+        val fractionValue = parts.fraction?.let(::number) ?: Rational.ZERO
         parts.metric?.let { unit ->
-            val mm = number(parts.inches ?: "0") * Rational.of(unit.millimeters.toLong())
-            return Quantity.inches(mm / Units.MM_PER_INCH)
+            return Quantity.inches(
+                Rational.fromVerified(
+                    Formats.InchesFromMetric(inchValue.fraction, BigInteger.valueOf(unit.millimeters.toLong())),
+                ),
+            )
         }
-        val inches = (parts.inches?.let(::number) ?: Rational.ZERO) +
-            (parts.fraction?.let(::number) ?: Rational.ZERO)
-        if (!parts.isLength) return Quantity.number(inches)
+        if (!parts.isLength) return Quantity.number(inchValue + fractionValue)
         val feet = parts.feet?.let(::number) ?: Rational.ZERO
-        return Quantity.inches(feet * Units.INCHES_PER_FOOT + inches)
+        return Quantity.inches(
+            Rational.fromVerified(Formats.InchesFromImperial(feet.fraction, inchValue.fraction, fractionValue.fraction)),
+        )
     }
 
     /** Human-friendly rendering of what was typed, e.g. `5'3"1/2` → `5' 3 1/2"`. */

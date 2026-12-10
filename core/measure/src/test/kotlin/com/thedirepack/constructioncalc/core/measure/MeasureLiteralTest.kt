@@ -3,6 +3,7 @@ package com.thedirepack.constructioncalc.core.measure
 import com.thedirepack.constructioncalc.core.math.Rational
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -25,6 +26,11 @@ class MeasureLiteralTest {
     @Test fun bareNumbersAreUnitless() {
         assertEquals(Quantity.number(Rational.of(12)), MeasureLiteral.parse("12"))
         assertEquals(Quantity.number(Rational.of(3, 4)), MeasureLiteral.parse("3/4"))
+    }
+
+    @Test fun rejectsZeroDenominator() {
+        assertThrows(CalcException.DivideByZero::class.java) { MeasureLiteral.parse("1/0\"") }
+        assertThrows(CalcException.DivideByZero::class.java) { MeasureLiteral.parse("1/0") }
     }
 
     @Test fun prefixValidation() {

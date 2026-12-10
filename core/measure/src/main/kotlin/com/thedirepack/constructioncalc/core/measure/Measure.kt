@@ -1,11 +1,21 @@
 package com.thedirepack.constructioncalc.core.measure
 
+import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.verified.Measures.__default as Measures
+import java.math.BigDecimal
+
 /**
  * One unit of a [Measure]: `shown = base × factor + offset`. Only temperature has an offset.
  */
 data class MeasureUnit(val symbol: String, val factor: Double, val offset: Double = 0.0, val decimals: Int = 2) {
-    fun fromBase(base: Double): Double = base * factor + offset
-    fun toBase(shown: Double): Double = (shown - offset) / factor
+    fun fromBase(base: Double): Double =
+        Rational.fromVerified(Measures.FromBase(binary(base).fraction, binary(factor).fraction, binary(offset).fraction)).toDouble()
+
+    fun toBase(shown: Double): Double =
+        Rational.fromVerified(Measures.ToBase(binary(shown).fraction, binary(factor).fraction, binary(offset).fraction)).toDouble()
+
+    /** The exact binary value of [value], so the conversion matches the Double arithmetic it replaces. */
+    private fun binary(value: Double): Rational = Rational.of(BigDecimal(value))
 }
 
 /**
