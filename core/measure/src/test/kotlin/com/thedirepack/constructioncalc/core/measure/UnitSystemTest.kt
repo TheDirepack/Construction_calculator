@@ -117,6 +117,15 @@ class UnitSystemTest {
     }
 
     @Test
+    fun nonFiniteMeasureValuesKeepTheirDoubleResult() {
+        assertTrue(Measure.TEMPERATURE.fromBase(Double.POSITIVE_INFINITY, UnitSystem.IMPERIAL).isInfinite())
+        assertTrue(Measure.TEMPERATURE.fromBase(Double.NaN, UnitSystem.METRIC).isNaN())
+        assertTrue(Measure.TEMPERATURE.toBase(Double.NEGATIVE_INFINITY, UnitSystem.IMPERIAL).isInfinite())
+        assertTrue(MeasureUnit("zero", 0.0).toBase(1.0).isInfinite())
+        assertEquals("Infinity N", Measure.FORCE.format(Double.POSITIVE_INFINITY, UnitSystem.METRIC))
+    }
+
+    @Test
     fun drawingStyleFeetInches() {
         val drawing = LengthFormat(feetInchStyle = FeetInchStyle.HYPHEN)
         assertEquals("10'-4 3/16\"", MeasureFormat.primary(Quantity.inches(Rational.of(124) + Rational.of(3, 16)), drawing))
