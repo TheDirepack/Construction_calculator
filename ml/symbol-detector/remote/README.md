@@ -386,6 +386,12 @@ Until such pages exist, `PHASE2_HOLDOUT_EVAL=1` explicitly scores on the
 held-out pages of training drawings instead (1 in 4 verified pages, never
 trained, checked the same way). Those scores compare runs with each other; they
 are no evidence about drawings the model has never seen.
+Device boxes drawn by a vision model (the Google Drive `review/` files) can
+join training as positive-only pages: `scripts_import_drive_reviews.py` turns
+chosen upload days of a Drive snapshot into pages, and
+`PHASE2_EXTRA_ANNOTATIONS='DIR/*.json'` adds them. They never validate or test.
+Look at random samples before choosing days: of the 2026-12-10 snapshot, the
+2 to 4 December uploads (about 49,000 of 62,000 boxes) were mostly off the symbol.
 Training-page fallback is diagnostic only. `remote/pull_best_model.sh`
 requires an eligible real checkpoint with independent positive test reports;
 diagnostic checkpoints can still be exported directly without promotion.

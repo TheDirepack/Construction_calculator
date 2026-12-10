@@ -26,7 +26,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from blueprint_symbols.raster_training import read_records, RasterTileDataset
-from blueprint_symbols.dataset_manifest import validate_manifest_sources, trusted_training_instance
+from blueprint_symbols.dataset_manifest import MODEL_REVIEW, validate_manifest_sources, trusted_training_instance
 from blueprint_symbols.variants import (make_variant, rotate90, skew, symbols_survive,
                                         EVAL_VARIANTS, TRAIN_VARIANTS)
 from blueprint_symbols.multiscale import ScaleTile, plan_pyramid_tiles, sample_tile
@@ -48,6 +48,7 @@ BLANK_VARIANTS = 2                    # variants of a nearly blank kept negative
 # A document's verified-blank pages together give at most this many pages'
 # worth of base tiles (each page still gets REAL_BLANK_MIN_TILES), so one big
 # PDF of blank sheets does not dominate the real negatives.
+MODEL_REVIEW_TILES_PER_PAGE = 4
 REAL_BLANK_DOCUMENT_PAGES = 6
 REAL_BLANK_MIN_TILES = 8
 HARD_NEGATIVE_VARIANTS = 4
@@ -348,7 +349,8 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
     blank_counts = dict(zip(map(id, real_blank_recs), real_blank_tiles_per_record(
         [rec.group for rec in real_blank_recs], blank_per_page, real_blank_tiles_per_document)))
     if (real_blank_tiles_per_page is not None or real_complete_tiles_per_page is not None
-            or any(n != samples for n in blank_counts.values())):
+            or any(n != samples for n in blank_counts.values())
+            or any(MODEL_REVIEW in rec.source_type for rec in per_split['train'])):
         samples_per_record = []
         for rec in per_split['train']:
             is_real_rec = _is_real_source_type(rec.source_type)
@@ -359,6 +361,9 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
                 samples_per_record.append(
                     real_complete_tiles_per_page if real_complete_tiles_per_page is not None else samples
                 )
+            elif MODEL_REVIEW in rec.source_type:
+                # Many pages, less certain boxes: never let them outweigh verified data.
+                samples_per_record.append(min(samples, MODEL_REVIEW_TILES_PER_PAGE, len(rec.instances)))
             else:
                 samples_per_record.append(samples)
     train=RasterTileDataset(per_split['train'], classes, size=512,

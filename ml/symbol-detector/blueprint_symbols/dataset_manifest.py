@@ -14,6 +14,9 @@ from .label_schema import (PageFingerprints, annotation_sha256, load_training_pa
 EXCLUDED={'__unmapped__','unmapped','ignore','unknown_symbol','__ignore__'}
 
 
+MODEL_REVIEW = 'drive_model_review'
+
+
 def trusted_training_instance(instance: dict) -> bool:
     """Accept legacy confirmed labels, but never promote explicit pending reviews.
 
@@ -45,6 +48,16 @@ def trusted_training_instance(instance: dict) -> bool:
     if 'verified_ground_truth' in instance and instance['verified_ground_truth'] is not True:
         return False
     return True
+
+
+def training_target(instance: dict) -> bool:
+    """A box the detector may learn from: a trusted label, or a box a vision
+    model drew that ``scripts_import_drive_reviews.py`` let through. The second
+    kind is never evaluation truth; scoring uses ``trusted_training_instance``."""
+    source = instance.get('source')
+    return trusted_training_instance(instance) or (
+        isinstance(source, dict) and source.get('kind') == MODEL_REVIEW
+        and instance.get('review_status') == 'unreviewed')
 
 
 def _sha(path:Path) -> str:
@@ -156,7 +169,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
         seen=set()
         for inst in data['instances']:
             cls=inst.get('symbol_family')
-            if cls not in EXCLUDED and cls and trusted_training_instance(inst):
+            if cls not in EXCLUDED and cls and training_target(inst):
                 counts[cls]+=1;group_counts[g][cls]+=1;seen.add(cls)
         docs.append({'annotation':str(path),'annotation_sha256':annotation_sha256(path),
                      'image':str(img),'image_sha256':digest,

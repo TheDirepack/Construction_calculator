@@ -77,8 +77,9 @@ PHASE2_TRANSLATE_AUG="${PHASE2_TRANSLATE_AUG:-0.0}"
 # instead (1 in 4 verified pages, never trained); val/test tiles are then
 # synthetic. It is no evidence about drawings the model has never seen.
 case "${PHASE2_HOLDOUT_EVAL:-0}" in
-  0) PREPARE_EVAL_ARGS=(--require-real-eval); READINESS_EVAL_ARGS=() ;;
-  1) PREPARE_EVAL_ARGS=(); READINESS_EVAL_ARGS=(--holdout-eval) ;;
+  0) PREPARE_EVAL_ARGS=(--require-real-eval); READINESS_EVAL_ARGS=(); EVAL_FRACTION=0.14 ;;
+  # Synthetic val/test tiles only monitor training, so hold few of them back.
+  1) PREPARE_EVAL_ARGS=(); READINESS_EVAL_ARGS=(--holdout-eval); EVAL_FRACTION=0.04 ;;
   *) echo "PHASE2_HOLDOUT_EVAL must be 0 or 1" >&2; exit 2 ;;
 esac
 PY="$BASE/.venv/bin/python"
@@ -197,6 +198,15 @@ if ! compgen -G "$WORK/composited_neca/*.json" >/dev/null; then
 fi
 
 ANNOTATIONS=("$WORK/composited_neca/*.json")
+# Optional positive-only pages with model-drawn boxes (quoted glob), written by
+# scripts_import_drive_reviews.py. They train, and never validate or test.
+if [[ -n "${PHASE2_EXTRA_ANNOTATIONS:-}" ]]; then
+  if ! compgen -G "$PHASE2_EXTRA_ANNOTATIONS" >/dev/null; then
+    echo "No pages match PHASE2_EXTRA_ANNOTATIONS=$PHASE2_EXTRA_ANNOTATIONS" >&2
+    exit 2
+  fi
+  ANNOTATIONS+=("$PHASE2_EXTRA_ANNOTATIONS")
+fi
 # Optional reviewed zero-symbol sources: script verifies every target family,
 # retaining truly empty negatives AND synthetic-inserted positive variants.
 if [[ -n "${PHASE2_WALL_MANIFEST:-}" ]]; then
@@ -264,8 +274,8 @@ if [[ ! -f "$WORK/prepared/yolo/data.yaml" ]]; then
     --real-complete-tiles-per-page "$PHASE2_REAL_COMPLETE_TILES" \
     --real-blank-negative-fraction "${PHASE2_REAL_BLANK_NEG_FRACTION:-0.85}" \
     --real-complete-negative-fraction "${PHASE2_REAL_COMPLETE_NEG_FRACTION:-0.85}" \
-    --val-fraction "${PHASE2_VAL_FRACTION:-0.14}" \
-    --test-fraction "${PHASE2_TEST_FRACTION:-0.14}" \
+    --val-fraction "${PHASE2_VAL_FRACTION:-$EVAL_FRACTION}" \
+    --test-fraction "${PHASE2_TEST_FRACTION:-$EVAL_FRACTION}" \
     --eval-scales 1 \
     --eval-overlap 192 \
     --seed "$PHASE2_SEED" \
