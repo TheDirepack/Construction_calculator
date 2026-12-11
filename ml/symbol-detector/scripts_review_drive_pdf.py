@@ -143,6 +143,16 @@ def _class_of(box: dict) -> str:
     return f"{family}.{subtype}" if subtype else str(family)
 
 
+def _find_symbol_library() -> Path | None:
+    """The catalog's synthetic symbol crops: what a glyph is supposed to look like."""
+    for parent in Path(__file__).resolve().parents:
+        candidate = (parent / "blueprints_and_libraries" / "2_component_libraries"
+                     / "synthetic_catalog_symbols")
+        if (candidate / "crops.json").is_file() and (candidate / "crops").is_dir():
+            return candidate
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -151,11 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     render.add_argument("--pdf", type=Path, required=True)
     render.add_argument("--review", type=Path, help="Review JSON whose boxes are drawn")
     render.add_argument("--page", type=int, required=True, help="1-based PDF page")
-    render.add_argument("--out", type=Path, help="PNG path (default work/vlm_views/pNNNN.png)")
+    render.add_argument("--out", type=Path, help="Output path (default work/vlm_views/pNNNN.jpg)")
     render.add_argument("--crop", help="Crop in rendered pixels: x0,y0,x1,y1")
     render.add_argument("--grid", action="store_true", help="Draw a 200 px coordinate grid")
-    render.add_argument("--max-side", type=int, default=0,
-                        help="Scale the render down for reading (0 keeps the full raster)")
+    render.add_argument("--max-side", type=int, default=1400,
+                        help="Longest edge of the output image; the full raster is far too large "
+                             "for a model to read (default 1400)")
+    render.add_argument("--quality", type=int, default=82, help="JPEG quality (default 82)")
+    render.add_argument("--full", action="store_true",
+                        help="Keep the full-resolution raster (PNG); only for measurements")
 
     boxes = sub.add_parser("boxes", help="One review's boxes as JSON")
     boxes.add_argument("--review", type=Path, required=True)
@@ -190,6 +204,12 @@ def main(argv: list[str] | None = None) -> int:
     note.add_argument("--note", required=True)
     note.add_argument("--proposals", type=int, default=0)
 
+    examples = sub.add_parser("examples", help="Contact sheet of the catalog's symbol crops")
+    examples.add_argument("--class", dest="classes", action="append",
+                          help="Only these family.variant classes (repeatable)")
+    examples.add_argument("--out", type=Path,
+                          help="Image path (default work/vlm_views/reference_symbols.jpg)")
+
     verdict = sub.add_parser("verdict", help="Write this document's audit verdict")
     verdict.add_argument("--review", type=Path, required=True)
     verdict.add_argument("--status", required=True,
@@ -219,9 +239,12 @@ def main(argv: list[str] | None = None) -> int:
             shown = f"^ {factor:.4f}"
         else:
             shown = "native"
-        out = args.out or Path("work/vlm_views") / f"p{args.page:04d}.png"
+        out = args.out or Path("work/vlm_views") / f"p{args.page:04d}.jpg"
         out.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(out), image)
+        if args.full:
+            cv2.imwrite(str(out), image)
+        else:
+            cv2.imwrite(str(out), image, [cv2.IMWRITE_JPEG_QUALITY, int(args.quality)])
         boxes_on_page = sum(1 for b in (review or {}).get("devices") or []
                             if _page_of(b) == args.page)
         json.dump({"output": str(out), "page": args.page, "page_pixels": [image.shape[1], image.shape[0]],
@@ -306,6 +329,38 @@ def main(argv: list[str] | None = None) -> int:
         json.dump({"review": str(args.review), "command": args.command, "page": args.page,
                    "boxes_on_page": sum(1 for b in devices if _page_of(b) == args.page)},
                   sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    if args.command == "examples":
+        from blueprint_symbols.openrouter_decisions import _load_crop_lookup
+        from PIL import Image, ImageDraw
+        library = _find_symbol_library()
+        lookup = _load_crop_lookup(library) if library else {}
+        wanted = [c.lower() for c in (args.classes or [])]
+        entries = sorted((cls, p) for cls, p in lookup.items()
+                         if not wanted or cls.lower() in wanted)
+        if not entries:
+            raise SystemExit("no reference crops for " + ", ".join(wanted or ["anything"]))
+        cols, thumb, tile_h, label_h = 10, 64, 100, 26
+        rows = (len(entries) + cols - 1) // cols
+        sheet = Image.new("RGB", (cols * tile_h, 40 + rows * (thumb + label_h + 8)), (250, 250, 250))
+        draw = ImageDraw.Draw(sheet)
+        draw.text((8, 6), f"REFERENCE SYMBOLS ({len(entries)} classes) - crops are synthetic catalog glyphs",
+                  fill=(0, 0, 0))
+        for index, (cls, path) in enumerate(entries):
+            row, column = divmod(index, cols)
+            x, y = column * tile_h, 26 + row * (thumb + label_h + 8)
+            with Image.open(path) as crop:
+                image = crop.convert("RGB")
+                image.thumbnail((thumb, thumb))
+            sheet.paste(image, (x + (tile_h - image.width) // 2, y))
+            draw.text((x, y + thumb + 2), cls[:28], fill=(0, 0, 0))
+        out = args.out or Path("work/vlm_views") / "reference_symbols.jpg"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sheet.save(out, quality=86)
+        json.dump({"output": str(out), "classes": [cls for cls, _ in entries],
+                   "library": str(library)}, sys.stdout, indent=1)
         sys.stdout.write("\n")
         return 0
 
