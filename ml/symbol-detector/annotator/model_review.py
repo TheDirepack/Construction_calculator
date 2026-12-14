@@ -376,6 +376,8 @@ class Handler(BaseHTTPRequestHandler):
                 cache_key.parent.mkdir(parents=True, exist_ok=True)
                 cache_key.write_bytes(pix.tobytes("png"))
                 self._send(200, pix.tobytes("png"), "image/png")
+            elif url.path == "/scan":
+                self._json(200, self._start_scan())
             elif url.path == "/scan_status":
                 state = _scan_state(self.proposals_root)
                 running = state.get("scan_running") is True
@@ -453,9 +455,6 @@ class Handler(BaseHTTPRequestHandler):
                 pdata["verified_no_symbols"] = True
                 pdata["annotation_completeness_verified"] = True
                 note = f"page marked blank; {n} proposals rejected as no_device"
-            elif action == "scan":
-                self._json(200, self._start_scan())
-                return
             else:
                 raise ValueError(f"unknown action {action!r}")
 
