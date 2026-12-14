@@ -178,7 +178,7 @@ def start_scan() -> dict:
     if _scan_proc is not None and _scan_proc.poll() is None:
         return {"ok": False, "error": "a scan batch is already running",
                 "log": str(_SCAN_LOG)}
-    batch = Path(__file__).with_name("scripts_prelabel_batch.py")
+    batch = Path(__file__).resolve().parent.parent / "scripts_prelabel_batch.py"
     cmd = [sys.executable, str(batch), "--store", str(_STORE),
            "--data-root", str(_DATA_ROOT), "--weights", str(_WEIGHTS),
            "--model-tag", "prelabel_v10_r1", "--out", str(_OUT)]
