@@ -32,12 +32,14 @@ from __future__ import annotations
 import argparse
 import fcntl
 import ipaddress
+import io
 import json
 import os
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,6 +54,38 @@ _interface_ip_cache: tuple[float, frozenset[str]] = (0.0, frozenset())
 MODEL_SOURCE = "model"
 PENDING = "unreviewed"
 BASE_DPI = 150
+RENDER_CACHE = Path("/tmp/model_review_cache")
+RENDER_CACHE_MAX = 400
+
+
+def _page_image(name: str, pdf: Path, page: int, zoom: float) -> tuple[bytes, str]:
+    """The page raster as JPEG (disk-cached, ETagged for the browser).
+
+    Blueprints are big: a PNG of a 150-dpi scan is megabytes, JPEG keeps the
+    review snappy. The ETag is the cache file's size-mtime, so an unchanged
+    page is a 304 and a repeat view is a browser-cache hit.
+    """
+    RENDER_CACHE.mkdir(parents=True, exist_ok=True)
+    cache = RENDER_CACHE / f"{name}_p{page:04d}_z{int(zoom * 100):03d}.jpg"
+    if not cache.is_file():
+        pix = fitz.open(pdf)[page - 1].get_pixmap(dpi=int(BASE_DPI * zoom))
+        try:
+            data = pix.tobytes("jpeg")
+        except Exception:
+            from PIL import Image
+
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, "JPEG", quality=85)
+            data = buf.getvalue()
+        tmp = cache.with_name(f".{cache.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_bytes(data)
+        tmp.replace(cache)
+        files = sorted(RENDER_CACHE.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
+        for old in files[:max(0, len(files) - RENDER_CACHE_MAX)]:
+            old.unlink(missing_ok=True)
+    st = cache.stat()
+    return cache.read_bytes(), f'W/"{st.st_size:x}-{st.st_mtime_ns:x}"'
 
 
 def _local_interface_ips() -> frozenset[str]:
@@ -169,6 +203,8 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}
  #main{display:flex;height:calc(100vh - 46px)}
  #side{width:170px;background:#1b1b1b;overflow-y:auto;padding:6px;font-size:11px}
+ @media (max-width: 1100px){ #side{width:110px;font-size:10px;padding:4px} }
+ @media (max-width: 700px){ #side{width:76px;font-size:9px;padding:3px} }
  #side .prop{padding:3px 4px;border-bottom:1px solid #333;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  #side .prop.sel{background:#444}
  #side .prop .cls{color:#8cf}
@@ -189,6 +225,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <button data-act="no_device" class="nd" title="nothing at this spot">No device (N)</button>
  <button data-act="blank" class="blk" title="this page has no devices at all">Page blank (K)</button>
  <button id="nextdev" title="jump to the next pending proposal — next box, next page with proposals, or next document">Next device (J)</button>
+ <button id="labels" title="show/hide the box labels; the selected box always keeps its label">Labels (L)</button>
  <span id="pending"></span>
  <button id="scan" title="Run one GPU batch: the next 16 unscanned PDFs">Scan 16 more</button>
 </header>
@@ -196,7 +233,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <div id="side"><b>Model proposals on this page</b><div id="list"></div></div>
  <div id="stage"><div id="stack"><img id="pageimg"><canvas id="cv"></canvas></div></div>
 </div>
-<div id="status">click a box to select &middot; drag a new rectangle over the selected proposal to fix its size &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank &middot; J next device</div>
+<div id="status">click a box to select &middot; drag a new rectangle over the selected proposal to fix its size &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank &middot; J next device &middot; L labels</div>
 <script src="/ui.js"></script></body></html>"""
 
 UI_JS = r"""let docs=[], doc=null, pageCount=1, page=1, zoom=1.0, boxes=[], sel=-1,
@@ -249,16 +286,24 @@ async function show(d, p, opts){
     if(opts.focusFirst && boxes.length){ sel=0; draw(); renderList(); centerOnBox(boxes[0]); }
     else restoreView(keep);
   };
-  img.src='/render?d='+encodeURIComponent(doc)+'&p='+page+'&z='+zoom+'&t='+Date.now();
+  img.src='/render?d='+encodeURIComponent(doc)+'&p='+page+'&z='+zoom;
   if(img.complete) img.onload();
 }
+let showLabels = localStorage.getItem('bps_boxlabels') === '1';
 function draw(){const c=$('cv'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
  boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=sbox(b);const s=i===sel;
   g.strokeStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');g.lineWidth=s?6:3;
   g.strokeRect(x0,y0,x1-x0,y1-y0);
-  g.fillStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');
-  g.font=`${Math.max(14,c.width/90)}px sans-serif`;
-  g.fillText(`${b.family}.${b.variant} ${b.conf.toFixed(2)}`,x0,Math.max(18,y0-6));});}
+  if(showLabels||s){
+   g.fillStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');
+   g.font=`${Math.max(11,Math.round(c.width/160))}px sans-serif`;
+   g.fillText(`${b.family}.${b.variant} ${b.conf.toFixed(2)}`,x0,Math.max(14,y0-6));
+  }});}
+function toggleLabels(){
+ showLabels=!showLabels; localStorage.setItem('bps_boxlabels', showLabels?'1':'0');
+ $('labels').classList.toggle('on', showLabels); draw();
+ status(showLabels?'labels shown':'labels hidden (the selected box keeps its label)');
+}
 function renderList(){const l=$('list');
  l.innerHTML=boxes.length?'':'<i>no pending proposals on this page</i>';
  boxes.forEach((b,i)=>{const tr=document.createElement('div');
@@ -345,6 +390,8 @@ async function nextDevice(){
  status('no pending proposals left anywhere');
 }
 $('nextdev').addEventListener('click',()=>{nextDevice();});
+$('labels').addEventListener('click',toggleLabels);
+$('labels').classList.toggle('on', showLabels);
 document.addEventListener('keydown',e=>{
  if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
  const k=e.key.toLowerCase();
@@ -353,6 +400,7 @@ document.addEventListener('keydown',e=>{
  else if(k==='n')document.querySelector('[data-act=no_device]').click();
  else if(k==='k')document.querySelector('[data-act=blank]').click();
  else if(k==='j')nextDevice();
+ else if(k==='l')toggleLabels();
  else if(k==='arrowright'||k==='pagedown'){page=Math.min(pageCount,page+1);show();}
  else if(k==='arrowleft'||k==='pageup'){page=Math.max(1,page-1);show();}
 });
@@ -482,14 +530,20 @@ class Handler(BaseHTTPRequestHandler):
                 pdf = _pdf_for(pdir, self.data_root)
                 if pdf is None:
                     raise FileNotFoundError(f"PDF for {pdir.name} not found")
-                cache = Path("/tmp/model_review_cache") / f"{pdir.name}_p{page:04d}_z{int(zoom*100)}.png"
-                if cache.is_file():
-                    self._send(200, cache.read_bytes(), "image/png")
+                body, etag = _page_image(pdir.name, pdf, page, zoom)
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "private, max-age=604800")
+                    self.end_headers()
                     return
-                pix = fitz.open(pdf)[page - 1].get_pixmap(dpi=int(BASE_DPI * zoom))
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_bytes(pix.tobytes("png"))
-                self._send(200, pix.tobytes("png"), "image/png")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "private, max-age=604800")
+                self.end_headers()
+                self.wfile.write(body)
             elif url.path == "/scan":
                 self._json(200, self._start_scan())
             elif url.path == "/scan_status":
