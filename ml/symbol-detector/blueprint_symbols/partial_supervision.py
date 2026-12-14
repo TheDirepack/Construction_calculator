@@ -14,6 +14,7 @@ mining only re-weights entries that are already verified negatives.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 # Precision-first negative weighting (all values are floats: Ultralytics
@@ -115,12 +116,21 @@ def read_supervision(data_yaml: Path) -> dict | None:
         if (not isinstance(roles, dict) or set(roles) != seen
                 or any(role not in valid_roles for role in roles.values())):
             raise ValueError('invalid phase-two sample_roles metadata')
+    weights = raw.get('sample_weights')
+    if weights is not None:
+        if (not isinstance(weights, dict)
+                or any(not isinstance(stem, str) or stem not in seen for stem in weights)
+                or any(type(w) not in (int, float) or not math.isfinite(w)
+                       or not 0.0 < float(w) <= 2.0 for w in weights.values())):
+            raise ValueError('invalid phase-two sample_weights metadata')
     return raw
 
 
 def uses_role_aware_loss(supervision: dict | None) -> bool:
     """Complete annotated datasets still need source-role weighting."""
-    return supervision is not None and (supervision['has_partial'] or supervision.get('sample_roles') is not None)
+    return supervision is not None and (supervision['has_partial']
+                                        or supervision.get('sample_roles') is not None
+                                        or supervision.get('sample_weights') is not None)
 
 
 def build_masked_detection_trainer(
@@ -182,6 +192,7 @@ def build_masked_detection_trainer(
                 tile=cfg.tile, coverage=supervision['samples'],
                 num_classes=nc,
                 sample_roles=supervision.get('sample_roles'),
+                sample_weights=supervision.get('sample_weights'),
             )
 
         def get_model(self, cfg=None, weights=None, verbose=True):

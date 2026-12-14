@@ -54,6 +54,10 @@ REAL_BLANK_MIN_TILES = 8
 HARD_NEGATIVE_VARIANTS = 4
 HARD_NEGATIVES_ENV = 'PHASE2_HARD_NEGATIVES'
 HARD_NEGATIVE_VARIANTS_ENV = 'PHASE2_HARD_NEGATIVE_VARIANTS'
+# Loss weight for tiles whose only learnable targets are vision-model boxes:
+# manually labelled and human-approved data always trains at 1.0.
+MODEL_SAMPLE_WEIGHT_DEFAULT = 0.5
+MODEL_SAMPLE_WEIGHT_ENV = 'PHASE2_MODEL_SAMPLE_WEIGHT'
 
 
 def real_blank_tiles_per_record(groups: list[str], per_page: int, per_document: int) -> list[int]:
@@ -265,7 +269,8 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
         blank_variants: int = BLANK_VARIANTS,
         real_blank_tiles_per_document: int | None = None,
         hard_negatives: str | Path | None = None,
-        hard_negative_variants: int | None = None) -> dict:
+        hard_negative_variants: int | None = None,
+        model_sample_weight: float | None = None) -> dict:
     """Export the manifest's splits as YOLO tiles (see the module docstring).
 
     Training variants: positive tiles get ``train_variants``; empty tiles of
@@ -283,6 +288,11 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
         hard_negatives = os.environ.get(HARD_NEGATIVES_ENV) or None
     if hard_negative_variants is None:
         hard_negative_variants = int(os.environ.get(HARD_NEGATIVE_VARIANTS_ENV) or HARD_NEGATIVE_VARIANTS)
+    if model_sample_weight is None:
+        model_sample_weight = float(os.environ.get(MODEL_SAMPLE_WEIGHT_ENV) or MODEL_SAMPLE_WEIGHT_DEFAULT)
+    if not 0.0 < float(model_sample_weight) <= 2.0:
+        raise ValueError('model sample weight must be in (0, 2]')
+    model_sample_weight = float(model_sample_weight)
     if not 1 <= hard_negative_variants <= 12 or not 1 <= blank_variants <= 12:
         raise ValueError('bad tiling options')
     mf=json.loads(manifest.read_text())
@@ -333,6 +343,7 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
     count=Counter();groups={}; meta=[]
     supervision={}
     sample_roles={}
+    sample_weights={}
     evaluation_coverage={}
     for split,recs in per_split.items():
         for rec in recs:
@@ -445,6 +456,11 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
             _save_sample(out,'train',name,variant,variant_targets,counters=count)
             supervision[name]=verified_class_ids
             sample_roles[name]=sample_role
+            # Trust weighting: pages whose learnable targets are only
+            # vision-model boxes train at a lower loss weight than pages the
+            # human labelled or approved; everything else is full weight.
+            sample_weights[name] = (model_sample_weight
+                                    if info.get('model_review_only') else 1.0)
             count[f'train_role_{sample_role}_images']+=1
             count['train_partial_images' if partial_positive_only else 'train_complete_images']+=1
             meta.append({'verified_negative_class_ids':verified_class_ids,
@@ -546,6 +562,7 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
         'partial_training_enabled':allow_partial_training,
         'samples':supervision,
         'sample_roles':sample_roles,
+        'sample_weights':sample_weights,
     },indent=2))
     report={'source_manifest':str(manifest.resolve()),'classes':classes,
             'counts':dict(count),'unverified_annotation_completeness':sorted(unchecked),

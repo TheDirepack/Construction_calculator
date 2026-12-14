@@ -22,7 +22,7 @@ except ImportError:
 from .multiscale import ScaleTile, sample_tile
 from .augmentation import photometric
 from .degradation import degrade, choose_profile
-from .dataset_manifest import training_target
+from .dataset_manifest import MODEL_REVIEW, training_target, trusted_training_instance
 from .label_schema import load_training_page
 
 
@@ -37,6 +37,15 @@ class RasterRecord:
     exhaustive_families: frozenset[str] = frozenset()
     source_type: str = 'unknown'
     verified_no_symbols: bool = False
+
+    @property
+    def model_review_only(self) -> bool:
+        """True when this page's learnable targets are only vision-model boxes
+        (``drive_model_review``) with no human-verified label among them: such
+        pages train at a lower trust weight than manually labelled data."""
+        if MODEL_REVIEW not in self.source_type:
+            return False
+        return not any(trusted_training_instance(inst) for inst in self.instances)
 
 
 def read_records(annotation_paths: list[str | Path], *, classes: dict[str, int] | None = None) -> list[RasterRecord]:
@@ -235,6 +244,7 @@ class RasterTileDataset(Dataset):
               'verified_page_negative':rec.verified_no_symbols,
               'exhaustive_families':sorted(rec.exhaustive_families),
               'source_type':rec.source_type,
+              'model_review_only':rec.model_review_only,
               'image_path':str(rec.image), 'target_symbol_pixels':target_px,
               'damage':damage_info}
         return np.ascontiguousarray(rgb),targets,info

@@ -122,6 +122,9 @@ class PositiveAwareBCE(nn.Module):
             raise ValueError('hard_neg_base_weight must be >= 0')
         self.verified_class_mask = None
         self.sample_role = None
+        # Per-sample trust weight (1.0 = human-verified data, lower for
+        # model-contributed pages), threaded from the supervision sidecar.
+        self.sample_weight = None
         self.near_gt_mask = None
         # Trainable-entry mask of the last forward pass, published for the
         # head-balanced classification normalisation in PartialDetectionLoss.
@@ -215,6 +218,12 @@ class PositiveAwareBCE(nn.Module):
             # and wrong-class penalties unchanged, boost only assigned positives.
             class_weights = self.positive_class_weights.to(device=weights.device, dtype=weights.dtype)
             weights = torch.where(pos_mask, weights * class_weights, weights)
+        sample_weight = self.sample_weight
+        if sample_weight is not None:
+            if sample_weight.ndim != 1 or sample_weight.shape[0] != logits.shape[0]:
+                raise ValueError('phase-two sample_weight mismatches batch size')
+            weights = weights * sample_weight.to(
+                device=weights.device, dtype=weights.dtype)[:, None, None]
         return base_loss * weights
 
     def _apply_hard_negatives(self, logits, weights, role, neg_allowed, near_anchor,
@@ -441,11 +450,17 @@ class PartialDetectionLoss(v8DetectionLoss):
         else:
             self.bce.sample_role = None
             self.bce.near_gt_mask = None
+        weight = batch.get('sample_weight')
+        if isinstance(weight, torch.Tensor):
+            self.bce.sample_weight = weight.to(device=self.device, dtype=torch.float32)
+        else:
+            self.bce.sample_weight = None
         try:
             return super().loss(preds, batch)
         finally:
             self.bce.verified_class_mask = None
             self.bce.sample_role = None
+            self.bce.sample_weight = None
             self.bce.near_gt_mask = None
             self.bce.last_allowed_mask = None
 
@@ -481,11 +496,13 @@ class PartialYOLODataset(YOLODataset):
         coverage: dict[str, list[int]],
         num_classes: int,
         sample_roles: dict[str, str] | None = None,
+        sample_weights: dict[str, float] | None = None,
         **kwargs,
     ):
         self.verified_coverage = coverage
         self.supervised_classes = num_classes
         self.sample_roles = sample_roles
+        self.sample_weights = sample_weights
         super().__init__(*args, **kwargs)
         missing = [file for file in self.im_files if Path(file).stem not in coverage]
         if missing:
@@ -507,14 +524,19 @@ class PartialYOLODataset(YOLODataset):
         else:
             role_id = ROLE_PARTIAL if len(verified_ids) < self.supervised_classes else ROLE_SYNTHETIC_COMPLETE
         sample['sample_role'] = torch.tensor(role_id, dtype=torch.long)
+        weight = 1.0 if self.sample_weights is None else float(
+            self.sample_weights.get(image_name, 1.0))
+        sample['sample_weight'] = torch.tensor(weight, dtype=torch.float32)
         return sample
 
     @staticmethod
     def collate_fn(batch):
         masks = torch.stack([sample.pop('verified_class_mask') for sample in batch])
         roles = [sample.pop('sample_role') for sample in batch] if all('sample_role' in s for s in batch) else None
+        weights = torch.stack([sample.pop('sample_weight') for sample in batch])
         data = YOLODataset.collate_fn(batch)
         data['verified_class_mask'] = masks
         if roles is not None:
             data['sample_role'] = torch.stack(roles)
+        data['sample_weight'] = weights
         return data
