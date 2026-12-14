@@ -47,6 +47,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import fitz
 
+from blueprint_symbols import shape_priors as shape_priors_mod
+
 SIOCGIFADDR = 0x8915
 _INTERFACE_IPS_TTL = 5.0
 _interface_ip_cache: tuple[float, frozenset[str]] = (0.0, frozenset())
@@ -54,6 +56,23 @@ _interface_ip_cache: tuple[float, frozenset[str]] = (0.0, frozenset())
 MODEL_SOURCE = "model"
 PENDING = "unreviewed"
 BASE_DPI = 150
+SHAPE_FLAG_DEVIATION = 0.22      # |log aspect deviation| that counts as off-shape
+
+
+def _shape_note(shape_priors: dict | None, family: str, variant: str, bbox) -> str | None:
+    """A short off-shape warning for a proposal, e.g. '1.3:1, ideal 2.0:1'."""
+    if not shape_priors:
+        return None
+    try:
+        ideal = shape_priors_mod.ideal_aspect(
+            shape_priors_mod.class_name(str(family), str(variant)), shape_priors)
+        dev = shape_priors_mod.shape_deviation(bbox, ideal) if ideal else None
+    except (TypeError, ValueError):
+        return None
+    if dev is None or abs(dev) <= SHAPE_FLAG_DEVIATION:
+        return None
+    observed = shape_priors_mod.aspect_of(bbox)
+    return f"{observed:.2f}:1 vs ideal {ideal:.2f}:1"
 RENDER_CACHE = Path("/tmp/model_review_cache")
 RENDER_CACHE_MAX = 400
 
@@ -298,6 +317,8 @@ function draw(){const c=$('cv'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.h
    g.fillStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');
    g.font=`${Math.max(11,Math.round(c.width/160))}px sans-serif`;
    g.fillText(`${b.family}.${b.variant} ${b.conf.toFixed(2)}`,x0,Math.max(14,y0-6));
+   if(b.shape){g.fillStyle='#ffd24d';
+    g.fillText(b.shape,x0,Math.max(14,y0-6)+Math.max(13,Math.round(c.width/160)));}
   }});}
 function toggleLabels(){
  showLabels=!showLabels; localStorage.setItem('bps_boxlabels', showLabels?'1':'0');
@@ -308,7 +329,8 @@ function renderList(){const l=$('list');
  l.innerHTML=boxes.length?'':'<i>no pending proposals on this page</i>';
  boxes.forEach((b,i)=>{const tr=document.createElement('div');
   tr.className='prop'+(i===sel?' sel':'');
-  tr.innerHTML=`<span class="cls">${b.family}.${b.variant}</span><span class="conf">${b.conf.toFixed(2)}</span>`;
+  tr.innerHTML=`<span class="cls">${b.family}.${b.variant}</span><span class="conf">${b.conf.toFixed(2)}</span>`
+    + (b.shape?`<div style="color:#ffd24d">${b.shape}</div>`:'');
   tr.addEventListener('click',()=>{sel=i;draw();renderList();});
   l.appendChild(tr);});}
 async function act(action,extra){ if(sel<0){status('select a box first (click it)');return;}
@@ -444,6 +466,7 @@ class Handler(BaseHTTPRequestHandler):
     data_root: Path = Path(".")
     store: Path = Path(".")
     weights: Path | None = None
+    shape_priors: dict | None = None
 
     def _trusted_host(self) -> bool:
         host = self.headers.get("Host", "").lower()
@@ -514,7 +537,9 @@ class Handler(BaseHTTPRequestHandler):
                           "bbox": [float(v) for v in i["bbox_xyxy"]],
                           "family": i.get("symbol_family", "?"),
                           "variant": i.get("symbol_variant", ""),
-                          "conf": float(i.get("model_confidence") or i.get("proposal_score") or 0)}
+                          "conf": float(i.get("model_confidence") or i.get("proposal_score") or 0),
+                          "shape": _shape_note(self.shape_priors, i.get("symbol_family", "?"),
+                                               i.get("symbol_variant", ""), i["bbox_xyxy"])}
                          for i in _pending(pdata)]
                 pdf = _pdf_for(pdir, self.data_root)
                 page_count = fitz.open(pdf).page_count if pdf else 1
@@ -694,6 +719,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="blueprints_and_libraries root (locates each PDF and the 1_blueprints store)")
     p.add_argument("--weights", type=Path,
                    help="detector checkpoint the pre-labeller scans with (or $MODEL_WEIGHTS)")
+    p.add_argument("--shape-priors", type=Path,
+                   help="shape-priors JSON (scripts_build_shape_priors.py) for off-shape flags")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8766)
     args = p.parse_args(argv)
@@ -705,6 +732,11 @@ def main(argv: list[str] | None = None) -> int:
         Path(os.environ["MODEL_WEIGHTS"]) if os.environ.get("MODEL_WEIGHTS") else None)
     if weights is not None:
         weights = weights.expanduser().resolve()
+    shape_priors = None
+    priors_path = args.shape_priors or (
+        Path(os.environ["BPS_SHAPE_PRIORS"]) if os.environ.get("BPS_SHAPE_PRIORS") else None)
+    if priors_path and Path(priors_path).is_file():
+        shape_priors = shape_priors_mod.load_priors(priors_path)
 
     class S(ThreadingHTTPServer):
         daemon_threads = True
@@ -715,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
     Handler.data_root = data_root
     Handler.store = data_root / "1_blueprints"
     Handler.weights = weights
+    Handler.shape_priors = shape_priors
     server = S((args.host, args.port), Handler)
     print(f"model proposal review: http://{args.host}:{args.port}/  proposals={proot}",
           flush=True)

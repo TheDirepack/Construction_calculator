@@ -36,6 +36,7 @@ import numpy as np
 from .dataset_manifest import assign_holdout_eval_sets, trusted_training_instance
 from .label_schema import load_training_page, parse_page_ref
 from .multiscale import plan_pyramid_tiles
+from . import shape_priors as _shape_priors
 from .page_detector import (LocalPageDetector, decode_onnx_tile_outputs, merge_tile_detections,
                             tile_raw_detections)
 
@@ -330,26 +331,63 @@ def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         return np.where(union > 0, inter / np.where(union > 0, union, 1.0), 0.0)
 
 
+_SHAPE_PRIORS_ENV = 'BPS_SHAPE_PRIORS'
+_env_priors_cache: dict | None = None
+_env_priors_loaded = False
+
+
+def _env_shape_priors() -> dict | None:
+    """Shape priors from $BPS_SHAPE_PRIORS, loaded once (set ``BPS_SHAPE_PRIORS``
+    to a priors JSON so real-page scoring reports shape consistency)."""
+    global _env_priors_cache, _env_priors_loaded
+    if not _env_priors_loaded:
+        _env_priors_loaded = True
+        path = os.environ.get(_SHAPE_PRIORS_ENV)
+        if path and Path(path).is_file():
+            try:
+                _env_priors_cache = _shape_priors.load_priors(path)
+            except (OSError, ValueError):
+                _env_priors_cache = None
+    return _env_priors_cache
+
+
+def shape_priors_class(instance: dict, priors: dict | None) -> float | None:
+    """The ideal aspect for an instance's class, or None."""
+    if not priors:
+        return None
+    return _shape_priors.ideal_aspect(
+        _shape_priors.class_name(str(instance.get('symbol_family')),
+                                 instance.get('symbol_variant')), priors)
+
+
+def shape_priors_dev(box, ideal: float) -> float | None:
+    """Signed log aspect deviation of a box from its class ideal."""
+    return _shape_priors.shape_deviation(box, ideal)
+
+
 class _PageMatcher:
     """One labelled page's detections against its truth, IoUs computed once,
     scored at any cutoff (``score``) with ``score_complete_page`` semantics."""
 
     def __init__(self, detections: list[dict], gt_instances: list[dict], *, class_names: set[str],
-                 match_iou: float = 0.50, near_iou: float = 0.10) -> None:
+                 match_iou: float = 0.50, near_iou: float = 0.10,
+                 shape_priors: dict | None = None) -> None:
         self.dets = sorted((d for d in detections if d.get("symbol_family") in class_names),
                            key=_det_sort_key)
         self.conf = np.array([float(d["confidence"]) for d in self.dets], dtype=np.float64)
         self.cls = [str(d["symbol_family"]) for d in self.dets]
-        gts = [(list(map(float, g["bbox_xyxy"])), str(g["symbol_family"]))
+        gts = [(list(map(float, g["bbox_xyxy"])), str(g["symbol_family"]),
+                shape_priors_class(g, shape_priors))
                for g in gt_instances
                if g.get("symbol_family") in class_names and trusted_training_instance(g)]
-        self.gt_cls = np.array([c for _, c in gts], dtype=object)
+        self.gt_cls = np.array([c for _, c, _ in gts], dtype=object)
+        self.gt_ideal = [ideal for _, _, ideal in gts]
         self.n_gt = len(gts)
         self.match_iou = float(match_iou)
         self.near_iou = float(near_iou)
         self.iou = _iou_matrix(
             np.array([[float(v) for v in d["bbox_xyxy"]] for d in self.dets], dtype=np.float64).reshape(-1, 4),
-            np.array([b for b, _ in gts], dtype=np.float64).reshape(-1, 4))
+            np.array([b for b, _, _ in gts], dtype=np.float64).reshape(-1, 4))
 
     def keep(self, threshold: float, class_cutoffs: dict[str, float] | None = None) -> np.ndarray:
         if class_cutoffs:
@@ -364,6 +402,7 @@ class _PageMatcher:
         tp_exact = tp_wrong = 0
         exact_classes = Counter()
         confusion = Counter()
+        shape_devs: list[float] = []
         if self.n_gt:
             for exact in (True, False):
                 for di in idx:
@@ -379,6 +418,11 @@ class _PageMatcher:
                     matched.add(di)
                     if exact:
                         tp_exact += 1
+                        ideal = self.gt_ideal[gi]
+                        if ideal:
+                            dev = shape_priors_dev(self.dets[di].get("bbox_xyxy"), ideal)
+                            if dev is not None:
+                                shape_devs.append(dev)
                         if detail:
                             exact_classes[self.cls[di]] += 1
                     else:
@@ -402,6 +446,13 @@ class _PageMatcher:
             "fp_off_label": fp_off,
             "fn_missed": self.n_gt - tp_exact - tp_wrong,
         }
+        if shape_devs:
+            # Shape-consistency of placed boxes (the human's ask: a 2x2 is
+            # square, a 2x4 is twice one dimension, the learned mean covers
+            # the rest). 0 is on-shape; |dev| is log aspect error.
+            result["shape_matches"] = len(shape_devs)
+            result["shape_deviation_sum"] = sum(abs(d) for d in shape_devs)
+            result["shape_within_25"] = sum(1 for d in shape_devs if abs(d) <= 0.2231)
         if detail:
             result["gt_by_class"] = dict(Counter(map(str, self.gt_cls)))
             result["predicted_by_class"] = dict(Counter(self.cls[i] for i in idx))
@@ -418,10 +469,12 @@ def score_complete_page(
     conf_threshold: float = 0.25,
     match_iou: float = 0.50,
     near_iou: float = 0.10,
+    shape_priors: dict | None = None,
 ) -> dict:
     """Match page detections against ground-truth instances by location and class."""
     m = _PageMatcher(detections, gt_instances, class_names=class_names,
-                     match_iou=match_iou, near_iou=near_iou)
+                     match_iou=match_iou, near_iou=near_iou,
+                     shape_priors=shape_priors if shape_priors is not None else _env_shape_priors())
     return m.score(m.keep(conf_threshold))
 
 
@@ -433,6 +486,9 @@ def _aggregate_complete_scores(per_page: list[dict]) -> dict:
     fp_near = sum(p["fp_near_gt"] for p in per_page)
     fp_off = sum(p["fp_off_label"] for p in per_page)
     fn_missed = sum(p["fn_missed"] for p in per_page)
+    shape_matches = sum(p.get("shape_matches", 0) for p in per_page)
+    shape_sum = sum(p.get("shape_deviation_sum", 0.0) for p in per_page)
+    shape_within = sum(p.get("shape_within_25", 0) for p in per_page)
     precision = float(tp_exact / dets) if dets > 0 else 0.0
     recall = float(tp_exact / gt_total) if gt_total > 0 else 0.0
     f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
@@ -455,6 +511,9 @@ def _aggregate_complete_scores(per_page: list[dict]) -> dict:
         "f1_exact": round(f1, 5),
         "f05_exact": round(f05, 5),
         "location_recall": round(loc_recall, 5),
+        **({"shape_deviation_mean": round(shape_sum / shape_matches, 5),
+            "shape_within_25_share": round(shape_within / shape_matches, 5)}
+           if shape_matches else {}),
     }
 
 
@@ -575,7 +634,8 @@ def _complete_record(row: dict, dets: list[dict], instances: list[dict], class_s
         "eval_set": row.get("eval_set"),
         "tiles": tiles,
         "blank": False,
-        "matcher": _PageMatcher(dets, instances, class_names=class_set),
+        "matcher": _PageMatcher(dets, instances, class_names=class_set,
+                                shape_priors=_env_shape_priors()),
     }
 
 
