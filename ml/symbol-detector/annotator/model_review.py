@@ -164,6 +164,41 @@ def pending_count(doc: Doc, page: int) -> int:
     return len(doc.pending(page))
 
 
+# ------------------------------------------------------------------ batch scan
+_scan_proc: subprocess.Popen | None = None
+
+
+def start_scan() -> dict:
+    """One GPU batch: the next 16 documents by review state (unlabelled first,
+    then partial, then labelled). Refuses while training runs or when disk is
+    below the floor; safe to press repeatedly — each press is one batch."""
+    global _scan_proc
+    if _scan_proc is not None and _scan_proc.poll() is None:
+        return {"ok": False, "error": "a scan batch is already running",
+                "log": str(_SCAN_LOG)}
+    batch = Path(__file__).with_name("scripts_prelabel_batch.py")
+    cmd = [sys.executable, str(batch), "--store", str(_STORE),
+           "--data-root", str(_DATA_ROOT), "--weights", str(_WEIGHTS),
+           "--model-tag", "prelabel_v10_r1", "--out", str(_OUT)]
+    _SCAN_LOG.parent.mkdir(parents=True, exist_ok=True)
+    log = open(_SCAN_LOG, "ab")
+    _scan_proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                  start_new_session=True)
+    return {"ok": True, "pid": _scan_proc.pid, "log": str(_SCAN_LOG)}
+
+
+def stop_scan() -> dict:
+    global _scan_proc
+    if _scan_proc is None or _scan_proc.poll() is not None:
+        return {"ok": True, "note": "no scan running"}
+    _scan_proc.terminate()
+    try:
+        _scan_proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        _scan_proc.kill()
+    return {"ok": True, "note": "scan stopped"}
+
+
 # ------------------------------------------------------------------ web server
 UI = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
