@@ -173,7 +173,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  #side .prop.sel{background:#444}
  #side .prop .cls{color:#8cf}
  #side .prop .conf{float:right}
- #stage{flex:1;overflow:auto;position:relative;text-align:center}
+ #stage{flex:1;overflow:auto;position:relative;text-align:center;overflow-anchor:none}
  #stack{position:relative;display:inline-block}
  #stack img{display:block}
  canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
@@ -215,20 +215,16 @@ async function loadDocs(){
     o.textContent=`${d.pdf_name} (${d.pending})`; sel.appendChild(o);
   }
 }
-function viewCenterFrac(){
+function viewKeep(){
   const stage=$('stage'), stack=$('stack');
-  const s=stage.getBoundingClientRect(), k=stack.getBoundingClientRect();
-  return {
-    fx: Math.min(1, Math.max(0, (s.left+s.width/2 - k.left) / (k.width||1))),
-    fy: Math.min(1, Math.max(0, (s.top+s.height/2 - k.top) / (k.height||1))),
-  };
+  return {sl: stage.scrollLeft, st: stage.scrollTop,
+          w: stack.offsetWidth||1, h: stack.offsetHeight||1};
 }
-function centerView(f){
-  if(!f) return;
+function restoreView(k){
+  if(!k) return;
   const stage=$('stage'), stack=$('stack');
-  const k=stack.getBoundingClientRect(), s=stage.getBoundingClientRect();
-  stage.scrollBy({left: k.left + f.fx*k.width - (s.left+s.width/2),
-                  top:  k.top  + f.fy*k.height - (s.top+s.height/2)});
+  stage.scrollLeft = k.sl * (stack.offsetWidth||1) / k.w;
+  stage.scrollTop  = k.st * (stack.offsetHeight||1) / k.h;
 }
 function centerOnBox(b, select){
   const stage=$('stage'), stack=$('stack'), c=$('cv');
@@ -242,7 +238,7 @@ function centerOnBox(b, select){
 async function show(d, p, opts){
   opts=opts||{};
   if(d!==undefined&&d!==null)doc=d; if(p)page=p;
-  const keep=opts.focusFirst ? null : viewCenterFrac();
+  const keep=opts.focusFirst ? null : viewKeep();
   const meta=await api('/page?d='+encodeURIComponent(doc)+'&p='+page+'&zoom='+zoom);
   pageCount=meta.page_count||1; boxes=meta.boxes||[]; dimW=meta.image_width||0; dimH=meta.image_height||0; sel=-1;
   $('pg').value=page; $('pc').textContent='/ '+pageCount;
@@ -251,7 +247,7 @@ async function show(d, p, opts){
   img.onload=()=>{imgW=img.naturalWidth; imgH=img.naturalHeight;
     const c=$('cv'); c.width=imgW; c.height=imgH; draw(); renderList();
     if(opts.focusFirst && boxes.length){ sel=0; draw(); renderList(); centerOnBox(boxes[0]); }
-    else centerView(keep);
+    else restoreView(keep);
   };
   img.src='/render?d='+encodeURIComponent(doc)+'&p='+page+'&z='+zoom+'&t='+Date.now();
   if(img.complete) img.onload();
