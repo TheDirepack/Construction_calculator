@@ -249,7 +249,7 @@ function renderList(){const l=$('list');
  boxes.forEach((b,i)=>{const tr=document.createElement('div');
   tr.innerHTML=`<b>#${i}</b> ${b.family}.${b.variant} — ${b.conf.toFixed(2)}`;
   tr.style.padding='3px'; tr.style.cursor='pointer';
-  tr.addEventListener('click',()=>{sel=i;draw();renderList();$('boxinfo','');});
+  tr.addEventListener('click',()=>{sel=i;draw();renderList();$('boxinfo').textContent='';});
   l.appendChild(tr);});}
 function buildList(){renderList();}
 async function act(action,extra){ if(sel<0){status('select a box first (click it)');return;}
@@ -336,7 +336,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         url = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
-        docs = iter_docs(self.store, self.data_root)
+        docs = iter_docs(self.server.store, self.server.data_root)
         try:
             if url.path == "/":
                 self._send(200, UI.encode(), "text/html; charset=utf-8")
@@ -383,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._json(400, {"error": "bad json"})
             return
-        docs = iter_docs(self.store, self.data_root)
+        docs = iter_docs(self.server.store, self.server.data_root)
         try:
             if self.path == "/act":
                 doc = self._doc(docs, body.get("d"))
