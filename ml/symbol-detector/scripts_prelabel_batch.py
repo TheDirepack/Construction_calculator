@@ -167,23 +167,23 @@ def stage(stem: str, target: Path, proposals_dir: Path) -> Path | None:
 
 
 def bootstrap(pdf: Path, proposals_dir: Path) -> Path | None:
-    """Create the proposals-store folder for an unlabelled PDF by opening each
-    page through the annotator's own session (the web UI's rendering path).
+    """Create the proposals-store document for an unlabelled PDF.
 
-    ``out_dir`` is pointed at the proposals store explicitly: a session's
-    default is the folder *beside the PDF*, which would write into the
-    training store.
+    The prelabeller works from ``document.json``'s triage targets
+    (``pages_to_label``), so the document is registered with every page (up to
+    the cap) as a target. The folder name is the canonical ``<stem>_<sha12>``;
+    page JSONs are created by the prelabeller when it saves proposals.
     """
-    from annotator.label_store import doc_folder_name
-    from annotator.web import LabelingSession, cached_sha256
+    from annotator import label_store
     import fitz
 
-    folder = proposals_dir / doc_folder_name(pdf, cached_sha256(pdf))
-    session = LabelingSession(pdf=pdf, out_dir=folder, auto_proposals=False)
     total = fitz.open(pdf).page_count
-    for index in range(min(total, MAX_PAGES_PER_PDF)):
-        session.page_document(index)
-    print(f"  bootstrapped {pdf.name}: {min(total, MAX_PAGES_PER_PDF)} of {total} pages -> {folder}",
+    targets = {index + 1: "prelabel_scan"
+               for index in range(min(total, MAX_PAGES_PER_PDF))}
+    doc = label_store.create_document(proposals_dir, pdf, targets=targets,
+                                      meta={"origin": "prelabel_scan"})
+    folder = Path(doc.folder)
+    print(f"  bootstrapped {pdf.name}: {len(targets)} of {total} pages -> {folder}",
           flush=True)
     return folder
 
