@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
                     merged.setdefault(k, v)
             pages[key] = merged
         pdata.setdefault("document", meta.get("document", {}))
+        pdata["kind"] = "document_labels"          # document_labels._read_file requires it
         tmp = plabels.with_suffix(".tmp")
         tmp.write_text(json.dumps(pdata, indent=2, default=str), encoding="utf-8")
         tmp.replace(plabels)
