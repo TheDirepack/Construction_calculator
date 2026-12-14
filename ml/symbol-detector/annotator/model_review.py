@@ -100,23 +100,11 @@ class Doc:
         doc_meta = meta.get("document") or {}
         pdf = doc_meta.get("path") or doc_meta.get("file") or meta.get("file") or ""
         self.pdf = Path(pdf)
-        if not self.pdf.is_file():
-            guess = data_root / self.pdf_name(self.pdf_name) if False else None
-            # fall back: look for the pdf by name under the data root
-            if not (self.pdf.is_file() if str(self.pdf) else False):
-                stem = self.pdf_name
-                for cand in (data_root / "1_blueprints" / stem,
-                             data_root / "1_blueprints" / "evaluation" / stem,
-                             data_root / "1_blueprints" / stem):
-                    if cand.with_suffix(".pdf").is_file():
-                        self.pdf = cand.with_suffix(".pdf")
-                        break
         self.prefix = meta.get("json_prefix") or folder.name
 
     @staticmethod
-    def pdf_name(path_like: str) -> str:
-        p = Path(path_like)
-        return p.name
+    def _pdf_stem(path_like: str) -> str:
+        return Path(path_like).name
 
     def labels_file(self) -> Path:
         return self.folder / f"{self.prefix}_labels.json"
