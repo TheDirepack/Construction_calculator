@@ -23,6 +23,9 @@ Actions per proposal and what they mean for training:
   ``reject_reason="no_device"`` (a location negative).
 * **mark page blank** — every pending proposal on the page is rejected as
   ``no_device`` and the page is attested ``verified_no_symbols``.
+* **resize** — right device, wrong box size: the human drags a corrected
+  rectangle; the proposal's geometry is replaced (``geometry_source=human``)
+  and it stays pending until accepted.
 """
 from __future__ import annotations
 
@@ -165,15 +168,15 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  button{cursor:pointer} button:hover{background:#3a3a3a} button.on{outline:2px solid #8cf}
  .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}
  #main{display:flex;height:calc(100vh - 46px)}
- #side{width:270px;background:#1b1b1b;overflow-y:auto;padding:8px;font-size:12px}
- #side .prop{padding:4px 6px;border-bottom:1px solid #333;cursor:pointer}
+ #side{width:170px;background:#1b1b1b;overflow-y:auto;padding:6px;font-size:11px}
+ #side .prop{padding:3px 4px;border-bottom:1px solid #333;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  #side .prop.sel{background:#444}
  #side .prop .cls{color:#8cf}
  #side .prop .conf{float:right}
  #stage{flex:1;overflow:auto;position:relative;text-align:center}
  #stack{position:relative;display:inline-block}
  #stack img{display:block}
- canvas{position:absolute;inset:0;width:100%;height:100%}
+ canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
  #status{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:6px 14px;color:#9f9;min-height:18px;font-size:13px}
 </style></head><body>
 <header>
@@ -185,6 +188,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <button data-act="wrong_label" class="wl" title="a device is there but the class is wrong">Wrong label (W)</button>
  <button data-act="no_device" class="nd" title="nothing at this spot">No device (N)</button>
  <button data-act="blank" class="blk" title="this page has no devices at all">Page blank (K)</button>
+ <button id="nextdev" title="jump to the next pending proposal — next box, next page with proposals, or next document">Next device (J)</button>
  <span id="pending"></span>
  <button id="scan" title="Run one GPU batch: the next 16 unscanned PDFs">Scan 16 more</button>
 </header>
@@ -192,7 +196,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <div id="side"><b>Model proposals on this page</b><div id="list"></div></div>
  <div id="stage"><div id="stack"><img id="pageimg"><canvas id="cv"></canvas></div></div>
 </div>
-<div id="status">click a box to select &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank</div>
+<div id="status">click a box to select &middot; drag a new rectangle over the selected proposal to fix its size &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank &middot; J next device</div>
 <script src="/ui.js"></script></body></html>"""
 
 UI_JS = r"""let docs=[], doc=null, pageCount=1, page=1, zoom=1.0, boxes=[], sel=-1,
@@ -211,15 +215,44 @@ async function loadDocs(){
     o.textContent=`${d.pdf_name} (${d.pending})`; sel.appendChild(o);
   }
 }
-async function show(d, p){
+function viewCenterFrac(){
+  const stage=$('stage'), stack=$('stack');
+  const s=stage.getBoundingClientRect(), k=stack.getBoundingClientRect();
+  return {
+    fx: Math.min(1, Math.max(0, (s.left+s.width/2 - k.left) / (k.width||1))),
+    fy: Math.min(1, Math.max(0, (s.top+s.height/2 - k.top) / (k.height||1))),
+  };
+}
+function centerView(f){
+  if(!f) return;
+  const stage=$('stage'), stack=$('stack');
+  const k=stack.getBoundingClientRect(), s=stage.getBoundingClientRect();
+  stage.scrollBy({left: k.left + f.fx*k.width - (s.left+s.width/2),
+                  top:  k.top  + f.fy*k.height - (s.top+s.height/2)});
+}
+function centerOnBox(b, select){
+  const stage=$('stage'), stack=$('stack'), c=$('cv');
+  const k=stack.getBoundingClientRect(), s=stage.getBoundingClientRect();
+  const px=c.getBoundingClientRect().width/(c.width||1);
+  const [x0,y0,x1,y1]=sbox(b);
+  const cx=k.left + (x0+(x1-x0)/2)*px, cy=k.top + (y0+(y1-y0)/2)*px;
+  stage.scrollBy({left: cx-(s.left+s.width/2), top: cy-(s.top+s.height/2)});
+  if(select){ sel=boxes.indexOf(b); draw(); renderList(); }
+}
+async function show(d, p, opts){
+  opts=opts||{};
   if(d!==undefined&&d!==null)doc=d; if(p)page=p;
+  const keep=opts.focusFirst ? null : viewCenterFrac();
   const meta=await api('/page?d='+encodeURIComponent(doc)+'&p='+page+'&zoom='+zoom);
   pageCount=meta.page_count||1; boxes=meta.boxes||[]; dimW=meta.image_width||0; dimH=meta.image_height||0; sel=-1;
   $('pg').value=page; $('pc').textContent='/ '+pageCount;
   $('pending').textContent=boxes.length+' pending';
   const img=$('pageimg');
   img.onload=()=>{imgW=img.naturalWidth; imgH=img.naturalHeight;
-    const c=$('cv'); c.width=imgW; c.height=imgH; draw(); renderList();};
+    const c=$('cv'); c.width=imgW; c.height=imgH; draw(); renderList();
+    if(opts.focusFirst && boxes.length){ sel=0; draw(); renderList(); centerOnBox(boxes[0]); }
+    else centerView(keep);
+  };
   img.src='/render?d='+encodeURIComponent(doc)+'&p='+page+'&z='+zoom+'&t='+Date.now();
   if(img.complete) img.onload();
 }
@@ -253,15 +286,69 @@ document.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click',()
    act('wrong_label',{family:f,variant:v||''}); return;}
  act(a);
 }));
-$('cv').addEventListener('click',e=>{
+function cvsPoint(e){
  const c=$('cv'),r=c.getBoundingClientRect();
- const x=(e.clientX-r.left)*c.width/r.width, y=(e.clientY-r.top)*c.height/r.height;
- const tol=24*scaleF(); let best=-1, bd=tol*tol;
+ return {x:(e.clientX-r.left)*c.width/r.width, y:(e.clientY-r.top)*c.height/r.height};
+}
+function clickSelect(e){
+ const p=cvsPoint(e); const tol=24*scaleF(); let best=-1, bd=tol*tol;
  boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=sbox(b);
-  const dx=Math.max(x0-x,0,x-x1), dy=Math.max(y0-y,0,y-y1);
+  const dx=Math.max(x0-p.x,0,p.x-x1), dy=Math.max(y0-p.y,0,p.y-y1);
   const d=dx*dx+dy*dy; if(d<bd){bd=d;best=i;}});
  if(best>=0){sel=best; draw(); renderList();}
+}
+let drag=null;
+$('cv').addEventListener('mousedown',e=>{
+ if(e.button!==0)return;
+ const p=cvsPoint(e);
+ drag={x0:p.x,y0:p.y,x1:p.x,y1:p.y,moved:false};
+ e.preventDefault();
 });
+window.addEventListener('mousemove',e=>{
+ if(!drag)return;
+ const p=cvsPoint(e);
+ if(Math.abs(p.x-drag.x0)+Math.abs(p.y-drag.y0)>6)drag.moved=true;
+ drag.x1=p.x; drag.y1=p.y;
+ draw();
+ if(drag.moved){const g=$('cv').getContext('2d');
+  g.strokeStyle='#4af';g.lineWidth=4;g.setLineDash([10,6]);
+  g.strokeRect(Math.min(drag.x0,drag.x1),Math.min(drag.y0,drag.y1),
+               Math.abs(drag.x1-drag.x0),Math.abs(drag.y1-drag.y0));
+  g.setLineDash([]);}
+});
+window.addEventListener('mouseup',e=>{
+ if(!drag)return;
+ const d=drag; drag=null;
+ if(!d.moved){clickSelect(e);return;}
+ if(sel<0){status('select a proposal first (click it), then drag the corrected box');draw();return;}
+ const inv=1/scaleF();
+ const store=[Math.min(d.x0,d.x1),Math.min(d.y0,d.y1),Math.max(d.x0,d.x1),Math.max(d.y0,d.y1)]
+   .map(v=>Math.round(v*inv*100)/100);
+ if(store[2]-store[0]<2||store[3]-store[1]<2){status('dragged box is too small');draw();return;}
+ const b=boxes[sel];
+ api('/act',{d:doc,page:page,action:'resize',instance_id:b.instance_id,bbox:store})
+  .then(r=>{ if(r.note){b.bbox=store;status(r.note);draw();renderList();}
+             else status(r.error||'resize failed'); })
+  .catch(err=>status(String(err.message||err)));
+});
+async function nextDevice(){
+ if(boxes.length){
+  const nxt=sel+1;          // sel=-1 -> first box; else the following one
+  if(nxt<boxes.length){centerOnBox(boxes[nxt],true);return;}
+ }
+ try{
+  const pages=await api('/pages?d='+encodeURIComponent(doc));
+  const next=pages.filter(p=>p.pending>0&&p.page>page).map(p=>p.page);
+  if(next.length){await show(doc,next[0],{focusFirst:true});return;}
+ }catch(e){}
+ const i=docs.map(x=>x.name).indexOf(doc);
+ for(let k=1;k<=docs.length;k++){
+  const cand=docs[(i+k)%docs.length];
+  if(cand.pending>0){$('doc').value=cand.name;await openDoc(cand.name,cand.first_pending);return;}
+ }
+ status('no pending proposals left anywhere');
+}
+$('nextdev').addEventListener('click',()=>{nextDevice();});
 document.addEventListener('keydown',e=>{
  if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
  const k=e.key.toLowerCase();
@@ -269,6 +356,7 @@ document.addEventListener('keydown',e=>{
  else if(k==='w')document.querySelector('[data-act=wrong_label]').click();
  else if(k==='n')document.querySelector('[data-act=no_device]').click();
  else if(k==='k')document.querySelector('[data-act=blank]').click();
+ else if(k==='j')nextDevice();
  else if(k==='arrowright'||k==='pagedown'){page=Math.min(pageCount,page+1);show();}
  else if(k==='arrowleft'||k==='pageup'){page=Math.max(1,page-1);show();}
 });
@@ -360,6 +448,18 @@ class Handler(BaseHTTPRequestHandler):
                                 default=0)
                     out.append({"name": d.name, "pdf_name": pdf.name if pdf else d.name,
                                 "pending": n, "first_pending": first})
+                self._json(200, out)
+            elif url.path == "/pages":
+                pdir = self._pdir(q.get("d"))
+                pages = _pages(pdir)
+                out = [{"page": int(p), "pending": len(_pending(pages[p]))}
+                       for p in sorted(pages)]
+                pdf = _pdf_for(pdir, self.data_root)
+                count = fitz.open(pdf).page_count if pdf else 0
+                known = {o["page"] for o in out}
+                out.extend({"page": i, "pending": 0}
+                           for i in range(1, count + 1) if i not in known)
+                out.sort(key=lambda o: o["page"])
                 self._json(200, out)
             elif url.path == "/page":
                 pdir = self._pdir(q.get("d"))
@@ -474,6 +574,26 @@ class Handler(BaseHTTPRequestHandler):
                 pdata["verified_no_symbols"] = True
                 pdata["annotation_completeness_verified"] = True
                 note = f"page marked blank; {n} proposals rejected as no_device"
+            elif action == "resize":
+                # right device, wrong box size: the human redraws the box; the
+                # proposal keeps its class and stays pending until accepted.
+                hit = next((i for i in _pending(pdata)
+                            if i.get("instance_id") == instance_id), None)
+                if hit is None:
+                    raise ValueError(f"no pending proposal {instance_id!r}")
+                bbox = [float(v) for v in (body.get("bbox") or [])]
+                if len(bbox) != 4:
+                    raise ValueError("resize needs bbox [x0, y0, x1, y1] in page pixels")
+                w = float(pdata.get("image_width") or 0)
+                h = float(pdata.get("image_height") or 0)
+                if w > 0 and h > 0:
+                    bbox = [min(max(bbox[0], 0.0), w), min(max(bbox[1], 0.0), h),
+                            min(max(bbox[2], 0.0), w), min(max(bbox[3], 0.0), h)]
+                if bbox[2] - bbox[0] < 2 or bbox[3] - bbox[1] < 2:
+                    raise ValueError("resized box is too small")
+                hit["bbox_xyxy"] = [round(v, 2) for v in bbox]
+                hit["geometry_source"] = "human"
+                note = "box resized; A accepts it with the new geometry"
             else:
                 raise ValueError(f"unknown action {action!r}")
 
