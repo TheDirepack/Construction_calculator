@@ -38,6 +38,10 @@ jobs:
         run: |
           mkdir -p ci-logs
           ./gradlew --console=plain --stacktrace test testDebugUnitTest 2>&1 | tee ci-logs/jvm.log
+      - name: Check Lint and shrunk release build
+        shell: bash
+        run: |
+          ./gradlew --console=plain --stacktrace lint :app:assembleRelease 2>&1 | tee ci-logs/release.log
       - name: Upload JVM diagnostics
         if: failure()
         uses: actions/upload-artifact@v4

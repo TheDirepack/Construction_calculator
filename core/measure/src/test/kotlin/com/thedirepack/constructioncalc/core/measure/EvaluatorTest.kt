@@ -4,6 +4,7 @@ import com.thedirepack.constructioncalc.core.math.Rational
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.math.BigInteger
 
 class EvaluatorTest {
 
@@ -124,6 +125,15 @@ class EvaluatorTest {
         assertThrows<CalcException.UnitMismatch> { eval("√ 5'") } // √LENGTH rejected
         assertThrows<CalcException.UnitMismatch> { eval("√ ( 1' × 1' × 1' )") } // √VOLUME rejected
         assertThrows<CalcException.Syntax> { eval("√ − 4") } // negative rejected
+    }
+
+    @Test fun squareRootScalesValuesOutsideDoubleRange() {
+        val huge = BigInteger.TEN.pow(400) + BigInteger.ONE
+        val hugeRoot = Evaluator.applySqrt(Quantity.number(Rational.of(huge))).value
+        assertEquals(1.0, (hugeRoot / Rational.of(BigInteger.TEN.pow(200))).toDouble(), 1e-15)
+
+        val tinyRoot = Evaluator.applySqrt(Quantity.number(Rational.of(BigInteger.ONE, huge))).value
+        assertEquals(1.0, (tinyRoot * Rational.of(BigInteger.TEN.pow(200))).toDouble(), 1e-15)
     }
 
     @Test fun mixedMetricAndImperialArithmetic() {

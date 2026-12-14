@@ -91,9 +91,11 @@ object ResistanceLength {
         val measuredOhms = measuredResistance * unit.ohmsPerUnit
         val effectiveOhms = if (roundTrip) measuredOhms / 2.0 else measuredOhms
         val lengthFt = (effectiveOhms / atTemp) * 1000.0
+        val lengthIn = lengthFt * 12.0
+        if (!lengthFt.isFinite() || lengthFt <= 0.0 || !lengthIn.isFinite() || lengthIn <= 0.0) return null
         return ResistanceLengthResult(
             lengthFt = lengthFt,
-            lengthIn = lengthFt * 12.0,
+            lengthIn = lengthIn,
             effectiveResistanceOhms = effectiveOhms,
             ohmsPerKftAtTemp = atTemp,
             ohmsPerKftAtReference = base,

@@ -134,7 +134,18 @@ object Evaluator {
         if (numRoot != null && denRoot != null) {
             return Rational.of(numRoot, denRoot)
         }
-        return Rational.of(sqrt(value.toDouble()))
+        val asDouble = value.toDouble()
+        if (asDouble.isFinite() && asDouble > 0.0) return Rational.of(sqrt(asDouble))
+
+        // Scale by an even power of two before converting, so extreme but finite rationals neither
+        // overflow to infinity nor underflow to zero. The scale is restored exactly after rooting.
+        val exponent = value.numerator.bitLength() - value.denominator.bitLength()
+        val shift = if (exponent % 2 == 0) exponent else exponent - 1
+        val scaledNumerator = if (shift < 0) value.numerator.shiftLeft(-shift) else value.numerator
+        val scaledDenominator = if (shift > 0) value.denominator.shiftLeft(shift) else value.denominator
+        val scaledRoot = Rational.of(sqrt(Rational.of(scaledNumerator, scaledDenominator).toDouble()))
+        val scale = Rational.of(BigInteger.ONE.shiftLeft(kotlin.math.abs(shift) / 2))
+        return if (shift > 0) scaledRoot * scale else scaledRoot / scale
     }
 
     /** Returns the exact integer square root of a non-negative [BigInteger], or null if not a perfect square. */

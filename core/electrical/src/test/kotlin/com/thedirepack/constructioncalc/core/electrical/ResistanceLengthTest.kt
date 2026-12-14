@@ -83,5 +83,7 @@ class ResistanceLengthTest {
         assertNull(ResistanceLength.calculate(0.0, size = ConductorSize.AWG_12))
         assertNull(ResistanceLength.calculate(-1.0, size = ConductorSize.AWG_12))
         assertNull(ResistanceLength.calculate(Double.NaN, size = ConductorSize.AWG_12))
+        assertNull(ResistanceLength.calculate(Double.MAX_VALUE, size = ConductorSize.AWG_12))
+        assertNull(ResistanceLength.calculate(Double.MIN_VALUE, ResistanceUnit.MILLIOHM, ConductorSize.AWG_12))
     }
 }

@@ -5,8 +5,8 @@ plugins {
 
 dependencies {
     api(libs.kotlinx.serialization.json)
-    // OpenCV's Java API. The app supplies the Android build (same release); tests use the desktop
-    // build, which carries its own native library.
+    // OpenCV's stable Java API. The app supplies the current 16 KB-aligned Android build; tests
+    // use OpenPnP's desktop build, which carries its own native library.
     compileOnly(libs.opencv.desktop)
     testImplementation(libs.opencv.desktop)
     testImplementation(libs.pdfbox.desktop)

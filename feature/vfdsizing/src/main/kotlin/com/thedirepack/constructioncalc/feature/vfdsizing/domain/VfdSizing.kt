@@ -170,6 +170,15 @@ object VfdSizing {
         val outputRequired = flc * OUTPUT_CONDUCTOR_FACTOR
         val breakerCalc = flc * BREAKER_FACTOR
         val fuseCalc = flc * DUAL_ELEMENT_FUSE_FACTOR
+        val singlePhaseGuidance = if (request.supplyPhase == AcPhases.SINGLE) minOutput * SINGLE_PHASE_DRIVE_MULTIPLIER else null
+        val overloadMax = fla?.let { it * OVERLOAD_FACTOR }
+        val nameplatePercent = fla?.let { 100.0 * it / flc }
+        val disconnectMin = inputBasis * DISCONNECT_FACTOR
+        val derived = listOfNotNull(
+            overloadOutput, normalDutyRating, inputBasis, inputRequired, outputRequired, breakerCalc, fuseCalc,
+            singlePhaseGuidance, overloadMax, nameplatePercent, disconnectMin,
+        )
+        if (derived.any { !it.isFinite() || it <= 0.0 }) return null
         return VfdResult(
             tableFlc = flc,
             minDriveOutputAmps = minOutput,
@@ -177,16 +186,16 @@ object VfdSizing {
             loadType = request.loadType,
             overloadOutputAmps = overloadOutput,
             normalDutyRatingAmps = normalDutyRating,
-            singlePhaseDriveGuidanceAmps = if (request.supplyPhase == AcPhases.SINGLE) minOutput * SINGLE_PHASE_DRIVE_MULTIPLIER else null,
-            overloadMaxAmps = fla?.let { it * OVERLOAD_FACTOR },
-            nameplatePercentOfTable = fla?.let { 100.0 * it / flc },
+            singlePhaseDriveGuidanceAmps = singlePhaseGuidance,
+            overloadMaxAmps = overloadMax,
+            nameplatePercentOfTable = nameplatePercent,
             inputBasisAmps = inputBasis,
             inputBasisIsEstimate = inputEstimate,
             inputAmpacityRequired = inputRequired,
             inputConductor = conductorFor(inputRequired, request.material, request.termination),
             outputAmpacityRequired = outputRequired,
             outputConductor = conductorFor(outputRequired, request.material, request.termination),
-            disconnectMinAmps = inputBasis * DISCONNECT_FACTOR,
+            disconnectMinAmps = disconnectMin,
             breakerMaxCalcAmps = breakerCalc,
             breakerMax = StandardOcpd.nextUp(breakerCalc),
             fuseMaxCalcAmps = fuseCalc,

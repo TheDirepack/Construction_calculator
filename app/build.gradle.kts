@@ -35,6 +35,8 @@ android {
         compose = true
         buildConfig = true
     }
+
+    lint.error += "Aligned16KB"
 }
 
 dependencies {

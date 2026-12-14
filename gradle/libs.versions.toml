@@ -12,8 +12,8 @@ kotlinxCoroutines = "1.11.0"
 pdfBoxAndroid = "2.0.27.0"
 # Same PDFBox release as the Android port, for desktop tests of the same drawing callbacks.
 pdfBox = "2.0.27"
-# Android build and its desktop twin (same release, same Java API).
-opencv = "4.9.0"
+# Android uses 16 KB-aligned native binaries; desktop tests use the latest OpenPnP build.
+opencv = "4.12.0"
 opencvDesktop = "4.9.0-0"
 
 [libraries]

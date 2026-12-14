@@ -12,4 +12,9 @@ class VfdSizingEdgeCaseTest {
         assertTrue(VfdSizing.problems(base.copy(driveInputAmps = Double.POSITIVE_INFINITY)).isNotEmpty())
         assertNull(VfdSizing.calculate(base.copy(nameplateFla = Double.POSITIVE_INFINITY)))
     }
+
+    @Test fun rejectsCurrentCalculationsThatOverflowDouble() {
+        assertNull(VfdSizing.calculate(base.copy(nameplateFla = Double.MAX_VALUE)))
+        assertNull(VfdSizing.calculate(base.copy(driveInputAmps = Double.MAX_VALUE)))
+    }
 }

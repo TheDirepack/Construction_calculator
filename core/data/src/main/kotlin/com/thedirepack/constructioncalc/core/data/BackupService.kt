@@ -87,7 +87,13 @@ class BackupService internal constructor(
                 emptyList()
             },
             toolData = if (sections.toolData) {
-                toolBackups.mapNotNull { (id, backup) -> runCatching { backup.export() }.getOrNull()?.let { id to it } }.toMap()
+                toolBackups.mapNotNull { (id, backup) ->
+                    try {
+                        backup.export()?.let { id to it }
+                    } catch (error: Exception) {
+                        throw IOException("Couldn't export tool data for $id.", error)
+                    }
+                }.toMap()
             } else {
                 emptyMap()
             },
