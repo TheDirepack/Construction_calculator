@@ -528,11 +528,13 @@ def main(argv: list[str] | None = None) -> int:
     class S(ThreadingHTTPServer):
         daemon_threads = True
 
+    # Handler reads these as class attributes; instances never see attributes
+    # set on the server object.
+    Handler.proposals_root = proot
+    Handler.data_root = data_root
+    Handler.store = data_root / "1_blueprints"
+    Handler.weights = weights
     server = S((args.host, args.port), Handler)
-    server.proposals_root = proot
-    server.data_root = data_root
-    server.store = data_root / "1_blueprints"
-    server.weights = weights
     print(f"model proposal review: http://{args.host}:{args.port}/  proposals={proot}",
           flush=True)
     try:
