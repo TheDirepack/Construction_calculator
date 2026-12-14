@@ -198,7 +198,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
 UI_JS = r"""let docs=[], doc=null, pageCount=1, page=1, zoom=1.0, boxes=[], sel=-1,
     imgW=1, imgH=1, dimW=0, dimH=0;
 const $=id=>document.getElementById(id);
-function api(path, body){return fetch(path, body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:path)
+function api(path, body){return fetch(path, body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:undefined)
  .then(r=>{if(!r.ok)return r.json().then(e=>Promise.reject(new Error(e.error||r.status)));return r.json()})}
 function status(s){$('status').textContent=s}
 function scaleF(){ return (dimW>0 && imgW>0) ? imgW/dimW : 1; }
