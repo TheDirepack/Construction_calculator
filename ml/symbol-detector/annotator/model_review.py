@@ -34,6 +34,8 @@ import json
 import re
 import socket
 import struct
+import subprocess
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
