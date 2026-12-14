@@ -334,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = []
                 for doc in docs:
                     n = sum(pending_count(doc, p) for p in doc.pages())
-                    out.append({"name": doc.name, "pdf_name": doc.pdf_name, "pending": n})
+                    out.append({"name": doc.name, "pdf_name": doc.pdf.name, "pending": n})
                 self._json(200, out)
             elif url.path == "/page":
                 doc = self._doc(docs, q.get("d"))
