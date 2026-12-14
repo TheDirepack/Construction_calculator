@@ -468,10 +468,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _start_scan(self) -> dict:
         script = Path(__file__).resolve().parent.parent / "scripts_prelabel_batch.py"
+        store = self.data_root / "1_blueprints"
         cmd = [sys.executable, str(script),
-               "--store", str(self.proposals_root.parent),
+               "--store", str(store),
                "--data-root", str(self.data_root),
-               "--weights", os.environ.get("MODEL_WEIGHTS", "work/phase2_v10_r1/runs/phase2_v10_r1/weights/best_real.pt"),
+               "--weights", str(self.server.weights),
                "--model-tag", "prelabel_v10_r1",
                "--out", str(self.proposals_root)]
         log = self.proposals_root / "prelabel_scan.log"
@@ -493,6 +494,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="blueprints_and_libraries root (locates each PDF)")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8766)
+    p.add_argument("--weights", type=Path, required=True,
+                   help="the detector checkpoint the pre-labeller scans with")
     args = p.parse_args(argv)
 
     proot = args.proposals_dir.expanduser().resolve()
@@ -505,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
     server = S((args.host, args.port), Handler)
     server.proposals_root = proot
     server.data_root = data_root
+    server.weights = args.weights.resolve() if args.weights else None
     print(f"model proposal review: http://{args.host}:{args.port}/  proposals={proot}",
           flush=True)
     try:
