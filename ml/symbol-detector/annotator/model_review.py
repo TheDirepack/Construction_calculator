@@ -279,7 +279,10 @@ $('zin').addEventListener('click',()=>{zoom=Math.min(4,zoom*1.25);zoomLabel();sh
 $('zout').addEventListener('click',()=>{zoom=Math.max(0.25,zoom/1.25);zoomLabel();show();});
 $('zfit').addEventListener('click',()=>{zoom=1.0;zoomLabel();show();});
 function zoomLabel(){$('zoomv').textContent=zoom.toFixed(2).replace(/0+$/,'').replace(/\.$/,'')+'x';}
-$('doc').addEventListener('change',()=>{page=1;show($('doc').value,1);});
+$('doc').addEventListener('change',()=>{
+  const d=docs.find(x=>x.name===$('doc').value);
+  openDoc($('doc').value, d?d.first_pending:1);
+});
 $('scan').addEventListener('click',()=>{
  status('starting a scan batch on the GPU…');
  fetch('/scan').then(r=>r.json()).then(r=>{
@@ -294,7 +297,13 @@ function pollScan(){ fetch('/scan_status').then(r=>r.json()).then(st=>{
     loadDocs().then(()=>show(doc,page)); }
 });}
 pollScan();
-loadDocs().then(()=>{ if(docs.length){doc=docs.find(x=>x.pending>0)?.name||docs[0].name; show(doc,1);} });"""
+function openDoc(name, firstPending){
+  page=firstPending&&firstPending>0?firstPending:1;
+  show(name, page);
+}
+loadDocs().then(()=>{ if(docs.length){
+  const d=docs.find(x=>x.pending>0)||docs[0];
+  openDoc(d.name, d.first_pending); } });"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -347,8 +356,10 @@ class Handler(BaseHTTPRequestHandler):
                     pages = _pages(d)
                     n = sum(len(_pending(p)) for p in pages.values())
                     pdf = _pdf_for(d, self.data_root)
+                    first = min((int(p) for p, data in pages.items() if _pending(data)),
+                                default=0)
                     out.append({"name": d.name, "pdf_name": pdf.name if pdf else d.name,
-                                "pending": n})
+                                "pending": n, "first_pending": first})
                 self._json(200, out)
             elif url.path == "/page":
                 pdir = self._pdir(q.get("d"))
