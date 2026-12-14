@@ -1,20 +1,22 @@
 """Standalone review server for model proposals — shows nothing else.
 
 Separate from ``annotator.web`` on purpose: this UI shows the full PDF with
-only the boxes the detector proposed (``review_source == "model"``), so grading
-is about the model's output and not about the human labels around it.
+only the boxes the detector proposed (``review_source == "model"``, still
+unreviewed), so grading is about the model's output and not about the human
+labels around it.
 
-Reads proposals from a SEPARATE proposal store (``--proposals-dir``), not the
-training label store — scanned proposals don't touch training data until the
-user grades them and the reviewed pages are explicitly pushed.
+It reads and writes a SEPARATE proposal store (``--proposals-dir``), never the
+training label store: the pre-labelling scan (scripts_prelabel_batch.py) writes
+its proposals there, grading decisions are recorded there, and nothing flows
+into training until reviewed pages are explicitly exported.
 
 Pages are rendered straight from the PDF at any zoom (cached), so every
-document of the label store is reviewable — labelled or not.
+document of the proposals store is reviewable — labelled or not.
 
 Actions per proposal and what they mean for training:
 
 * **accept** — the box is a real, correctly labelled device: it becomes a
-  human-verified positive.
+  human-verified positive (stored in the proposals store).
 * **reject wrong label** — a device IS at that spot but the class is wrong:
   ``reject_reason="wrong_label"`` (a class-negative example).
 * **reject no device** — there is nothing at that spot:
@@ -28,9 +30,7 @@ import argparse
 import fcntl
 import ipaddress
 import json
-import math
 import os
-import re
 import socket
 import struct
 import subprocess
@@ -85,10 +85,13 @@ def _is_trusted_host(host_name: str) -> bool:
         host_name in _local_interface_ips())
 
 
-# ------------------------------------------------------------------ proposal access
+# ------------------------------------------------------------------ proposals store
 def _load_json(path: Path) -> dict:
     if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return {}
     return {}
 
 
@@ -96,22 +99,6 @@ def _save_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
     tmp.replace(path)
-
-
-def _proposal_dir(proposals_root: Path, pdf_name: str) -> Path:
-    """The proposal folder for a PDF: <proposals_root>/<pdf_stem>_<hash12>/."""
-    import hashlib
-    pdf_path = proposals_root.parent / "1_blueprints" / pdf_name
-    if not pdf_path.is_file():
-        # search
-        for p in proposals_root.parent.glob("1_blueprints/*.pdf"):
-            if p.stem == Path(pdf_name).stem:
-                pdf_path = p
-                break
-    h = hashlib.sha256(pdf_path.read_bytes()[:1 << 20]).hexdigest()[:12] if pdf_path.is_file() else "unknown"
-    d = proposals_root / f"{Path(pdf_name).stem}_{h}"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
 
 
 def _labels_path(pdir: Path) -> Path:
@@ -130,17 +117,33 @@ def _pending(pdata: dict) -> list[dict]:
             and i.get("review_status") == PENDING]
 
 
-def _pdf_for(pdir: Path, proposals_root: Path) -> Path | None:
+def _pdf_for(pdir: Path, data_root: Path) -> Path | None:
     meta = _load_json(pdir / "document.json")
     doc = meta.get("document") or {}
-    pdf = doc.get("path") or ""
+    pdf = doc.get("path") or meta.get("file") or ""
     if pdf and Path(pdf).is_file():
         return Path(pdf)
     name = Path(pdf).name if pdf else ""
-    for p in proposals_root.parent.glob("1_blueprints/*.pdf"):
+    for p in data_root.glob("1_blueprints/*.pdf"):
         if p.name == name:
             return p
     return None
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (ValueError, TypeError, ProcessLookupError, PermissionError):
+        return False
+
+
+def _is_scan_pid(pid) -> bool:
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return False
+    return any(b"scripts_prelabel_batch" in part for part in raw)
 
 
 def _scan_state(proposals_root: Path) -> dict:
@@ -160,6 +163,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  header{display:flex;gap:8px;align-items:center;padding:6px 10px;background:#1b1b1b;flex-wrap:wrap}
  select,input,button{font-size:13px;padding:4px 8px;border-radius:6px;border:1px solid #444;background:#2a2a2a;color:#eee}
  button{cursor:pointer} button:hover{background:#3a3a3a} button.on{outline:2px solid #8cf}
+ .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}
  #main{display:flex;height:calc(100vh - 46px)}
  #side{width:270px;background:#1b1b1b;overflow-y:auto;padding:8px;font-size:12px}
  #side .prop{padding:4px 6px;border-bottom:1px solid #333;cursor:pointer}
@@ -171,15 +175,18 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  #stack img{display:block}
  canvas{position:absolute;inset:0;width:100%;height:100%}
  #status{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:6px 14px;color:#9f9;min-height:18px;font-size:13px}
- .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}
 </style></head><body>
 <header>
  <label>Doc <select id="doc"></select></label>
  <button id="prev">&#8592;</button><input id="pg" style="width:52px"><span id="pc"></span><button id="next">&#8594;</button>
  <button id="zout">-</button><span id="zoomv">1.0x</span><button id="zin">+</button><button id="zfit">fit</button>
  <span style="flex:1"></span>
+ <button data-act="accept" class="acc" title="real device, correct class">Accept (A)</button>
+ <button data-act="wrong_label" class="wl" title="a device is there but the class is wrong">Wrong label (W)</button>
+ <button data-act="no_device" class="nd" title="nothing at this spot">No device (N)</button>
+ <button data-act="blank" class="blk" title="this page has no devices at all">Page blank (K)</button>
  <span id="pending"></span>
- <button id="scan" title="Run one GPU batch: the next 16 unlabelled PDFs">Scan 16 more</button>
+ <button id="scan" title="Run one GPU batch: the next 16 unscanned PDFs">Scan 16 more</button>
 </header>
 <div id="main">
  <div id="side"><b>Model proposals on this page</b><div id="list"></div></div>
@@ -188,11 +195,14 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
 <div id="status">click a box to select &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank</div>
 <script src="/ui.js"></script></body></html>"""
 
-UI_JS = r"""let docs=[], doc=null, pageCount=1, page=1, zoom=1.0, boxes=[], sel=-1, imgW=1, imgH=1;
+UI_JS = r"""let docs=[], doc=null, pageCount=1, page=1, zoom=1.0, boxes=[], sel=-1,
+    imgW=1, imgH=1, dimW=0, dimH=0;
 const $=id=>document.getElementById(id);
 function api(path, body){return fetch(path, body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:path)
  .then(r=>{if(!r.ok)return r.json().then(e=>Promise.reject(new Error(e.error||r.status)));return r.json()})}
 function status(s){$('status').textContent=s}
+function scaleF(){ return (dimW>0 && imgW>0) ? imgW/dimW : 1; }
+function sbox(b){ return b.bbox.map(v=>v*scaleF()); }
 async function loadDocs(){
   docs=await api('/docs');
   const sel=$('doc'); sel.innerHTML='';
@@ -204,17 +214,17 @@ async function loadDocs(){
 async function show(d, p){
   if(d!==undefined&&d!==null)doc=d; if(p)page=p;
   const meta=await api('/page?d='+encodeURIComponent(doc)+'&p='+page+'&zoom='+zoom);
-  pageCount=meta.page_count||1; boxes=meta.boxes||[]; sel=-1;
+  pageCount=meta.page_count||1; boxes=meta.boxes||[]; dimW=meta.image_width||0; dimH=meta.image_height||0; sel=-1;
   $('pg').value=page; $('pc').textContent='/ '+pageCount;
   $('pending').textContent=boxes.length+' pending';
   const img=$('pageimg');
-  img.onload=()=>{const c=$('cv'); imgW=img.naturalWidth; imgH=img.naturalHeight;
-    c.width=imgW; c.height=imgH; draw(); renderList();};
+  img.onload=()=>{imgW=img.naturalWidth; imgH=img.naturalHeight;
+    const c=$('cv'); c.width=imgW; c.height=imgH; draw(); renderList();};
   img.src='/render?d='+encodeURIComponent(doc)+'&p='+page+'&z='+zoom+'&t='+Date.now();
   if(img.complete) img.onload();
 }
 function draw(){const c=$('cv'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
- boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=b.bbox;const s=i===sel;
+ boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=sbox(b);const s=i===sel;
   g.strokeStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');g.lineWidth=s?6:3;
   g.strokeRect(x0,y0,x1-x0,y1-y0);
   g.fillStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');
@@ -230,18 +240,28 @@ function renderList(){const l=$('list');
 async function act(action,extra){ if(sel<0){status('select a box first (click it)');return;}
  const b=boxes[sel];
  const res=await api('/act',Object.assign({d:doc,page:page,action:action,instance_id:b.instance_id},extra||{}));
- status(res.note); boxes.splice(sel,1); sel=-1;
- $('pending').textContent=boxes.length+' pending'; draw(); renderList();
+ status(res.note||res.error||('failed: '+action));
+ if(res.note){ boxes.splice(sel,1); sel=-1;
+  $('pending').textContent=boxes.length+' pending'; draw(); renderList(); }
 }
 document.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click',()=>{
  const a=b.dataset.act;
  if(a==='blank'){ if(!confirm('Mark this page as having NO devices? Every pending proposal is rejected as no-device.'))return;
-   api('/blank',{d:doc,page:page}).then(r=>{status(r.note);show(doc,page);}); return;}
+   api('/act',{d:doc,page:page,action:'blank'}).then(r=>{status(r.note||r.error);show(doc,page);}); return;}
  if(a==='wrong_label'){ const c=prompt('Correct class (family.variant, blank = class-negative only):');
    if(c===null)return; const [f,v]=c?c.split('.'):[null,null];
    act('wrong_label',{family:f,variant:v||''}); return;}
  act(a);
 }));
+$('cv').addEventListener('click',e=>{
+ const c=$('cv'),r=c.getBoundingClientRect();
+ const x=(e.clientX-r.left)*c.width/r.width, y=(e.clientY-r.top)*c.height/r.height;
+ const tol=24*scaleF(); let best=-1, bd=tol*tol;
+ boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=sbox(b);
+  const dx=Math.max(x0-x,0,x-x1), dy=Math.max(y0-y,0,y-y1);
+  const d=dx*dx+dy*dy; if(d<bd){bd=d;best=i;}});
+ if(best>=0){sel=best; draw(); renderList();}
+});
 document.addEventListener('keydown',e=>{
  if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
  const k=e.key.toLowerCase();
@@ -258,17 +278,19 @@ $('pg').addEventListener('change',()=>{page=Math.max(1,Math.min(pageCount,parseI
 $('zin').addEventListener('click',()=>{zoom=Math.min(4,zoom*1.25);zoomLabel();show();});
 $('zout').addEventListener('click',()=>{zoom=Math.max(0.25,zoom/1.25);zoomLabel();show();});
 $('zfit').addEventListener('click',()=>{zoom=1.0;zoomLabel();show();});
+function zoomLabel(){$('zoomv').textContent=zoom.toFixed(2).replace(/0+$/,'').replace(/\.$/,'')+'x';}
 $('doc').addEventListener('change',()=>{page=1;show($('doc').value,1);});
 $('scan').addEventListener('click',()=>{
  status('starting a scan batch on the GPU…');
- api('/scan',{}).then(r=>{ if(!r.ok){status(r.error||'could not start');return;}
+ fetch('/scan').then(r=>r.json()).then(r=>{
+   if(!r.ok){status(r.error||'could not start');return;}
    status('scan batch started (pid '+r.pid+')'); pollScan(); });
 });
 function pollScan(){ fetch('/scan_status').then(r=>r.json()).then(st=>{
   if(st.running){ $('scan').textContent='scanning…'; $('scan').classList.add('on');
     setTimeout(pollScan, 15000); }
   else { $('scan').textContent='Scan 16 more'; $('scan').classList.remove('on');
-    status('scan finished: '+JSON.stringify(st.last||{}));
+    if(st.last) status('last scan: '+JSON.stringify(st.last));
     loadDocs().then(()=>show(doc,page)); }
 });}
 pollScan();
@@ -276,9 +298,11 @@ loadDocs().then(()=>{ if(docs.length){doc=docs.find(x=>x.pending>0)?.name||docs[
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ModelReview/1.2"
+    server_version = "ModelReview/1.3"
     proposals_root: Path = Path(".")
     data_root: Path = Path(".")
+    store: Path = Path(".")
+    weights: Path | None = None
 
     def _trusted_host(self) -> bool:
         host = self.headers.get("Host", "").lower()
@@ -300,20 +324,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pdir(self, name: str) -> Path:
         for d in self.proposals_root.iterdir():
-            if d.is_dir() and d.name == name:
+            if d.is_dir() and d.name == name and (d / "document.json").is_file():
                 return d
         raise ValueError(f"unknown document {name!r}")
-
-    def _pdf(self, pdir: Path) -> Path:
-        meta = _load_json(pdir / "document.json")
-        doc = meta.get("document") or {}
-        pdf = doc.get("path") or meta.get("file") or ""
-        if pdf and Path(pdf).is_file():
-            return Path(pdf)
-        for p in self.data_root.glob("1_blueprints/*.pdf"):
-            if p.stem == pdir.name.split("_")[0]:
-                return p
-        raise FileNotFoundError(f"PDF for {pdir.name} not found")
 
     def do_GET(self) -> None:
         if not self._trusted_host():
@@ -329,24 +342,14 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/docs":
                 out = []
                 for d in sorted(self.proposals_root.iterdir()):
-                    if not d.is_dir() or d.name.startswith("."):
+                    if not d.is_dir() or not (d / "document.json").is_file():
                         continue
-                    lp = _labels_path(d)
                     pages = _pages(d)
                     n = sum(len(_pending(p)) for p in pages.values())
-                    pdf = _pdf_for(d, self.proposals_root)
-                    out.append({"name": d.name, "pdf_name": pdf.name if pdf else d.name, "pending": n})
+                    pdf = _pdf_for(d, self.data_root)
+                    out.append({"name": d.name, "pdf_name": pdf.name if pdf else d.name,
+                                "pending": n})
                 self._json(200, out)
-            elif url.path == "/pages":
-                pdir = self._pdir(q.get("d"))
-                pages = _pages(pdir)
-                out = []
-                for pno in sorted(pages):
-                    out.append({"page": pno, "pending": len(_pending(pages[pno]))})
-                for i in range(1, (_pdf_for(pdir, self.proposals_root) and fitz.open(self._pdf_for(pdir, self.proposals_root)).page_count or 1) + 1):
-                    if i not in pages:
-                        out.append({"page": i, "pending": 0})
-                self._json(200, sorted(out, key=lambda x: x["page"]))
             elif url.path == "/page":
                 pdir = self._pdir(q.get("d"))
                 page = int(q.get("p") or 1)
@@ -358,29 +361,34 @@ class Handler(BaseHTTPRequestHandler):
                           "variant": i.get("symbol_variant", ""),
                           "conf": float(i.get("model_confidence") or i.get("proposal_score") or 0)}
                          for i in _pending(pdata)]
-                pdf = self._pdf(pdir)
+                pdf = _pdf_for(pdir, self.data_root)
                 page_count = fitz.open(pdf).page_count if pdf else 1
                 self._json(200, {"doc": pdir.name, "page": page,
-                                 "page_count": page_count, "boxes": boxes})
+                                 "page_count": page_count,
+                                 "image_width": pdata.get("image_width"),
+                                 "image_height": pdata.get("image_height"),
+                                 "boxes": boxes})
             elif url.path == "/render":
                 pdir = self._pdir(q.get("d"))
                 page = int(q.get("p") or 1)
                 zoom = max(0.25, min(4.0, float(q.get("z") or 1.0)))
-                pdf = self._pdf(pdir)
-                cache_key = Path("/tmp/model_review_cache") / f"{pdir.name}_p{page:04d}_z{int(zoom*100)}.png"
-                if cache_key.is_file():
-                    self._send(200, cache_key.read_bytes(), "image/png")
+                pdf = _pdf_for(pdir, self.data_root)
+                if pdf is None:
+                    raise FileNotFoundError(f"PDF for {pdir.name} not found")
+                cache = Path("/tmp/model_review_cache") / f"{pdir.name}_p{page:04d}_z{int(zoom*100)}.png"
+                if cache.is_file():
+                    self._send(200, cache.read_bytes(), "image/png")
                     return
-                pg = fitz.open(pdf)[page - 1]
-                pix = pg.get_pixmap(dpi=int(BASE_DPI * zoom))
-                cache_key.parent.mkdir(parents=True, exist_ok=True)
-                cache_key.write_bytes(pix.tobytes("png"))
+                pix = fitz.open(pdf)[page - 1].get_pixmap(dpi=int(BASE_DPI * zoom))
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(pix.tobytes("png"))
                 self._send(200, pix.tobytes("png"), "image/png")
             elif url.path == "/scan":
                 self._json(200, self._start_scan())
             elif url.path == "/scan_status":
                 state = _scan_state(self.proposals_root)
-                running = state.get("scan_running") is True
+                pid = state.get("scan_pid")
+                running = bool(pid and _pid_alive(pid) and _is_scan_pid(pid))
                 self._json(200, {"running": running, "last": state.get("last_scan_result")})
             else:
                 self._json(404, {"error": "unknown endpoint"})
@@ -459,27 +467,38 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError(f"unknown action {action!r}")
 
             pages[page] = pdata
-            _save_json(_labels_path(pdir), {"pages": {str(k): v for k, v in pages.items()},
-                                           "document": _load_json(pdir / "document.json").get("document", {})})
-            remaining = len(_pending(pdata))
-            self._json(200, {"ok": True, "note": note, "remaining": remaining})
+            raw = _load_json(_labels_path(pdir))
+            raw["pages"] = {str(k): v for k, v in pages.items()}
+            _save_json(_labels_path(pdir), raw)
+            self._json(200, {"ok": True, "note": note,
+                             "remaining": len(_pending(pdata))})
         except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
             self._json(409, {"error": str(exc)})
 
     def _start_scan(self) -> dict:
+        weights = self.weights
+        if weights is None or not Path(weights).is_file():
+            return {"ok": False, "error": f"detector weights not found: {weights}"}
+        state = _scan_state(self.proposals_root)
+        pid = state.get("scan_pid")
+        if pid and _pid_alive(pid) and _is_scan_pid(pid):
+            return {"ok": False, "error": f"a scan batch is already running (pid {pid})"}
         script = Path(__file__).resolve().parent.parent / "scripts_prelabel_batch.py"
-        store = self.data_root / "1_blueprints"
         cmd = [sys.executable, str(script),
-               "--store", str(store),
+               "--store", str(self.store),
+               "--proposals-dir", str(self.proposals_root),
                "--data-root", str(self.data_root),
-               "--weights", str(self.server.weights),
-               "--model-tag", "prelabel_v10_r1",
-               "--out", str(self.proposals_root)]
+               "--weights", str(weights),
+               "--model-tag", os.environ.get("MODEL_TAG", "prelabel_v10_r1")]
         log = self.proposals_root / "prelabel_scan.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         lf = open(log, "ab")
         proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT,
                                 start_new_session=True)
+        state = _scan_state(self.proposals_root)
+        state["scan_pid"] = proc.pid
+        state["scan_started"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        _save_scan_state(self.proposals_root, state)
         return {"ok": True, "pid": proc.pid, "log": str(log)}
 
     def log_message(self, fmt: str, *args) -> None:
@@ -491,16 +510,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--proposals-dir", type=Path, required=True,
                    help="separate proposal store root (NOT the training label store)")
     p.add_argument("--data-root", type=Path, required=True,
-                   help="blueprints_and_libraries root (locates each PDF)")
+                   help="blueprints_and_libraries root (locates each PDF and the 1_blueprints store)")
+    p.add_argument("--weights", type=Path,
+                   help="detector checkpoint the pre-labeller scans with (or $MODEL_WEIGHTS)")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8766)
-    p.add_argument("--weights", type=Path, required=True,
-                   help="the detector checkpoint the pre-labeller scans with")
     args = p.parse_args(argv)
 
     proot = args.proposals_dir.expanduser().resolve()
     data_root = args.data_root.expanduser().resolve()
     proot.mkdir(parents=True, exist_ok=True)
+    weights = args.weights or (
+        Path(os.environ["MODEL_WEIGHTS"]) if os.environ.get("MODEL_WEIGHTS") else None)
+    if weights is not None:
+        weights = weights.expanduser().resolve()
 
     class S(ThreadingHTTPServer):
         daemon_threads = True
@@ -508,7 +531,8 @@ def main(argv: list[str] | None = None) -> int:
     server = S((args.host, args.port), Handler)
     server.proposals_root = proot
     server.data_root = data_root
-    server.weights = args.weights.resolve() if args.weights else None
+    server.store = data_root / "1_blueprints"
+    server.weights = weights
     print(f"model proposal review: http://{args.host}:{args.port}/  proposals={proot}",
           flush=True)
     try:
