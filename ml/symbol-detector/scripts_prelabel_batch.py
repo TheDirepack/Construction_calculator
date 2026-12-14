@@ -41,21 +41,31 @@ def disk_free_gb(path: Path) -> float:
 
 
 def doc_state(doc_dir: Path) -> str:
-    """unlabelled | partial | labelled, from the pages a human has verified."""
+    """unlabelled | partial | labelled.
+
+    A document the pre-labeller has already proposed on counts as partial even
+    before a human looks at it, so the scan button always produces a *new*
+    batch instead of re-proposing on the same documents.
+    """
     labels = doc_dir / f"{_prefix(doc_dir)}_labels.json"
     if not labels.is_file():
         return "unlabelled"
     data = json.loads(labels.read_text(encoding="utf-8"))
     verified = 0
+    has_model_proposals = False
+    has_human = False
     for page in (data.get("pages") or {}).values():
         if (page.get("annotation_completeness_verified") is True
                 or page.get("verified_no_symbols") is True):
             verified += 1
+        for i in (page.get("instances") or []):
+            if i.get("review_source") == "model" and i.get("review_status") == "unreviewed":
+                has_model_proposals = True
+            if i.get("review_source") == "human":
+                has_human = True
     if verified:
         return "labelled"
-    if any(i.get("review_status") == "accepted" or i.get("review_source") == "human"
-           for p in (data.get("pages") or {}).values()
-           for i in (p.get("instances") or [])):
+    if has_human or has_model_proposals:
         return "partial"
     return "unlabelled"
 
