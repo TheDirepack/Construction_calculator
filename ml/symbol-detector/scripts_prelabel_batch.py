@@ -168,16 +168,21 @@ def stage(stem: str, target: Path, proposals_dir: Path) -> Path | None:
 
 def bootstrap(pdf: Path, proposals_dir: Path) -> Path | None:
     """Create the proposals-store folder for an unlabelled PDF by opening each
-    page through the annotator's own session (the web UI's rendering path)."""
-    from annotator.web import LabelingSession
+    page through the annotator's own session (the web UI's rendering path).
+
+    ``out_dir`` is pointed at the proposals store explicitly: a session's
+    default is the folder *beside the PDF*, which would write into the
+    training store.
+    """
+    from annotator.label_store import doc_folder_name
+    from annotator.web import LabelingSession, cached_sha256
     import fitz
 
-    session = LabelingSession(pdf=pdf, blueprints_dir=proposals_dir)
+    folder = proposals_dir / doc_folder_name(pdf, cached_sha256(pdf))
+    session = LabelingSession(pdf=pdf, out_dir=folder, auto_proposals=False)
     total = fitz.open(pdf).page_count
-    doc = None
     for index in range(min(total, MAX_PAGES_PER_PDF)):
-        doc, _revision, _image = session.page_document(index)
-    folder = Path(doc.folder) if doc else None
+        session.page_document(index)
     print(f"  bootstrapped {pdf.name}: {min(total, MAX_PAGES_PER_PDF)} of {total} pages -> {folder}",
           flush=True)
     return folder
