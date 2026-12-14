@@ -1,8 +1,11 @@
 """Standalone review server for model proposals — shows nothing else.
 
-Separate from ``annotator.web`` on purpose: this UI shows only the boxes the
-detector proposed (``review_source == "model"``), so grading is about the
-model's output and not about the human labels around it.
+Separate from ``annotator.web`` on purpose: this UI shows the full PDF with
+only the boxes the detector proposed (``review_source == "model"``), so grading
+is about the model's output and not about the human labels around it.
+
+Pages are rendered straight from the PDF at any zoom (cached), so every
+document of the label store is reviewable — labelled or not.
 
 Actions per proposal and what they mean for training:
 
@@ -21,10 +24,6 @@ Actions per proposal and what they mean for training:
 
 Rejected proposals are never re-proposed (the annotator's merge rules keep a
 box a person rejected anywhere out of future proposals).
-
-Hosted on the training box (the GPU) and reached over Netbird, so
-``--host 0.0.0.0`` is the default; the Host-header guard is the same one the
-main labeller uses (loopback, private, or one of this machine's own addresses).
 """
 from __future__ import annotations
 
@@ -40,6 +39,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import fitz
+
 from annotator import document_labels, label_store
 
 SIOCGIFADDR = 0x8915
@@ -48,6 +49,8 @@ _interface_ip_cache: tuple[float, frozenset[str]] = (0.0, frozenset())
 
 MODEL_SOURCE = "model"
 PENDING = "unreviewed"
+BASE_DPI = 150          # coordinates in the labels are pixels at this DPI
+RENDER_CACHE = Path("/tmp/model_review_cache")
 
 
 def _local_interface_ips() -> frozenset[str]:
@@ -88,83 +91,326 @@ def _is_trusted_host(host_name: str) -> bool:
 
 # ---------------------------------------------------------------- label access
 class Doc:
-    """One label-store document folder and its labels file."""
+    """One label-store document folder, its labels file and its source PDF."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, data_root: Path) -> None:
         self.folder = folder
         meta = json.loads((folder / "document.json").read_text(encoding="utf-8"))
         self.name = folder.name
-        pdf = meta.get("document", {}).get("file") or meta.get("file") or ""
-        self.pdf_name = Path(pdf).name if pdf else folder.name
+        doc_meta = meta.get("document") or {}
+        pdf = doc_meta.get("path") or doc_meta.get("file") or meta.get("file") or ""
+        self.pdf = Path(pdf)
+        if not self.pdf.is_file():
+            guess = data_root / self.pdf_name(self.pdf_name) if False else None
+            # fall back: look for the pdf by name under the data root
+            if not (self.pdf.is_file() if str(self.pdf) else False):
+                stem = self.pdf_name
+                for cand in (data_root / "1_blueprints" / stem,
+                             data_root / "1_blueprints" / "evaluation" / stem,
+                             data_root / "1_blueprints" / stem):
+                    if cand.with_suffix(".pdf").is_file():
+                        self.pdf = cand.with_suffix(".pdf")
+                        break
         self.prefix = meta.get("json_prefix") or folder.name
 
-    def page_entry(self, page: int) -> tuple[dict | None, str | None]:
-        entry, revision = document_labels.get_page(self.folder, self.prefix, page)
-        if entry is None:
-            labels = self.folder / f"{self.prefix}_labels.json"
-            if labels.is_file():
-                raw = json.loads(labels.read_text(encoding="utf-8"))
-                entry = (raw.get("pages") or {}).get(str(page))
-        return entry, revision
+    @staticmethod
+    def pdf_name(path_like: str) -> str:
+        p = Path(path_like)
+        return p.name
 
-    def pending_model_boxes(self, page: int) -> list[dict]:
-        entry, _ = self.page_entry(page)
-        if not entry:
-            return []
+    def labels_file(self) -> Path:
+        return self.folder / f"{self.prefix}_labels.json"
+
+    def labels(self) -> dict:
+        if self.labels_file().is_file():
+            return json.loads(self.labels_file().read_text(encoding="utf-8"))
+        return {}
+
+    def pages(self) -> dict[int, dict]:
+        return {int(k): v for k, v in (self.labels().get("pages") or {}).items()}
+
+    def page_count(self) -> int:
+        pages = self.pages()
+        if pages:
+            return max(pages)
+        meta = json.loads((self.folder / "document.json").read_text(encoding="utf-8"))
+        return int((meta.get("document") or {}).get("page_count") or 1)
+
+    def pending(self, page: int) -> list[dict]:
+        entry = self.pages().get(page) or {}
         return [i for i in (entry.get("instances") or [])
                 if i.get("review_source") == MODEL_SOURCE
                 and i.get("review_status") == PENDING]
 
     def image_path(self, page: int) -> Path | None:
-        entry, _ = self.page_entry(page)
-        name = (entry or {}).get("image_path")
+        entry = self.pages().get(page) or {}
+        name = entry.get("image_path")
         return (self.folder / name) if name else None
 
-    def page_count(self) -> int:
-        raw = self.folder / f"{self.prefix}_labels.json"
-        if raw.is_file():
-            data = json.loads(raw.read_text(encoding="utf-8"))
-            return len(data.get("pages") or {})
-        meta = json.loads((folder_meta(self.folder)).read_text(encoding="utf-8")) \
-            if folder_meta(self.folder).is_file() else {}
-        return int((meta.get("document") or {}).get("page_count") or 0)
+    def render(self, page: int, zoom: float) -> bytes:
+        """The page as PNG at BASE_DPI * zoom, cached on disk."""
+        cache_key = RENDER_CACHE / f"{self.name}_p{page:04d}_z{int(zoom*100)}.png"
+        if cache_key.is_file():
+            return cache_key.read_bytes()
+        doc = fitz.open(self.pdf)
+        pg = doc[page - 1]
+        pix = pg.get_pixmap(dpi=int(BASE_DPI * zoom))
+        cache_key.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_key.with_suffix(".tmp")
+        tmp.write_bytes(pix.tobytes("png"))
+        tmp.replace(cache_key)
+        return cache_key.read_bytes()
 
 
-def folder_meta(folder: Path) -> Path:
-    return folder / "document.json"
-
-
-def iter_docs(store: Path) -> list[Doc]:
+def iter_docs(store: Path, data_root: Path) -> list[Doc]:
     docs: list[Doc] = []
     for doc in label_store.iter_documents(store, skip_missing=True):
         try:
-            docs.append(Doc(doc.folder))
+            docs.append(Doc(doc.folder, data_root))
         except Exception:
             continue
     return docs
 
 
-def pending_by_doc(docs: list[Doc]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for doc in docs:
-        raw = doc.folder / f"{doc.prefix}_labels.json"
-        if not raw.is_file():
-            continue
-        data = json.loads(raw.read_text(encoding="utf-8"))
-        n = 0
-        for entry in (data.get("pages") or {}).values():
-            for inst in (entry.get("instances") or []):
-                if (inst.get("review_source") == MODEL_SOURCE
-                        and inst.get("review_status") == PENDING):
-                    n += 1
-        counts[doc.name] = n
-    return counts
+def pending_count(doc: Doc, page: int) -> int:
+    return len(doc.pending(page))
+
+
+# ------------------------------------------------------------------ web server
+UI = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model proposal review</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:0;background:#141414;color:#eee;overflow:hidden}
+ header{display:flex;gap:8px;align-items:center;padding:6px 10px;background:#1b1b1b;flex-wrap:wrap}
+ select,input,button{font-size:13px;padding:4px 8px;border-radius:6px;border:1px solid #444;background:#2a2a2a;color:#eee}
+ button{cursor:pointer} button:hover{background:#3a3a3a} button.on{outline:2px solid #8cf}
+ #zoom{width:64px}
+ #main{display:flex;height:calc(100vh - 46px)}
+ #side{width:270px;background:#1b1b1b;overflow-y:auto;padding:8px;font-size:12px}
+ #side table{border-collapse:collapse;width:100%} #side td,#side th{padding:3px 6px;border-bottom:1px solid #333;cursor:pointer;text-align:left}
+ #side tr.sel{background:#333}
+ #stage{flex:1;overflow:auto;position:relative;text-align:center}
+ #stack{position:relative;display:inline-block}
+ #stack img{display:block}
+ canvas{position:absolute;inset:0;width:100%;height:100%}
+ #status{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:6px 14px;color:#9f9;min-height:18px;font-size:13px}
+ #pending{margin-left:auto}
+ .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}
+</style></head><body>
+<header>
+ <label>Doc <select id="doc"></select></label>
+ <button id="prev">&#8592;</button><input id="pg" style="width:52px"><span id="pc"></span><button id="next">&#8594;</button>
+ <button id="zout">-</button><span id="zoomv">1.0x</span><button id="zin">+</button><button id="zfit">fit</button>
+ <span style="flex:1"></span>
+ <span id="pending"></span>
+ <button id="scan" title="Run one GPU batch: the next 16 documents by review state">Scan 16 more PDFs</button>
+</header>
+<div id="main">
+ <div id="side"><b>Proposals on this page</b><div id="list"></div></div>
+ <div id="stage"><div id="stack"><img id="pageimg"><canvas id="cv"></canvas></div></div>
+</div>
+<div id="status">click a box to select; keyboard: A accept &middot; W wrong label &middot; N no device &middot; K page blank</div>
+<script src="/ui.js"></script></body></html>"""
+
+UI_JS = r"""let docs=[], doc=null, pageCount=1, page=1, zoom=1.0, boxes=[], sel=-1, imgW=1, imgH=1;
+const $=id=>document.getElementById(id);
+function api(path, body){return fetch(path, body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:path).then(r=>{if(!r.ok)return r.json().then(e=>Promise.reject(e.error||r.status));return r.json()})}
+function status(s){$('status').textContent=s}
+function zoomLabel(){$('zoomv').textContent=zoom.toFixed(2)+'x'}
+async function loadDocs(){
+  docs=await api('/docs'); const sel=$('doc'); sel.innerHTML='';
+  for(const d of [...docs.filter(x=>x.pending>0), ...docs.filter(x=>!x.pending)]){
+    const o=document.createElement('option'); o.value=d.name;
+    o.textContent=`${d.pdf_name} (${d.pending} pending)`; sel.appendChild(o);
+  }
+}
+async function show(d, p, keepZoom){
+  doc=(d!==undefined&&d!==null)?d:doc; page=p||page;
+  const meta=await api('/page?d='+encodeURIComponent(doc)+'&p='+page+'&zoom='+zoom);
+  pageCount=meta.page_count; boxes=meta.boxes||[]; sel=-1;
+  $('pg').value=page; $('pc').textContent='/ '+pageCount;
+  $('pending').textContent=boxes.length+' pending on this page';
+  const img=$('pageimg');
+  img.onload=()=>{const c=$('cv'); imgW=img.naturalWidth; imgH=img.naturalHeight;
+    c.width=imgW; c.height=imgH; draw(); buildList();};
+  img.src='/render?d='+encodeURIComponent(doc)+'&p='+page+'&z='+zoom+'&t='+Date.now();
+  renderList();
+}
+function draw(){const c=$('cv'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
+ boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=b.bbox;const s=i===sel;
+  g.strokeStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');g.lineWidth=s?6:3;
+  g.strokeRect(x0,y0,x1-x0,y1-y0);
+  g.fillStyle=s?'#ff3b3b':(b.conf>=0.5?'#22cc44':'#ff8800');
+  g.font=`${Math.max(14,c.width/90)}px sans-serif`;
+  g.fillText(`${b.family}.${b.variant} ${b.conf.toFixed(2)}`,x0,Math.max(18,y0-6));});}
+function renderList(){const l=$('list');
+ l.innerHTML=boxes.length?'':'<i>no pending proposals on this page</i>';
+ boxes.forEach((b,i)=>{const tr=document.createElement('div');
+  tr.innerHTML=`<b>#${i}</b> ${b.family}.${b.variant} — ${b.conf.toFixed(2)}`;
+  tr.style.padding='3px'; tr.style.cursor='pointer';
+  tr.addEventListener('click',()=>{sel=i;draw();renderList();$('boxinfo','');});
+  l.appendChild(tr);});}
+function buildList(){renderList();}
+async function act(action,extra){ if(sel<0){status('select a box first (click it)');return;}
+ const b=boxes[sel];
+ const res=await api('/act',Object.assign({d:doc,page:page,action:action,instance_id:b.instance_id},extra||{}));
+ status(res.note); boxes.splice(sel,1); sel=-1;
+ $('pending').textContent=boxes.length+' pending on this page'; draw(); renderList();
+}
+document.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click',()=>{
+ const a=b.dataset.act;
+ if(a==='blank'){ if(!confirm('Mark this page as having NO devices? Every pending proposal is rejected as no-device.'))return;
+   api('/blank',{d:doc,page:page}).then(r=>{status(r.note);show(doc,page,true);}); return;}
+ if(a==='wrong_label'){ const c=prompt('Correct class (family.variant, blank = keep the box as a class-negative only):');
+   if(c===null)return; const [f,v]=c?c.split('.'):[null,null];
+   act('wrong_label',{family:f||null,variant:v||null}); return;}
+ act(a);
+}));
+document.addEventListener('keydown',e=>{
+ if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
+ const k=e.key.toLowerCase();
+ if(k==='a')act('accept');
+ else if(k==='w')document.querySelector('[data-act=wrong_label]').click();
+ else if(k==='n')document.querySelector('[data-act=no_device]').click();
+ else if(k==='k')document.querySelector('[data-act=blank]').click();
+ else if(k==='arrowright'||k==='pagedown'){page=Math.min(pageCount,page+1);show();}
+ else if(k==='arrowleft'||k==='pageup'){page=Math.max(1,page-1);show();}
+});
+$('prev').addEventListener('click',()=>{page=Math.max(1,page-1);show();});
+$('next').addEventListener('click',()=>{page=Math.min(pageCount,page+1);show();});
+$('pg').addEventListener('change',()=>{page=Math.max(1,Math.min(pageCount,parseInt($('pg').value)||1));show();});
+$('zin').addEventListener('click',()=>{zoom=Math.min(4,zoom*1.25);zoomLabel();show();});
+$('zout').addEventListener('click',()=>{zoom=Math.max(0.25,zoom/1.25);zoomLabel();show();});
+$('zfit').addEventListener('click',()=>{zoom=1.0;zoomLabel();show();});
+$('doc').addEventListener('change',()=>{page=1;show($('doc').value,1,true);});
+$('scan').addEventListener('click',()=>{
+ status('starting a scan batch on the GPU…');
+ api('/scan',{}).then(r=>{ if(!r.ok){status(r.error||'could not start');return;}
+   status('scan batch started (pid '+r.pid+')'); checkScan(); });
+});
+function checkScan(){ fetch('/scan_status').then(r=>r.json()).then(st=>{
+  if(st.running){ $('scan').textContent='scanning…'; $('scan').classList.add('on');
+    setTimeout(checkScan, 15000); }
+  else { $('scan').textContent='Scan 16 more PDFs'; $('scan').classList.remove('on');
+    loadDocs().then(()=>show(doc,page,true)); }
+});}
+checkScan();
+loadDocs().then(()=>{ if(docs.length){doc=docs.find(x=>x.pending>0)?.name||docs[0].name; show(doc,1);} });"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ModelReview/1.1"
+    store: Path = Path(".")
+    data_root: Path = Path(".")
+
+    def _trusted_host(self) -> bool:
+        host = self.headers.get("Host", "").lower()
+        name = host.split(":", 1)[0] if ":" in host else host
+        if ":" in host and host.split(":", 1)[1] not in ("", str(self.server.server_port)):
+            return False
+        return _is_trusted_host(name)
+
+    def _send(self, code: int, body: bytes, mime: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, payload) -> None:
+        self._send(code, json.dumps(payload, default=str).encode(), "application/json")
+
+    def _doc(self, docs: list[Doc], name: str | None) -> Doc:
+        if not name:
+            raise ValueError("missing document")
+        for doc in docs:
+            if doc.name == name:
+                return doc
+        raise ValueError(f"unknown document {name!r}")
+
+    def do_GET(self) -> None:
+        if not self._trusted_host():
+            self._json(403, {"error": "trusted host header required"})
+            return
+        url = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        docs = iter_docs(self.store, self.data_root)
+        try:
+            if url.path == "/":
+                self._send(200, UI.encode(), "text/html; charset=utf-8")
+            elif url.path == "/ui.js":
+                self._send(200, UI_JS.encode(), "text/javascript")
+            elif url.path == "/docs":
+                out = []
+                for doc in docs:
+                    n = sum(pending_count(doc, p) for p in doc.pages())
+                    out.append({"name": doc.name, "pdf_name": doc.pdf_name, "pending": n})
+                self._json(200, out)
+            elif url.path == "/page":
+                doc = self._doc(docs, q.get("d"))
+                page = int(q.get("p") or 1)
+                boxes = [{"instance_id": i["instance_id"],
+                          "bbox": [float(v) for v in i["bbox_xyxy"]],
+                          "family": i.get("symbol_family", "?"),
+                          "variant": i.get("symbol_variant", ""),
+                          "conf": float(i.get("model_confidence") or i.get("proposal_score") or 0)}
+                         for i in doc.pending(page)]
+                self._json(200, {"doc": doc.name, "page": page,
+                                 "page_count": doc.page_count(), "boxes": boxes})
+            elif url.path == "/scan_status":
+                running = _scan_proc is not None and _scan_proc.poll() is None
+                self._json(200, {"running": running,
+                                 "last": _scan_proc.poll() if _scan_proc else None})
+            elif url.path == "/render":
+                doc = self._doc(docs, q.get("d"))
+                page = int(q.get("p") or 1)
+                zoom = max(0.25, min(4.0, float(q.get("z") or 1.0)))
+                self._send(200, doc.render(page, zoom), "image/png")
+            else:
+                self._json(404, {"error": "unknown endpoint"})
+        except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
+            self._json(409, {"error": str(exc)})
+
+    def do_POST(self) -> None:
+        if not self._trusted_host():
+            self._json(403, {"error": "trusted host header required"})
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            self._json(400, {"error": "bad json"})
+            return
+        docs = iter_docs(self.store, self.data_root)
+        try:
+            if self.path == "/act":
+                doc = self._doc(docs, body.get("d"))
+                self._json(200, apply_action(doc, int(body["page"]), body["action"],
+                                             body.get("instance_id"),
+                                             body.get("family"), body.get("variant")))
+            elif self.path == "/blank":
+                doc = self._doc(docs, body.get("d"))
+                self._json(200, mark_blank(doc, int(body["page"])))
+            elif self.path == "/scan":
+                self._json(200, start_scan())
+            elif self.path == "/stop_scan":
+                self._json(200, stop_scan())
+            else:
+                self._json(404, {"error": "unknown endpoint"})
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            self._json(409, {"error": str(exc)})
+
+    def log_message(self, fmt: str, *args) -> None:
+        pass
 
 
 def apply_action(doc: Doc, page: int, action: str, instance_id: str | None = None,
                  family: str | None = None, variant: str | None = None) -> dict:
     """Accept / reject (wrong label or no device) one pending model proposal."""
-    entry, revision = doc.page_entry(page)
+    pages = doc.pages()
+    entry = pages.get(page)
     if entry is None:
         raise ValueError(f"no page {page} in {doc.name}")
     instances = list(entry.get("instances") or [])
@@ -199,19 +445,25 @@ def apply_action(doc: Doc, page: int, action: str, instance_id: str | None = Non
 
     entry["instances"] = instances
     entry["rejected_proposals"] = rejected
-    stored, _ = document_labels.get_page(doc.folder, doc.prefix, page)
-    merged = dict(stored or {}, **{k: entry[k] for k in ("instances", "rejected_proposals")})
+    stored = doc.pages().get(page) or {}
+    merged = dict(stored, **{k: entry[k] for k in ("instances", "rejected_proposals")})
+    entry_, revision = None, None
+    raw = doc.labels_file()
+    data = json.loads(raw.read_text(encoding="utf-8"))
+    revision = data.get("revision")
     document_labels.write_page(doc.folder, doc.prefix, page, merged,
                                expected_revision=revision)
-    return {"ok": True, "note": note, "remaining": len([
-        i for i in instances
-        if i.get("review_source") == MODEL_SOURCE and i.get("review_status") == PENDING])}
+    remaining = sum(1 for i in merged.get("instances", [])
+                    if i.get("review_source") == MODEL_SOURCE
+                    and i.get("review_status") == PENDING)
+    return {"ok": True, "note": note, "remaining": remaining}
 
 
 def mark_blank(doc: Doc, page: int) -> dict:
     """The page has no devices: reject every pending proposal as no_device
     and attest the page verified-empty (the strongest negative)."""
-    entry, revision = doc.page_entry(page)
+    pages = doc.pages()
+    entry = pages.get(page)
     if entry is None:
         raise ValueError(f"no page {page} in {doc.name}")
     instances = list(entry.get("instances") or [])
@@ -233,266 +485,44 @@ def mark_blank(doc: Doc, page: int) -> dict:
     entry["rejected_proposals"] = rejected
     entry["verified_no_symbols"] = True
     entry["annotation_completeness_verified"] = True
-    stored, _ = document_labels.get_page(doc.folder, doc.prefix, page)
-    merged = dict(stored or {}, **{k: entry[k] for k in
-                                   ("instances", "rejected_proposals",
-                                    "verified_no_symbols",
-                                    "annotation_completeness_verified")})
-    document_labels.write_page(doc.folder, doc.prefix, page, merged,
-                               expected_revision=revision)
+    raw = doc.labels_file()
+    data = json.loads(raw.read_text(encoding="utf-8"))
+    document_labels.write_page(doc.folder, doc.prefix, page, entry,
+                               expected_revision=data.get("revision"))
     return {"ok": True, "note": f"page marked blank; {n} proposals rejected as no_device",
             "remaining": 0}
-
-
-# ------------------------------------------------------------------ web server
-UI = """<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Model proposal review</title>
-<style>
- body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
- header{display:flex;gap:12px;align-items:center;padding:8px 14px;background:#1b1b1b;position:sticky;top:0}
- select,input,button{font-size:14px;padding:6px 10px;border-radius:6px;border:1px solid #444;background:#2a2a2a;color:#eee}
- button{cursor:pointer} button:hover{background:#3a3a3a}
- #bar{margin-left:auto;display:flex;gap:8px;align-items:center}
- #stage{position:relative;display:inline-block} #stage img{display:block;max-width:100%}
- canvas{position:absolute;inset:0;width:100%;height:100%}
- #wrap{padding:10px;text-align:center}
- #status{padding:8px 14px;color:#9f9;min-height:20px}
- .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}
- table{border-collapse:collapse} td,th{padding:4px 10px;border-bottom:1px solid #333;text-align:left}
- a{color:#8cf}
-</style></head><body>
-<header>
- <label>Document <select id="doc"></select></label>
- <button id="prev">&#8592; Prev</button><span id="pageno"></span><button id="next">Next &#8594;</button>
- <button id="nextPending">Review &#8250; pending</button>
- <span id="bar"><span id="pending"></span></span>
-</header>
-<div id="status"></div>
-<div id="wrap"><div id="stage"><img id="pageimg"><canvas id="cv"></canvas></div></div>
-<div style="padding:8px 14px">
- <button class="acc" data-act="accept">A accept</button>
- <button class="wl" data-act="wrong_label">W reject: wrong label</button>
- <button class="nd" data-act="no_device">N reject: no device</button>
- <button class="blk" data-act="blank">K mark page blank (no devices)</button>
- <span id="boxinfo"></span>
-</div>
-<script src="/ui.js"></script></body></html>"""
-
-UI_JS = r"""let docs=[], doc=null, page=1, boxes=[], sel=-1, imgW=1, imgH=1;
-const $=id=>document.getElementById(id);
-function api(path, body){return fetch(path, body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:path).then(r=>{if(!r.ok)return r.json().then(e=>Promise.reject(e.error||r.status));return r.json()})}
-function status(s){$('status').textContent=s}
-async function loadDocs(){
-  docs=await api('/docs'); const sel=$('doc'); sel.innerHTML='';
-  for(const d of docs.filter(d=>d.pending>0).concat(docs.filter(d=>!d.pending))){
-    const o=document.createElement('option'); o.value=d.name;
-    o.textContent=`${d.name} (${d.pending} pending)`; sel.appendChild(o);
-  }
-}
-async function loadPages(){ if(!doc)return;
-  const pages=await api('/pages?d='+encodeURIComponent(doc));
-  return pages;
-}
-async function show(d, p){
-  doc=d||doc; page=p||page;
-  const data=await api('/page?d='+encodeURIComponent(doc)+'&p='+page);
-  boxes=data.boxes||[]; sel=-1;
-  $('pageimg').src='/img?d='+encodeURIComponent(doc)+'&p='+page+'&t='+Date.now();
-  $('pageimg').onload=()=>{const c=$('cv');imgW=$('pageimg').naturalWidth;imgH=$('pageimg').naturalHeight;
-    c.width=imgW;c.height=imgH;draw();};
-  $('pageno').textContent=`${doc} page ${page}`;
-  $('pending').textContent=boxes.length+' pending';
-  status('');
-}
-function draw(){const c=$('cv'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
- boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=b.bbox;const s=i===sel;
-  g.strokeStyle=s?'#ff4444':(b.conf>=0.5?'#22cc44':'#ff8800');g.lineWidth=s?6:3;
-  g.strokeRect(x0,y0,x1-x0,y1-y0);
-  g.fillStyle=s?'#ff4444':(b.conf>=0.5?'#22cc44':'#ff8800');
-  g.font=`${Math.max(14,c.width/90)}px sans-serif`;
-  g.fillText(`${b.family}.${b.variant} ${b.conf.toFixed(2)}`,x0,Math.max(18,y0-6));});}
-$('cv').addEventListener('click',e=>{const r=$('cv').getBoundingClientRect();
- const x=(e.clientX-r.left)*imgW/r.width, y=(e.clientY-r.top)*imgH/r.height;
- sel=boxes.findIndex(b=>x>=b.bbox[0]-4&&x<=b.bbox[2]+4&&y>=b.bbox[1]-4&&y<=b.bbox[3]+4);
- $('boxinfo').textContent=sel>=0?('selected: '+boxes[sel].family+'.'+boxes[sel].variant+' @ '+boxes[sel].conf.toFixed(2)):'';
- draw();});
-async function act(action,extra){ if(sel<0){status('select a box first (click it)');return;}
- const b=boxes[sel];
- const res=await api('/act',Object.assign({d:doc,page:page,action:action,instance_id:b.instance_id},extra||{}));
- status(res.note); boxes.splice(sel,1); sel=-1; $('pending').textContent=boxes.length+' pending'; draw();
- $('boxinfo').textContent='';
-}
-document.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click',()=>{
- const a=b.dataset.act;
- if(a==='blank'){ if(!confirm('Mark this page as having NO devices? Every pending proposal is rejected as no-device.'))return;
-   api('/blank',{d:doc,page:page}).then(r=>{status(r.note);boxes=[];$('pending').textContent='0 pending';}); return;}
- if(a==='wrong_label'){ const c=prompt('Correct class (family.variant, blank = keep box as class-negative):');
-   if(c===null)return; const [f,v]=c?c.split('.'):[null,null];
-   act('wrong_label',{family:f,variant:v||''}); return;}
- act(a);
-}));
-document.addEventListener('keydown',e=>{
- if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT')return;
- const k=e.key.toLowerCase();
- if(k==='a')act('accept');
- else if(k==='w')document.querySelector('[data-act=wrong_label]').click();
- else if(k==='n')document.querySelector('[data-act=no_device]').click();
- else if(k==='k')document.querySelector('[data-act=blank]').click();
-});
-$('prev').addEventListener('click',()=>{page=Math.max(1,page-1);show();});
-$('next').addEventListener('click',()=>{page=page+1;show();});
-$('nextPending').addEventListener('click',async()=>{
- const counts=await api('/docs'); const d=counts.find(x=>x.pending>0);
- if(!d){status('no pending proposals anywhere');return;}
- $('doc').value=d.name; page=1; show(d.name, 1);
-});
-$('doc').addEventListener('change',()=>{page=1;show($('doc').value,1);});
-loadDocs().then(()=>{ if(docs.length){doc=docs.find(x=>x.pending>0)?.name||docs[0].name; show(doc,1);} });
-"""
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "ModelReview/1.0"
-    store: Path = Path(".")
-
-    def _trusted_host(self) -> bool:
-        host = self.headers.get("Host", "").lower()
-        name = host.split(":", 1)[0] if ":" in host else host
-        if ":" in host and host.split(":", 1)[1] not in ("", str(self.server.server_port)):
-            return False
-        return _is_trusted_host(name)
-
-    def _send(self, code: int, body: bytes, mime: str) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _json(self, code: int, payload) -> None:
-        self._send(code, json.dumps(payload, default=str).encode(), "application/json")
-
-    def do_GET(self) -> None:
-        if not self._trusted_host():
-            self._json(403, {"error": "trusted host header required"})
-            return
-        url = urlsplit(self.path)
-        q = {k: v[0] for k, v in parse_qs(url.query).items()}
-        docs = iter_docs(self.server.store)
-        try:
-            if url.path == "/":
-                self._send(200, UI.encode(), "text/html; charset=utf-8")
-            elif url.path == "/ui.js":
-                self._send(200, UI_JS.encode(), "text/javascript")
-            elif url.path == "/docs":
-                counts = pending_by_doc(docs)
-                self._json(200, [{"name": n, "pending": c} for n, c in
-                                 sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))])
-            elif url.path == "/pages":
-                doc = self._doc(docs, q.get("d"))
-                raw = doc.folder / f"{doc.prefix}_labels.json"
-                data = json.loads(raw.read_text(encoding="utf-8")) if raw.is_file() else {}
-                out = []
-                for pno, entry in sorted((data.get("pages") or {}).items(),
-                                         key=lambda kv: int(kv[0])):
-                    n = sum(1 for i in (entry.get("instances") or [])
-                            if i.get("review_source") == MODEL_SOURCE
-                            and i.get("review_status") == PENDING)
-                    out.append({"page": int(pno), "pending": n,
-                                "blank": entry.get("verified_no_symbols") is True})
-                self._json(200, out)
-            elif url.path == "/page":
-                doc = self._doc(docs, q.get("d"))
-                page = int(q.get("p") or 1)
-                boxes = [{"instance_id": i["instance_id"],
-                          "bbox": [float(v) for v in i["bbox_xyxy"]],
-                          "family": i.get("symbol_family", "?"),
-                          "variant": i.get("symbol_variant", ""),
-                          "conf": float(i.get("model_confidence") or i.get("proposal_score") or 0)}
-                         for i in doc.pending_model_boxes(page)]
-                self._json(200, {"doc": doc.name, "page": page, "boxes": boxes})
-            elif url.path == "/img":
-                doc = self._doc(docs, q.get("d"))
-                img = doc.image_path(int(q.get("p") or 1))
-                if img is None or not img.is_file():
-                    self._json(404, {"error": "page image not rendered"})
-                    return
-                self._send(200, img.read_bytes(), "image/png")
-            elif url.path == "/next":
-                for doc in docs:
-                    raw = doc.folder / f"{doc.prefix}_labels.json"
-                    if not raw.is_file():
-                        continue
-                    data = json.loads(raw.read_text(encoding="utf-8"))
-                    for pno, entry in sorted((data.get("pages") or {}).items(),
-                                             key=lambda kv: int(kv[0])):
-                        if any(i.get("review_source") == MODEL_SOURCE
-                               and i.get("review_status") == PENDING
-                               for i in (entry.get("instances") or [])):
-                            self._json(200, {"d": doc.name, "page": int(pno)})
-                            return
-                self._json(200, {"d": None, "page": None})
-            else:
-                self._json(404, {"error": "unknown endpoint"})
-        except (ValueError, KeyError, FileNotFoundError) as exc:
-            self._json(409, {"error": str(exc)})
-
-    def do_POST(self) -> None:
-        if not self._trusted_host():
-            self._json(403, {"error": "trusted host header required"})
-            return
-        length = int(self.headers.get("Content-Length") or 0)
-        try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
-            self._json(400, {"error": "bad json"})
-            return
-        docs = iter_docs(self.server.store)
-        try:
-            if self.path == "/act":
-                doc = self._doc(docs, body.get("d"))
-                self._json(200, apply_action(doc, int(body["page"]), body["action"],
-                                             body.get("instance_id"),
-                                             body.get("family"), body.get("variant")))
-            elif self.path == "/blank":
-                doc = self._doc(docs, body.get("d"))
-                self._json(200, mark_blank(doc, int(body["page"])))
-            else:
-                self._json(404, {"error": "unknown endpoint"})
-        except (ValueError, KeyError, FileNotFoundError) as exc:
-            self._json(409, {"error": str(exc)})
-
-    def _doc(self, docs: list[Doc], name: str | None) -> Doc:
-        if not name:
-            raise ValueError("missing document")
-        for doc in docs:
-            if doc.name == name:
-                return doc
-        raise ValueError(f"unknown document {name!r}")
-
-    def log_message(self, fmt: str, *args) -> None:  # keep the console quiet
-        pass
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--store", type=Path, required=True,
                    help="label-store root whose devices/ folders hold the proposals")
+    p.add_argument("--data-root", type=Path, required=True,
+                   help="blueprints_and_libraries root (locates each PDF)")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8766)
+    p.add_argument("--weights", type=Path, required=True,
+                   help="the detector checkpoint the pre-labeller scans with")
+    p.add_argument("--out", type=Path, default=None,
+                   help="pre-labeller summary/output root (default work/model_proposals)")
     args = p.parse_args(argv)
 
     store = args.store.expanduser().resolve()
+    data_root = args.data_root.expanduser().resolve()
     if not store.is_dir():
         raise SystemExit(f"label store not found: {store}")
 
     class S(ThreadingHTTPServer):
         daemon_threads = True
 
+    global _STORE, _DATA_ROOT, _WEIGHTS, _OUT, _SCAN_LOG
+    _STORE, _DATA_ROOT = store, data_root
+    _WEIGHTS = args.weights.resolve() if args.weights else None
+    _OUT = args.out.resolve() if args.out else Path("work/model_proposals")
+    _SCAN_LOG = _OUT / "prelabel_scan.log"
     server = S((args.host, args.port), Handler)
     server.store = store
+    server.data_root = data_root
     print(f"model proposal review: http://{args.host}:{args.port}/  store={store}",
           flush=True)
     try:
