@@ -112,12 +112,30 @@ def export_document(pdir: Path, store: Path) -> tuple[Counter, list[dict]]:
     neg_rows: list[dict] = []
     name = pdir.name
     target = real_doc_dir(store, name)
-    if target is None:
-        counts['docs_without_training_folder'] += 1
-        return counts, neg_rows
-
     prop_pages = {int(k): v for k, v in
                   (_load_json(pdir / f'{_prefix(pdir)}_labels.json').get('pages') or {}).items()}
+    graded = any(p.get('instances') or p.get('rejected_proposals') for p in prop_pages.values())
+    if target is None:
+        if not graded:
+            return counts, neg_rows
+        # The PDF was scanned straight into the proposals store and never got
+        # a training-store folder. Graded content needs one: register the
+        # document with every graded page as a triage target.
+        import fitz
+
+        from annotator import label_store as ls
+        meta = _load_json(pdir / 'document.json')
+        pdf = ((meta.get('document') or {}).get('path') or meta.get('source')) or None
+        if not pdf or not Path(pdf).is_file():
+            counts['docs_without_pdf'] += 1
+            return counts, neg_rows
+        total = fitz.open(pdf).page_count
+        targets = {int(k): 'graded_review' for k in prop_pages if 1 <= int(k) <= total}
+        doc = ls.create_document(store, Path(pdf), targets=targets,
+                                 meta={'origin': 'graded_export'})
+        target = Path(doc.folder)
+        counts['bootstrapped_docs'] += 1
+
     if not prop_pages:
         return counts, neg_rows
 

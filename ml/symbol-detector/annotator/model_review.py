@@ -157,7 +157,7 @@ def _pending(pdata: dict) -> list[dict]:
 def _pdf_for(pdir: Path, data_root: Path) -> Path | None:
     meta = _load_json(pdir / "document.json")
     doc = meta.get("document") or {}
-    pdf = doc.get("path") or meta.get("file") or ""
+    pdf = doc.get("path") or meta.get("file") or meta.get("source") or ""
     if pdf and Path(pdf).is_file():
         return Path(pdf)
     name = Path(pdf).name if pdf else ""
