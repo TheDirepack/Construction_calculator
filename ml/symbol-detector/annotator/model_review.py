@@ -389,9 +389,21 @@ window.addEventListener('mouseup',e=>{
    .map(v=>Math.round(v*inv*100)/100);
  if(store[2]-store[0]<2||store[3]-store[1]<2){status('dragged box is too small');draw();return;}
  const b=boxes[sel];
+ // Right symbol, wrong box: the drag corrects the box AND accepts it, so the
+ // whole case is one gesture instead of drag-then-A.
  api('/act',{d:doc,page:page,action:'resize',instance_id:b.instance_id,bbox:store})
-  .then(r=>{ if(r.note){b.bbox=store;status(r.note);draw();renderList();}
-             else status(r.error||'resize failed'); })
+  .then(r=>{
+   if(!r.note){status(r.error||'resize failed');return;}
+   return api('/act',{d:doc,page:page,action:'accept',instance_id:b.instance_id});
+  })
+  .then(r=>{
+   if(r&&r.note){
+    boxes.splice(boxes.indexOf(b),1); sel=-1;
+    $('pending').textContent=boxes.length+' pending';
+    status('box corrected and accepted: '+b.family+'.'+b.variant);
+    draw(); renderList();
+   } else if(r&&r.error){ status('resized but accept failed: '+r.error); b.bbox=store; draw(); renderList(); }
+  })
   .catch(err=>status(String(err.message||err)));
 });
 async function nextDevice(){
