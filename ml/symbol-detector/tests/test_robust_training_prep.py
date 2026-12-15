@@ -87,6 +87,65 @@ def test_export_heldout_clean_stress_and_completeness_guard(tmp_path):
     with pytest.raises(FileExistsError):run(path,tmp_path/'yolo',samples=8)
 
 
+def test_preduplicated_corpus_skips_fingerprint_negative_dedup(tmp_path, monkeypatch):
+    """A corpus already compacted by scripts_compact_duplicates.py certifies
+    its own dedup: BPS_PREDEDUP_CORPUS=1 skips the manifest-time fingerprint
+    scan, so a re-encoded copy of a symbol-free sheet is kept, not dropped."""
+    import blueprint_symbols.dataset_manifest as dm
+    import fitz
+    # the same sheet rendered at two DPIs: identical fingerprints, different bytes
+    pdf = tmp_path / 'sheet.pdf'
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=260)
+    page.draw_circle(fitz.Point(100, 80), 10, color=(0, 0, 0), width=1)
+    page.draw_line(fitz.Point(100, 70), fitz.Point(100, 90), color=(0, 0, 0), width=1)
+    doc.save(str(pdf))
+    ann = []
+    for name, dpi in (('a', 150), ('b', 162)):
+        pix = fitz.open(pdf)[0].get_pixmap(dpi=dpi)
+        img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)
+        path = tmp_path / f'sheet_{name}.png'
+        cv2.imwrite(str(path), img)
+        data = {'image_path': path.name, 'image_width': pix.width,
+                'image_height': pix.height, 'project_family_id': 'bldg-dup',
+                'source_group_verified': True, 'source_type': 'synthetic_verified',
+                'exhaustive_families': ['receptacle'], 'verified_no_symbols': True,
+                'instances': []}
+        j = tmp_path / f'sheet_{name}.json'
+        j.write_text(json.dumps(data))
+        ann.append(j)
+    # a third independent group so the split has train/val/test to place
+    other = np.full((245, 315, 3), 255, np.uint8)
+    cv2.putText(other, 'BUILDING 2', (3, 235), cv2.FONT_HERSHEY_SIMPLEX, .4, (40, 0, 0), 1)
+    cv2.imwrite(str(tmp_path / 'other.png'), other)
+    data = {'image_path': 'other.png', 'image_width': 315, 'image_height': 245,
+            'project_family_id': 'bldg-2', 'source_group_verified': True,
+            'source_type': 'synthetic_verified', 'exhaustive_families': ['receptacle'],
+            'instances': [{'instance_id': 'i2', 'symbol_family': 'receptacle',
+                           'symbol_variant': 'duplex', 'bbox_xyxy': [76, 55, 96, 75]}]}
+    (tmp_path / 'other.json').write_text(json.dumps(data))
+    ann.append(tmp_path / 'other.json')
+    # and a fourth, so both modes keep at least three groups after any drop
+    third = np.full((245, 315, 3), 255, np.uint8)
+    cv2.putText(third, 'BUILDING 3', (3, 235), cv2.FONT_HERSHEY_SIMPLEX, .4, (80, 0, 0), 1)
+    cv2.imwrite(str(tmp_path / 'third.png'), third)
+    data = {'image_path': 'third.png', 'image_width': 315, 'image_height': 245,
+            'project_family_id': 'bldg-3', 'source_group_verified': True,
+            'source_type': 'synthetic_verified', 'exhaustive_families': ['receptacle'],
+            'instances': [{'instance_id': 'i3', 'symbol_family': 'receptacle',
+                           'symbol_variant': 'duplex', 'bbox_xyxy': [76, 55, 96, 75]}]}
+    (tmp_path / 'third.json').write_text(json.dumps(data))
+    ann.append(tmp_path / 'third.json')
+    monkeypatch.delenv('BPS_PREDEDUP_CORPUS', raising=False)
+    default = dm.build_manifest(ann)
+    kept_default = len(default['source_images'])
+    assert sum(1 for w in default['warnings'] if 'repeat an earlier' in w) == 1
+    monkeypatch.setenv('BPS_PREDEDUP_CORPUS', '1')
+    pre = dm.build_manifest(ann)
+    assert len(pre['source_images']) == kept_default + 1
+    assert not any('repeat an earlier' in w for w in pre['warnings'])
+
+
 def test_teacher_candidates_never_become_ground_truth_and_holdouts_blocked(tmp_path):
     path,manifest,ann=_three_page_manifest(tmp_path)
     eval_group=manifest['split_groups']['test'][0]

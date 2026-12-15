@@ -6,7 +6,7 @@ Empty validation/test sets and unverified source grouping are rejected.
 from __future__ import annotations
 from pathlib import Path
 from collections import Counter,defaultdict
-import hashlib, math, sys
+import hashlib, math, os, sys
 import cv2
 from .label_schema import (PageFingerprints, annotation_sha256, load_training_page, page_fingerprint,
                            page_training_ready, read_page)
@@ -67,6 +67,16 @@ def _sha(path:Path) -> str:
             digest.update(block)
     return digest.hexdigest()
 
+def _fingerprint_dedup_enabled() -> bool:
+    """Whether to fingerprint-scan for duplicate symbol-free sheets at manifest
+    time. Set BPS_PREDEDUP_CORPUS=1 when the corpus was already compacted by
+    scripts_compact_duplicates.py: the per-page fingerprint scan (render,
+    fingerprint, match over every earlier page) is then a pre-process and is
+    skipped here; exact-raster digest dedup and all split/leakage guards stay.
+    """
+    return os.environ.get('BPS_PREDEDUP_CORPUS', '0').lower() not in ('1', 'true', 'yes')
+
+
 def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:float=.15,
                    require_verified_groups:bool=True,
                    allow_partial_training:bool=False,
@@ -99,6 +109,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     if val_fraction<=0 or test_fraction<=0 or val_fraction+test_fraction>=1:
         raise ValueError('fractions must be positive, with train portion remaining')
     docs=[]; by_hash={}; by_group=defaultdict(list)
+    fingerprint_dedup=_fingerprint_dedup_enabled()
     negative_pages=PageFingerprints(); negative_digests={}; duplicate_negatives=[]
     warnings=[]; counts=Counter(); group_counts=defaultdict(Counter)
     not_ready=[]
@@ -153,12 +164,17 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
         if verified_no_symbols:
             # Symbol-free standard sheets recur across drawing sets (DOT details,
             # general notes). Keep one copy: repeats add no information, and
-            # copies in different projects would leak across splits.
-            first=negative_digests.get(digest) or negative_pages.match(page_fingerprint(image))
+            # copies in different projects would leak across splits. With a
+            # pre-deduplicated corpus (BPS_PREDEDUP_CORPUS=1) the fingerprint
+            # match is a pre-process and only the exact-raster digest runs.
+            first = negative_digests.get(digest) or (
+                negative_pages.match(page_fingerprint(image))
+                if fingerprint_dedup else None)
             if first is not None:
                 duplicate_negatives.append({'annotation':str(path),'duplicate_of':first})
                 continue
-            negative_pages.name_last(str(path))
+            if fingerprint_dedup:
+                negative_pages.name_last(str(path))
             negative_digests[digest]=str(path)
         if digest in by_hash:
             if by_hash[digest]!=g:
@@ -190,7 +206,8 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
         warnings.append(f'{len(duplicate_negatives)} verified symbol-free pages repeat an earlier '
                         'page (same fingerprint) and were left out')
     if not docs: raise ValueError('no training annotation files found')
-    holdout=_real_holdout(holdout_files or [], by_hash, negative_pages, negative_digests, warnings)
+    holdout=_real_holdout(holdout_files or [], by_hash, negative_pages, negative_digests,
+                          warnings, fingerprint_dedup)
     result=_split(docs, by_group, counts, group_counts, warnings, duplicate_negatives,
                   val_fraction=val_fraction, test_fraction=test_fraction,
                   require_verified_groups=require_verified_groups,
@@ -249,7 +266,8 @@ def assign_holdout_eval_sets(rows: list[dict]) -> list[dict]:
     return rows
 
 
-def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings) -> list[dict]:
+def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings,
+                 fingerprint_dedup: bool = True) -> list[dict]:
     """Held-out real pages (``build_manifest``), minus repeats of training pages."""
     out=[]; repeats=0
     for path in sorted(set(Path(f).resolve() for f in files)):
@@ -262,7 +280,7 @@ def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings) ->
         blank=data.get('verified_no_symbols') is True
         if digest in by_hash or digest in negative_digests:
             repeats+=1; continue
-        if blank:
+        if blank and fingerprint_dedup:
             image=cv2.imread(str(img),cv2.IMREAD_UNCHANGED)
             if image is None:
                 raise ValueError(f'cannot decode source raster: {img}')

@@ -26,6 +26,7 @@ def _require_pinned_torch_ultralytics():
 
 @pytest.mark.unit
 def test_shape_prior_knob_defaults_to_inert() -> None:
+    pytest.importorskip("torch")     # partial_yolo imports torch at module level
     from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG
     from blueprint_symbols.partial_yolo import shape_prior_ideals
 
