@@ -126,6 +126,7 @@ from blueprint_symbols.label_schema import SAME_PAGE_MAX_BITS, PageFingerprints,
 CACHE_FORMAT_VERSION = 4          # bump when the render/fingerprint recipe changes
 INDEX_FILENAME = "duplicate_page_skip_index.json"
 LONG_SIDE_PX = 64                 # normalized render: longest page side in pixels
+MAX_SCAN_BYTES = 45 * 1024 * 1024  # files above this are recorded as skipped_too_large
 # Text gate: an estimated word-set Jaccard at or above this (with at least
 # MIN_TEXT_WORDS distinct words on both sides) accepts a fingerprint match.
 # 0.9 is the documented near-copy default for text deduplication
@@ -134,10 +135,13 @@ LONG_SIDE_PX = 64                 # normalized render: longest page side in pixe
 # image hash alone.
 TEXT_JACCARD_MIN = 0.9
 TEXT_MIN_WORDS = 8
+TEXT_MINHASH_K = 32                # 16-shingle minhash signal: small enough to keep the
+                                   # whole-page table in RAM (the gate's estimator stays
+                                   # unbiased at any k), replaces the 96-word recipe
 # Bottom-k one-permutation MinHash over the page's distinct words: a compact
 # text signature (the KB near-duplicate study found text hashing alone
 # perfect on text-rich documents; MinHash is its standard estimator).
-TEXT_MINHASH_K = 96
+TEXT_MINHASH_K = 32
 # Default near-duplicate threshold for this pass, measured with page_fingerprint
 # (4096 bits) on this corpus and on controlled re-render probes:
 #   * true duplicates in two real smoke batches (WisDOT/CDOT/ODOT standard
@@ -275,7 +279,7 @@ def page_rows_for_pdf(pdf: Path, *, long_side: int = LONG_SIDE_PX) -> list[dict]
                 "ink_fraction": round(float((image < 200).mean()), 5),
                 "featureless": bool(float(image.std()) < 3.0),
                 "has_text": bool(text),
-                "text_minhash": text_minhash(text) if text else [],
+                "text_minhash": text_minhash(text, k=TEXT_MINHASH_K) if text else [],
             })
     return rows
 
@@ -438,57 +442,61 @@ def _text_gate(kept: dict | None, entry: dict) -> bool:
     return text_jaccard_estimate(a, b) >= TEXT_JACCARD_MIN
 
 
-def cluster(entries: list[dict], *, threshold: int) -> dict[str, dict]:
-    """Keep-first near-duplicate clustering.
+class ClusterState:
+    """Streaming keep-first near-duplicate state: add one PDF's page rows at a
+    time and duplicates are emitted immediately. No page list is ever held for
+    the whole corpus — see ``from_cache``/``add_entries``."""
 
-    ``entries`` carry the page key path (``rel``), page number, render SHA,
-    fingerprint and text digest. Deterministic: pages are visited in (path,
-    page) order, the first occurrence of a cluster is kept, later duplicates
-    point at it with the exact method and Hamming distance. Ties in distance
-    resolve to the earlier page (``argmin`` over the kept set). Fingerprint
-    matches must pass the text gate (``_text_gate``); exact-SHA matches are
-    identical renders and need no second signal."""
-    ordered = sorted(entries, key=lambda e: (e["rel"].casefold(), e["page"]))
-    exact: dict[str, str] = {}                   # render SHA -> kept page key
-    seen = PageFingerprints()
-    kept_meta: dict[str, dict] = {}
-    rows: dict[str, dict] = {}
-    for entry in ordered:
-        key = f"{entry['rel']}#p{entry['page']}"
-        row = {"pdf": entry["rel"], "page": int(entry["page"]),
-               "kept": True, "duplicate_of": None, "distance": None, "method": None,
-               "render_sha256": entry["render_sha256"], "fingerprint": entry["fingerprint"],
-               "page_width_pt": entry.get("page_width_pt"), "page_height_pt": entry.get("page_height_pt"),
-               "featureless": bool(entry.get("featureless")),
-               "verified_no_symbols_derived_from": None}
-        kept_key = exact.get(entry["render_sha256"])
-        if kept_key is not None:
-            row.update(kept=False, duplicate_of=kept_key, distance=0, method="exact_sha")
-        else:
-            # Every kept page within the threshold; the text gate decides which
-            # candidate (if any) this page is a duplicate of. The candidate on
-            # the same page number is preferred when it qualifies: that keeps a
-            # page-for-page mapping between identical documents, which the
-            # whole-document check relies on. All candidates rejected: the page
-            # becomes its own reference.
-            candidates = seen.matches_within(entry["fingerprint"], threshold=threshold)
-            same_page = [c for c in candidates if _key_target(c[0])[1] == entry["page"]]
-            chosen = None
-            for name, distance in same_page + [c for c in candidates if c not in same_page]:
-                if _text_gate(kept_meta.get(name), entry):
-                    chosen = (name, distance)
-                    break
-            if chosen is not None:
-                row.update(kept=False, duplicate_of=chosen[0], distance=int(chosen[1]),
-                           method="fingerprint")
+    def __init__(self, *, threshold: int):
+        self.threshold = threshold
+        self.exact: dict[str, str] = {}          # render SHA -> kept page key
+        self.seen = PageFingerprints()
+        self.kept_meta: dict[str, dict] = {}
+        self.rows: dict[str, dict] = {}
+
+    def add_entries(self, entries: list[dict]) -> None:
+        """Cluster one PDF's (or the cache's) page entries, in (rel, page) order."""
+        ordered = sorted(entries, key=lambda e: (e["rel"].casefold(), e["page"]))
+        exact, seen, kept_meta = self.exact, self.seen, self.kept_meta
+        threshold = self.threshold
+        for entry in ordered:
+            key = f"{entry['rel']}#p{entry['page']}"
+            row = {"pdf": entry["rel"], "page": int(entry["page"]),
+                   "kept": True, "duplicate_of": None, "distance": None, "method": None,
+                   "render_sha256": entry["render_sha256"], "fingerprint": entry["fingerprint"],
+                   "page_width_pt": entry.get("page_width_pt"), "page_height_pt": entry.get("page_height_pt"),
+                   "featureless": bool(entry.get("featureless")),
+                   "verified_no_symbols_derived_from": None}
+            kept_key = exact.get(entry["render_sha256"])
+            if kept_key is not None:
+                row.update(kept=False, duplicate_of=kept_key, distance=0, method="exact_sha")
             else:
-                seen.add(entry["fingerprint"])
-                seen.name_last(key)
-                exact.setdefault(entry["render_sha256"], key)
-                kept_meta[key] = {"has_text": entry.get("has_text"),
-                                  "text_minhash": entry.get("text_minhash")}
-        rows[key] = row
-    return rows
+                candidates = seen.matches_within(entry["fingerprint"], threshold=threshold)
+                same_page = [c for c in candidates if _key_target(c[0])[1] == entry["page"]]
+                chosen = None
+                for name, distance in same_page + [c for c in candidates if c not in same_page]:
+                    if _text_gate(kept_meta.get(name), entry):
+                        chosen = (name, distance)
+                        break
+                if chosen is not None:
+                    row.update(kept=False, duplicate_of=chosen[0], distance=int(chosen[1]),
+                               method="fingerprint")
+                else:
+                    seen.add(entry["fingerprint"])
+                    seen.name_last(key)
+                    exact.setdefault(entry["render_sha256"], key)
+                    kept_meta[key] = {"has_text": entry.get("has_text"),
+                                      "text_minhash": entry.get("text_minhash")}
+            self.rows[key] = row
+
+
+def cluster(entries: list[dict], *, threshold: int) -> dict[str, dict]:
+    """Compatibility wrapper over ClusterState (single-shot callers/tests)."""
+    state = ClusterState(threshold=threshold)
+    state.add_entries(entries)
+    return state.rows
+
+
 
 
 def _key_target(key: str) -> tuple[str, int]:
@@ -589,47 +597,85 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
                 progress: bool = False) -> dict:
     cache = load_cache(cache_path)
     cached_pdfs = cache["pdfs"]
-    entries: list[dict] = []
     failures: list[dict] = []
     page_counts: dict[str, int] = {}
     shas: dict[str, str] = {}
     abs_paths: dict[str, str] = {}
     scanned = from_cache = failed = 0
+    skipped_large: list[dict] = []
+    # First pass: rel + digest for every PDF (streaming SHA256), so the cluster
+    # state can be seeded from the cache before any rendering happens.
+    digest_by_rel: dict[str, str] = {}
+    digest_errors: list[dict] = []
     for pdf in pdfs:
         rel = _relative_key(pdf, data_root)
         abs_paths[rel] = str(pdf)
         try:
             digest = file_sha256(pdf)
         except OSError as exc:
-            failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
-            failed += 1
+            digest_errors.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
             continue
         shas[rel] = digest
+        digest_by_rel[rel] = digest
+    failures.extend(digest_errors)
+    # Pages are streamed per PDF, each PDF by its own rel: byte-identical files
+    # share a digest (one render, one cache entry) but each still gets its own
+    # cluster row, so a copy stays a duplicate of the original, never of itself.
+    state = ClusterState(threshold=threshold)
+    rendered: dict[str, list] = {}      # digest -> page rows (shared by identical files)
+    for pdf in sorted(pdfs, key=lambda p: _relative_key(p, data_root).casefold()):
+        rel = _relative_key(pdf, data_root)
+        digest = digest_by_rel.get(rel)
+        if digest is None:
+            continue                    # hashing failed in the pre-pass
         cached = cached_pdfs.get(digest)
         if cached is not None and isinstance(cached.get("pages"), list):
             pages = cached["pages"]
             from_cache += 1
+        elif digest in rendered:
+            pages = rendered[digest]    # identical file scanned earlier this pass
         else:
+            try:
+                too_big = pdf.stat().st_size > MAX_SCAN_BYTES
+            except OSError:
+                too_big = False
+            if too_big:
+                # Memory ceiling: a >45 MiB scan OOM-kills the pass on this machine.
+                # Recorded as skipped so a bigger machine can scan them later; never cached.
+                skipped_large.append({"pdf": rel, "bytes": pdf.stat().st_size})
+                print(f"[dedup] skip-large {rel} ({pdf.stat().st_size/1048576:.0f} MiB)", file=sys.stderr)
+                continue
             try:
                 pages = page_rows_for_pdf(pdf, long_side=long_side)
             except Exception as exc:
                 failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
                 failed += 1
                 continue
+            rendered[digest] = pages
             cached_pdfs[digest] = {"page_count": len(pages), "pages": pages}
             scanned += 1
         if progress:
             print(f"[dedup] {'cached' if cached is not None else 'scanned'} {rel} "
                   f"({len(pages)} pages)", file=sys.stderr)
-        for row in pages:
-            if "error" in row:
-                failures.append({"pdf": rel, "page": row["page"], "error": row["error"]})
-                continue
-            page_counts[rel] = page_counts.get(rel, 0) + 1
-            entries.append({"rel": rel, **{k: row[k] for k in (
+        # Stream this PDF's page rows into the cluster state NOW; the per-PDF
+        # row list is released before the next PDF is opened (memory stays
+        # bounded by the largest single PDF plus the persistent state table).
+        if pages:
+            for row in pages:
+                if "error" in row:
+                    failures.append({"pdf": rel, "page": row["page"], "error": row["error"]})
+                    continue
+                page_counts[rel] = page_counts.get(rel, 0) + 1
+            entries = [{"rel": rel, **{k: row[k] for k in (
                 "page", "render_sha256", "fingerprint", "page_width_pt", "page_height_pt",
-                "featureless", "has_text", "text_minhash")}})
-    rows = cluster(entries, threshold=threshold)
+                "featureless", "has_text", "text_minhash")}}
+                       for row in pages if "error" not in row]
+            state.add_entries(entries)
+            del entries
+            if digest not in rendered:
+                rendered[digest] = pages
+            del pages
+    rows = state.rows
     states = (label_states(label_store, only_pdfs={Path(p) for p in abs_paths.values()})
               if label_store is not None else {})
     warnings = annotate_label_alignment(rows, states, abs_paths)
@@ -638,6 +684,7 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
     return {
         "data_root": str(data_root),
         "rows": rows, "documents": documents, "warnings": warnings, "failures": failures,
+        "skipped_too_large": skipped_large, "scanned": scanned, "from_cache": from_cache,
         "page_counts": page_counts, "shas": shas, "abs_paths": abs_paths,
         "scanned": scanned, "from_cache": from_cache, "failed": failed,
         "states": states,
