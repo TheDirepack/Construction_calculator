@@ -702,13 +702,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
             elif url.path == "/catalog":
-                # The same device vocabulary the other labeler uses, so the
+                # The same device vocabulary the other labeler uses (its
+                # electrical catalog is the single source of truth), so the
                 # wrong-label picker offers exactly the applicable types.
-                families = {}
-                for family, variants in sorted(CLASS_DEVICE.items()):
-                    names = sorted(variants) if isinstance(variants, (list, tuple, set)) else []
-                    if names:
-                        families[family] = names
+                try:
+                    from annotator.web import _load_neca_subtypes
+                    raw = _load_neca_subtypes()
+                except Exception:
+                    from annotator.model import load_electrical_device_catalog
+                    raw = {}
+                    for dev in load_electrical_device_catalog().get("devices", []):
+                        raw.setdefault(dev["symbol_family"], []).append(dev["symbol_variant"])
+                families = {family: sorted(set(variants))
+                            for family, variants in raw.items() if variants}
                 self._json(200, {"families": families})
             elif url.path == "/prefetch":
                 # Warm the render cache for the next page that has a device
