@@ -6,6 +6,7 @@ functions/classes inserted on model instances cannot be pickled reliably.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import math
 
@@ -18,6 +19,7 @@ from ultralytics.nn.tasks import DetectionModel
 from ultralytics.utils.loss import E2ELoss, v8DetectionLoss
 from ultralytics.utils.tal import make_anchors
 
+from . import shape_priors as _shape_priors
 from .partial_supervision import DEFAULT_PHASE2_LOSS_CFG
 
 ROLE_PARTIAL = 0
@@ -34,6 +36,49 @@ ROLE_NAME_TO_ID = {
 
 # Ultralytics version whose v8DetectionLoss normalisation this module overrides.
 PINNED_ULTRALYTICS = '8.4.216'
+
+_SHAPE_PRIORS_ENV = 'BPS_SHAPE_PRIORS'
+_env_priors_cache: dict | None = None
+_env_priors_loaded = False
+
+
+def _env_shape_priors() -> dict | None:
+    """Shape priors from $BPS_SHAPE_PRIORS, loaded once (set ``BPS_SHAPE_PRIORS``
+    to a priors JSON, as written by scripts_build_shape_priors.py, so training
+    knows each device class's ideal width/height ratio)."""
+    global _env_priors_cache, _env_priors_loaded
+    if not _env_priors_loaded:
+        _env_priors_loaded = True
+        path = os.environ.get(_SHAPE_PRIORS_ENV)
+        if path and Path(path).is_file():
+            try:
+                _env_priors_cache = _shape_priors.load_priors(path)
+            except (OSError, ValueError):
+                _env_priors_cache = None
+    return _env_priors_cache
+
+
+def shape_prior_ideals(names, nc: int, priors: dict | None) -> list[float]:
+    """Per-class ideal width/height ratios; 0.0 where no trusted ideal exists.
+
+    ``priors`` must come from a configured source (the ``shape_priors``
+    argument, or ``$BPS_SHAPE_PRIORS`` as loaded by ``_env_shape_priors``).
+    With no priors configured no class has a trusted ideal and the table is
+    all zeros, which keeps the shape-prior term inert instead of silently
+    falling back to a different default set. ``names`` maps class id to the
+    training class name (``family.variant``); a 0.0 entry is never penalised,
+    so classes without an ideal - and models without a names map - contribute
+    exactly zero to the term.
+    """
+    if not priors:
+        return [0.0] * nc
+    table = []
+    for index in range(nc):
+        name = names.get(index) if isinstance(names, dict) else None
+        ideal = _shape_priors.ideal_aspect(name, priors) if name else None
+        table.append(float(ideal) if ideal is not None and ideal > 0
+                     and math.isfinite(ideal) else 0.0)
+    return table
 
 
 def _upstream_normalization() -> bool:
@@ -288,17 +333,35 @@ def near_gt_anchors(anchor_xy: torch.Tensor, boxes: torch.Tensor, *, chunk_size:
 
 
 class PartialDetectionLoss(v8DetectionLoss):
-    """One branch of YOLO26's detection loss with verified negative masking."""
+    """One branch of YOLO26's detection loss with verified negative masking.
 
-    def __init__(self, model, tal_topk=10, tal_topk2=None):
+    ``shape_priors`` optionally supplies the shape-prior ideal table (class
+    name -> ideal width/height); it defaults to the ``$BPS_SHAPE_PRIORS``
+    file, and with no priors configured the shape-prior term is inert.
+    """
+
+    def __init__(self, model, tal_topk=10, tal_topk2=None, shape_priors: dict | None = None):
         super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
         raw_cfg = getattr(model, 'phase2_loss_cfg', None) or {}
         loss_kwargs = {
             k: (raw_cfg[k] if k == 'cls_normalization' else float(raw_cfg[k]))
             for k in DEFAULT_PHASE2_LOSS_CFG if k in raw_cfg
         }
+        # The shape-prior weight belongs to the box term, not the
+        # classification module: keep it out of PositiveAwareBCE's kwargs.
+        self.shape_prior_weight = float(loss_kwargs.pop(
+            'shape_prior_weight', DEFAULT_PHASE2_LOSS_CFG['shape_prior_weight']))
+        if not math.isfinite(self.shape_prior_weight) or self.shape_prior_weight < 0:
+            raise ValueError('shape_prior_weight must be finite and nonnegative')
         self.bce = PositiveAwareBCE(**loss_kwargs)
         self.cls_neg_scale = self.bce.cls_neg_scale
+        # Ideal aspect per class index, resolved once: explicit priors (tests)
+        # or $BPS_SHAPE_PRIORS. Empty when the weight is 0 or no priors are
+        # configured, so the term is never even evaluated.
+        self.shape_prior_ideals = (
+            shape_prior_ideals(getattr(model, 'names', None), self.nc,
+                               shape_priors if shape_priors is not None else _env_shape_priors())
+            if self.shape_prior_weight > 0 else [])
         if self.class_weights is not None:
             # Reuse Ultralytics' train-label counts and normalized inverse
             # frequency weights. A bounded boost avoids suppressing common
@@ -344,12 +407,84 @@ class PartialDetectionLoss(v8DetectionLoss):
         neg_loss = (bce_loss * neg.to(bce_loss.dtype)).sum() / neg.sum().clamp(min=1)
         return pos_loss + self.cls_neg_scale * neg_loss
 
+    def _shape_prior_loss(self, batch, pred_bboxes, target_scores, fg_mask,
+                          gt_labels, target_gt_idx, target_scores_sum):
+        """Soft shape prior: reward assigned positives for holding their class
+        ideal aspect (a 2x2 troffer square, a 2x4 twice as long, ...).
+
+        For every foreground anchor the matched ground truth's class gives an
+        ideal width/height ratio ``r``; with the predicted box aspect
+        ``a = w / h`` the anchor adds
+
+            weight * (log(a' / r'))^2 * assignment_score
+
+        where both aspects are rotation-normalised first, in log space:
+
+            a' = max(a, 1 / a),   r' = max(r, 1 / r)
+
+        A 2x4 light is 2:1 however it is drawn on the sheet, so a box and its
+        90-degree rotation are the same shape and must cost the same: 0.5:1 on
+        a 2.0 ideal costs exactly zero, like 2:1, while a square box on the
+        same class is penalised. The sum is divided by
+        ``target_scores_sum`` - the same normalisation the CIoU box term uses -
+        so the penalty is batch-composition stable. Everything is computed on
+        ``pred_bboxes`` inside the autograd graph, so the gradient flows into
+        the box head. The term is exactly zero (never NaN) where a class has
+        no trusted ideal, where a predicted box is degenerate (w <= 0 or
+        h <= 0), and on every non-positive anchor. It joins ``loss[0]`` before
+        the box gain, so ``hyp.box`` scales it exactly like the IoU term.
+        Returns ``None`` when nothing would contribute, leaving the box loss
+        tensor untouched.
+        """
+        if (self.shape_prior_weight <= 0
+                or not any(self.shape_prior_ideals)
+                # Validation and unroled callers (no sample_role) keep the
+                # plain loss; the term is a training-time prior only.
+                or batch.get('sample_role') is None
+                or not torch.is_grad_enabled()):
+            return None
+        fg_b, fg_a = fg_mask.nonzero(as_tuple=True)
+        if fg_b.numel() == 0:
+            return None
+        gt = target_gt_idx[fg_b, fg_a].long()
+        cls = gt_labels[fg_b, gt, 0].long()
+        box = pred_bboxes[fg_b, fg_a]
+        w = (box[..., 2] - box[..., 0]).float()
+        h = (box[..., 3] - box[..., 1]).float()
+        ideals = torch.as_tensor(self.shape_prior_ideals, device=w.device,
+                                 dtype=torch.float32)[cls]
+        valid = (ideals > 0) & (w > 0) & (h > 0)
+        if not bool(valid.any()):
+            return None
+        # Substitute neutral values off the valid set so a missing ideal or a
+        # degenerate box contributes exactly zero and cannot produce NaN.
+        one = torch.ones_like(w)
+        safe_w = torch.where(valid, w, one)
+        safe_h = torch.where(valid, h, one)
+        safe_r = torch.where(valid, ideals, one)
+        # Rotation normalisation, in log space: max(a, 1/a) is exp(|log a|),
+        # so fold log-aspect and log-ideal with an absolute value. A plain
+        # torch.maximum / torch.abs is zero-gradient at the exactly-square
+        # cusp, where the box would then receive no push at all; the fold
+        # below keeps that cusp's branch gradient (the wider of the two
+        # equivalent rotations) so a square box on a 2x4 class is corrected.
+        log_aspect = torch.log(safe_w / safe_h)
+        folded_aspect = torch.where(log_aspect >= 0, log_aspect, -log_aspect)
+        folded_ideal = torch.abs(torch.log(safe_r))
+        dev = folded_aspect - folded_ideal
+        penalty = torch.where(valid, dev * dev, torch.zeros_like(dev))
+        anchor_score = target_scores[fg_b, fg_a].sum(-1).to(penalty.dtype)
+        return self.shape_prior_weight * (penalty * anchor_score).sum() / target_scores_sum
+
     def get_assigned_targets_and_loss(self, preds, batch, **assign_kwargs):
         """v8DetectionLoss.get_assigned_targets_and_loss (ultralytics 8.4.216)
-        with the balanced classification normalisation above.
+        with the balanced classification normalisation above and the
+        opt-in shape prior below.
 
-        Everything except ``loss[1]`` is the upstream computation, verbatim;
-        see ``_classification_loss`` for what changed and why.
+        ``loss[1]`` is the only always-changed term (see
+        ``_classification_loss``); ``loss[0]`` gains the shape-prior term only
+        when the knob and the priors configure it, and stays bit-identical
+        otherwise (see ``_shape_prior_loss``).
         """
         loss = torch.zeros(3, device=self.device)  # box, cls, dfl
         pred_distri, pred_scores = (
@@ -401,6 +536,15 @@ class PartialDetectionLoss(v8DetectionLoss):
             imgsz,
             stride_tensor,
         )
+
+        # Shape prior: reward positives whose predicted box keeps the class's
+        # ideal aspect. Opt-in, inert by default, and zero for classes with
+        # no trusted ideal (see _shape_prior_loss).
+        shape_prior = self._shape_prior_loss(
+            batch, pred_bboxes, target_scores, fg_mask, gt_labels, target_gt_idx,
+            target_scores_sum)
+        if shape_prior is not None:
+            loss[0] = loss[0] + shape_prior
 
         loss[0] *= self.hyp.box  # box gain
         loss[1] *= self.hyp.cls  # cls gain

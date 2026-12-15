@@ -56,6 +56,17 @@ PHASE2_VERIFIED_BLANK_PAGES="${PHASE2_VERIFIED_BLANK_PAGES:-150}"
 PHASE2_REAL_EVAL_EVERY="${PHASE2_REAL_EVAL_EVERY:-5}"
 PHASE2_REAL_EVAL_BLANK_PAGES="${PHASE2_REAL_EVAL_BLANK_PAGES:-1000}"     # every held-out page
 PHASE2_REAL_EVAL_COMPLETE_PAGES="${PHASE2_REAL_EVAL_COMPLETE_PAGES:-1000}"
+# Shape prior: a soft box-term reward for assigned positives that hold their
+# device class's ideal aspect (a 2x2 troffer square, a 2x4 twice as long),
+# rotation-independent, so a 2x4 drawn either way round is on-shape. Opt-in,
+# and inert without an ideal-aspect table: PHASE2_SHAPE_PRIOR_WEIGHT=0 (the
+# default) leaves every previous run bit-identical, and BPS_SHAPE_PRIORS must
+# point at a priors JSON (scripts_build_shape_priors.py writes
+# $WORK/../work/shape_priors.json; it also serves real-page shape scoring).
+PHASE2_SHAPE_PRIOR_WEIGHT="${PHASE2_SHAPE_PRIOR_WEIGHT:-0}"
+# Ideal-aspect table for the shape-prior term (and real-page shape scoring);
+# unset keeps every run as it is (the loss term then has no trusted ideal).
+[[ -n "${BPS_SHAPE_PRIORS:-}" ]] && export BPS_SHAPE_PRIORS || true
 # Composite symbol sizes in page px (150 DPI, as inference sees them): real
 # devices reach ~115 px, so PHASE2_LARGE_SHARE of symbols are drawn at
 # PHASE2_LARGE_PX..PHASE2_MAX_PX.
@@ -343,7 +354,8 @@ for pair in \
   PHASE2_REAL_COMPLETE_WRONG_CLS_WEIGHT:real-complete-wrong-cls-weight \
   PHASE2_SYNTHETIC_COMPLETE_NEG_WEIGHT:synthetic-complete-neg-weight \
   PHASE2_SYNTHETIC_COMPLETE_WRONG_CLS_WEIGHT:synthetic-complete-wrong-cls-weight \
-  PHASE2_PARTIAL_WRONG_CLS_WEIGHT:partial-wrong-cls-weight; do
+  PHASE2_PARTIAL_WRONG_CLS_WEIGHT:partial-wrong-cls-weight \
+  PHASE2_SHAPE_PRIOR_WEIGHT:shape-prior-weight; do
   var="${pair%%:*}"
   flag="${pair#*:}"
   if [[ -n "${!var:-}" ]]; then

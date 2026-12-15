@@ -306,6 +306,12 @@ def main():
                              'by the head positive count; balanced normalises positive and '
                              'negative terms over their own supports (measured worse on this '
                              'dataset, opt-in)')
+    parser.add_argument('--shape-prior-weight', type=float,
+                        default=DEFAULT_PHASE2_LOSS_CFG['shape_prior_weight'],
+                        help='Weight of the shape-prior term: penalises each assigned-positive '
+                             'box whose aspect is far from its device class ideal (rotation '
+                             'independent, so a 2x4 either way round is on-shape). Needs the '
+                             'ideal table in BPS_SHAPE_PRIORS; 0.0 (default) is inert.')
     parser.add_argument('--run', action='store_true', help='Explicitly start training on your machine')
     args = parser.parse_args()
     loss_cfg = {
@@ -325,6 +331,7 @@ def main():
         'easy_neg_gamma': args.easy_neg_gamma,
         'cls_neg_scale': args.cls_neg_scale,
         'cls_normalization': args.cls_norm,
+        'shape_prior_weight': args.shape_prior_weight,
     }
     eval_manifest = args.real_eval_manifest
     if eval_manifest is None and args.real_eval_every > 0:
@@ -357,6 +364,8 @@ def main():
             for v in supervision['samples'].values())
     if not math.isfinite(args.easy_neg_gamma) or args.easy_neg_gamma < 0:
         parser.error('--easy-neg-gamma must be finite and nonnegative')
+    if not math.isfinite(args.shape_prior_weight) or args.shape_prior_weight < 0:
+        parser.error('--shape-prior-weight must be finite and nonnegative')
     if args.easy_neg_gamma > 0 and (not uses_role_aware_loss(supervision) or args.hard_neg_mining <= .5):
         parser.error('--easy-neg-gamma requires role-aware hard-negative mining')
     print(json.dumps(config, indent=2))

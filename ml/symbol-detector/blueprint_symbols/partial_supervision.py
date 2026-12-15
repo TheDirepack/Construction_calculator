@@ -61,6 +61,17 @@ DEFAULT_PHASE2_LOSS_CFG = {
     # worse on this dataset's own metrics (mAP50 0 at epochs 1-2 for scales
     # 0.25/1.0 against 0.0006/0.00445 for upstream), so it is opt-in.
     'cls_normalization': 'upstream',
+    # Weight of the shape-prior term (PartialDetectionLoss._shape_prior_loss):
+    # a soft reward for assigned-positive boxes that keep their device class's
+    # ideal aspect (a 2x2 troffer square, a 2x4 twice as long). Each positive
+    # adds weight * log(a' / r')^2, weighted by the assignment score and
+    # normalised like the CIoU term it joins, inside the graph so the gradient
+    # reaches the box head; a' = max(a, 1/a) and r' = max(r, 1/r) make it
+    # rotation-independent, so a 2x4 drawn either way round is on-shape.
+    # 0.0 (default) is inert, and without BPS_SHAPE_PRIORS every class ideal
+    # is unknown and the term stays at exactly zero, so existing runs are
+    # bit-identical.
+    'shape_prior_weight': 0.0,
 }
 
 
