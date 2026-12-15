@@ -44,10 +44,14 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from annotator import document_labels
 from annotator.web import LabelingSession, sha256_file
 from blueprint_symbols.label_schema import COORDINATE_SYSTEM, page_header
+
+if TYPE_CHECKING:
+    from blueprint_symbols.duplicate_page_index import DuplicatePageIndex
 
 DOCUMENT_FILE = "document.json"
 BATCH_DIR = "batches"
@@ -434,7 +438,9 @@ def split_holdout(pages: list[tuple[str, int, str, Path]], every: int) -> tuple[
 
 
 def labeled_pages(store: Path, *, data_root: Path | None = None,
-                  holdout: int | None = None) -> dict[str, list[Path]]:
+                  holdout: int | None = None,
+                  index: "DuplicatePageIndex | None | bool" = None,
+                  ) -> dict[str, list[Path]]:
     """Usable saved pages split by where their PDF is now:
     ``{"train": [...], "holdout": [...], "evaluation": [...]}`` (``document_role``).
 
@@ -448,8 +454,20 @@ def labeled_pages(store: Path, *, data_root: Path | None = None,
     crops too. ``dataset_manifest.assign_holdout_eval_sets`` splits them again
     into ``selection`` pages (choose the checkpoint and cutoffs) and locked
     ``test`` pages (only reported). Photos always train.
+
+    ``index``: a duplicate-page skip index (``$DUPLICATE_PAGE_INDEX`` by
+    default): pages it marks ``duplicate_of`` an earlier page, and pages of
+    PDFs it lists as fully duplicate documents, are left out — the first
+    occurrence of each sheet trains, later renditions do not. No index:
+    unchanged. A skipped page's saved labels stay where they are and are
+    simply unused (labels never move between pages).
     """
     from blueprint_symbols.label_schema import parse_page_ref, read_page
+    from blueprint_symbols.duplicate_page_index import from_env
+    if index is None:
+        index = from_env()
+    elif index is False:
+        index = None
     out: dict[str, list[Path]] = {"train": [], "holdout": [], "evaluation": []}
     roles: dict[Path, str | None] = {}
     candidates: list[tuple[str, int, str, Path]] = []
@@ -458,9 +476,15 @@ def labeled_pages(store: Path, *, data_root: Path | None = None,
         if doc.folder not in roles:
             roles[doc.folder] = document_role(doc, data_root)
         role = roles[doc.folder]
-        if role == "train" and doc.kind == "pdf" and parse_page_ref(page) is not None:
+        number = parse_page_ref(page) if doc.kind == "pdf" else None
+        if index is not None:
+            if index.document_skip(doc.source) is not None:
+                continue                        # fully duplicate PDF: skipped entirely
+            if number is not None and index.page_skip(doc.source, number[1]) is not None:
+                continue                        # near-duplicate of an earlier page
+        if role == "train" and number is not None:
             kind = "blank" if read_page(page).get("verified_no_symbols") is True else "complete"
-            candidates.append((Path(doc.source).name, parse_page_ref(page)[1], kind, page))
+            candidates.append((Path(doc.source).name, number[1], kind, page))
         if role:
             ordered.append((role, page))
     _, held = split_holdout(candidates, holdout_every() if holdout is None else holdout)

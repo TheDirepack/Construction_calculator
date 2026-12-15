@@ -576,25 +576,67 @@ SAME_PAGE_MAX_BITS = 64     # of 4096: re-renders differ by ~5-20, distinct shee
 
 class PageFingerprints:
     """Remembers fingerprints; ``match`` finds an earlier page within
-    ``SAME_PAGE_MAX_BITS`` differing bits (the same sheet re-rendered)."""
+    ``SAME_PAGE_MAX_BITS`` differing bits (the same sheet re-rendered).
+
+    Fingerprints are kept packed (512 bytes each): the page-dedup pass
+    (``scripts_dedup_pages.py``) holds tens of thousands of them at once.
+    """
 
     def __init__(self) -> None:
         import numpy as np
         self._np = np
-        self._bits = np.zeros((0, 4096), dtype=bool)
+        self._bits = np.zeros((0, 512), dtype=np.uint8)
         self._names: list[str] = []
 
-    def match(self, fingerprint: str) -> str | None:
+    def _packed(self, fingerprint: str):
         np = self._np
-        bits = np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8)).astype(bool)
-        if len(self._names):
-            distance = (self._bits != bits).sum(axis=1)
-            best = int(distance.argmin())
-            if distance[best] <= SAME_PAGE_MAX_BITS:
-                return self._names[best]
-        self._bits = np.vstack([self._bits, bits[None]])
+        bits = np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8))
+        return np.packbits(bits)
+
+    def _distances(self, fingerprint: str, limit: int):
+        np = self._np
+        packed = self._packed(fingerprint)
+        if not len(self._names):
+            return np.zeros(0, dtype=int)
+        return np.bitwise_count(self._bits ^ packed[None]).sum(axis=1)
+
+    def matches_within(self, fingerprint: str, *, threshold: int | None = None
+                       ) -> list[tuple[str, int]]:
+        """Every remembered fingerprint within ``threshold`` differing bits
+        (default ``SAME_PAGE_MAX_BITS``), in insertion order, with its
+        distance — the caller decides which candidate it accepts (the dedup
+        pass applies its text gate to each in turn). Nothing is remembered;
+        use ``add`` for that."""
+        limit = SAME_PAGE_MAX_BITS if threshold is None else int(threshold)
+        distance = self._distances(fingerprint, limit)
+        within = self._np.nonzero(distance <= limit)[0]
+        return [(self._names[int(i)], int(distance[int(i)])) for i in within]
+
+    def match_row(self, fingerprint: str, *, threshold: int | None = None) -> tuple[str | None, int]:
+        """``match`` with the distance: the FIRST earlier name within
+        ``threshold`` (default ``SAME_PAGE_MAX_BITS``) differing bits and its
+        Hamming distance, or ``(None, -1)`` when nothing is within it. Either
+        way the fingerprint is remembered; ``name_last`` names the new entry.
+
+        First-in-order rather than nearest: pages arrive in a deterministic
+        order, and when a page is within threshold of several earlier pages
+        (e.g. two sheets of one set that differ only in a title) the earliest
+        page owns it, which keeps keep-first clustering stable."""
+        candidates = self.matches_within(fingerprint, threshold=threshold)
+        if candidates:
+            return candidates[0]
+        self.add(fingerprint)
+        return None, -1
+
+    def match(self, fingerprint: str, *, threshold: int | None = None) -> str | None:
+        return self.match_row(fingerprint, threshold=threshold)[0]
+
+    def add(self, fingerprint: str) -> None:
+        """Remember ``fingerprint`` unconditionally as its own entry (a match
+        the caller rejected on another signal, e.g. the dedup pass' text
+        gate, still needs a reference page for later compares)."""
+        self._bits = self._np.vstack([self._bits, self._packed(fingerprint)[None]])
         self._names.append("")
-        return None
 
     def name_last(self, name: str) -> None:
         self._names[-1] = name

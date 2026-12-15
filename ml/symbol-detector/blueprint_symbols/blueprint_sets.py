@@ -11,13 +11,21 @@ it between the sets the next time anything runs. PDFs in other subfolders of
 evaluation.
 
 Labeling covers both sets; only training keeps evaluation drawings out.
+
+A page near-duplicate skip index (``scripts_dedup_pages.py``,
+``blueprint_symbols.duplicate_page_index``) can opt these listings into
+skipping repeated content: ``$DUPLICATE_PAGE_INDEX`` (or an explicit
+``index=``) drops fully duplicate PDFs from both folders and duplicate pages
+from ``pdf_page_entries``. With no index the behavior is exactly as before.
 """
 from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from .duplicate_page_index import DuplicatePageIndex, from_env
 
 BLUEPRINTS_DIR = "1_blueprints"
 EVALUATION_DIR = "evaluation"
@@ -50,6 +58,7 @@ class BlueprintSets:
     root: Path                       # the 1_blueprints folder
     train: dict[str, Path]           # casefolded file name -> PDF
     evaluation: dict[str, Path]
+    skipped_documents: dict[str, Path] = field(default_factory=dict)   # fully duplicate PDFs
 
     def role(self, pdf: str | Path) -> str | None:
         """``train``, ``evaluation`` or None (in neither folder), by file name."""
@@ -68,10 +77,36 @@ class BlueprintSets:
         return [p for k, p in sorted(self.train.items()) if k not in self.evaluation]
 
 
-def blueprint_sets(path: str | Path) -> BlueprintSets:
-    """Scan the folders now (a data root, ``1_blueprints`` or a path inside it)."""
+def _without_fully_duplicate(pdfs: dict[str, Path], index: DuplicatePageIndex | None,
+                            skipped: dict[str, Path]) -> dict[str, Path]:
+    """Drop whole PDFs the skip index lists as fully duplicate documents
+    (every page duplicates another PDF): they are skipped completely, never
+    enumerated for training, evaluation or labeling. No index: unchanged."""
+    if index is None:
+        return pdfs
+    kept = {}
+    for name, pdf in pdfs.items():
+        if index.document_skip(pdf) is not None:
+            skipped[name] = pdf
+        else:
+            kept[name] = pdf
+    return kept
+
+
+def blueprint_sets(path: str | Path, *, index: DuplicatePageIndex | None | bool = None) -> BlueprintSets:
+    """Scan the folders now (a data root, ``1_blueprints`` or a path inside it).
+
+    ``index``: a loaded duplicate-page index, or ``None`` to read
+    ``$DUPLICATE_PAGE_INDEX`` when set (``False`` forces the unfiltered scan)."""
     root = blueprints_dir(path)
-    return BlueprintSets(root=root, train=_pdfs(root), evaluation=_pdfs(root / EVALUATION_DIR))
+    if index is None:
+        index = from_env()
+    elif index is False:
+        index = None
+    skipped: dict[str, Path] = {}
+    train = _without_fully_duplicate(_pdfs(root), index, skipped)
+    evaluation = _without_fully_duplicate(_pdfs(root / EVALUATION_DIR), index, skipped)
+    return BlueprintSets(root=root, train=train, evaluation=evaluation, skipped_documents=skipped)
 
 
 # --------------------------------------------------------------------------- DEVICES files
@@ -143,25 +178,39 @@ def page_hash(doc, page, stream_digests: dict[int, bytes] | None = None) -> str:
     return h.hexdigest()[:32]
 
 
-def pdf_page_entries(pdf: Path, *, group: str | None = None) -> list[dict]:
+def pdf_page_entries(pdf: Path, *, group: str | None = None,
+                     index: DuplicatePageIndex | None | bool = None) -> list[dict]:
     """Drawable pages of a PDF, for rendering crops on demand (no rasters kept).
-    Duplicate pages are skipped lazily when sampled (page_hash_cache)."""
+    Duplicate pages are skipped lazily when sampled (page_hash_cache).
+
+    With a duplicate-page index (``$DUPLICATE_PAGE_INDEX`` or ``index=``),
+    pages it marks ``duplicate_of`` an earlier page, and whole PDFs it lists
+    as fully duplicate documents, are left out: each sheet is enumerated once.
+    No index: unchanged."""
     import pymupdf
 
     from .label_schema import source_group
 
+    if index is None:
+        index = from_env()
+    elif index is False:
+        index = None
     pdf = Path(pdf).resolve()
+    if index is not None and index.document_skip(pdf) is not None:
+        return []                                       # fully duplicate PDF: skipped entirely
     group = group or source_group(pdf)[0]
     st = pdf.stat()
     signature = [st.st_size, st.st_mtime_ns]
     pages = []
     with pymupdf.open(pdf) as doc:
-        for index, page in enumerate(doc):
+        for index_page, page in enumerate(doc):
             box = page.rect
             if box.is_empty or box.width < 72 or box.height < 72 or not page.get_contents():
                 continue
+            if index is not None and index.page_skip(pdf, index_page + 1) is not None:
+                continue                                # near-duplicate of an earlier page
             pages.append({
-                "image_path": str(pdf), "source_pdf": str(pdf), "pdf_page_index": index,
+                "image_path": str(pdf), "source_pdf": str(pdf), "pdf_page_index": index_page,
                 "pdf_width_pt": float(box.width), "pdf_height_pt": float(box.height),
                 "project_family_id": group, "source_group_verified": True,
                 "pdf_source_signature": signature,

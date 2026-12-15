@@ -122,6 +122,7 @@ def build_pretrain_manifests(
     pool_val_fraction: float = 0.10,
     include_reserve: bool = False,
     labeled_annotations: list[Path] | None = None,
+    duplicate_index=None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Discover all eligible blueprint training images and strictly exclude val/test plans."""
     pool_dir = work_root / 'pool'
@@ -143,10 +144,13 @@ def build_pretrain_manifests(
     # Training drawings are the PDFs directly in 1_blueprints, evaluation
     # drawings those in 1_blueprints/evaluation; both read from disk now
     # (blueprint_sets), no index or held-out manifest. Every PDF page is
-    # rendered on demand at the chosen training scale.
+    # rendered on demand at the chosen training scale. A duplicate-page skip
+    # index (--duplicate-index / $DUPLICATE_PAGE_INDEX) enumerates each sheet
+    # once: fully duplicate PDFs disappear and duplicate_of pages are left
+    # out of the pool.
     from blueprint_symbols.blueprint_sets import BlueprintSets, blueprint_sets, pdf_page_entries
     try:
-        sets = blueprint_sets(data_root)
+        sets = blueprint_sets(data_root, index=duplicate_index)
     except FileNotFoundError:            # a data root of other sources only
         sets = BlueprintSets(root=data_root / '1_blueprints', train={}, evaluation={})
     eval_sources = set(sets.evaluation)
@@ -174,7 +178,7 @@ def build_pretrain_manifests(
     unreadable_pdfs = 0
     for pdf in sets.training_pdfs():
         try:
-            pages = pdf_page_entries(pdf)
+            pages = pdf_page_entries(pdf, index=duplicate_index)
         except Exception:
             unreadable_pdfs += 1
             continue
@@ -535,7 +539,8 @@ def load_extra_glyphs(args: argparse.Namespace) -> tuple[list, dict]:
     if stores:
         from annotator import label_store
         from blueprint_symbols.verified_symbols import verified_symbol_glyphs
-        pages = [p for store in stores for p in label_store.training_pages(store, data_root=args.data_root)]
+        pages = [p for store in stores for p in label_store.training_pages(
+            store, data_root=args.data_root, index=_duplicate_index(getattr(args, 'duplicate_index', None)))]
         got, rep = verified_symbol_glyphs(pages, allow_complete=True)
         glyphs += got
         report['verified_labels'] = rep['counts']
@@ -830,6 +835,16 @@ def ssl_checkpoint_monitor(train_loss: float, val_loss: float, *, has_validation
     return value if math.isfinite(value) else float('inf')
 
 
+def _duplicate_index(path: Path | None):
+    """The page near-duplicate skip index for this run: the explicit
+    ``--duplicate-index``, else ``$DUPLICATE_PAGE_INDEX``, else None (each
+    sheet enumerated as before)."""
+    from blueprint_symbols.duplicate_page_index import DuplicatePageIndex, from_env
+    if path is not None:
+        return DuplicatePageIndex.load(path)
+    return from_env()
+
+
 def train(args: argparse.Namespace) -> None:
     validate_pretrain_settings(args)
     out_dir: Path = args.out.resolve()
@@ -843,6 +858,7 @@ def train(args: argparse.Namespace) -> None:
         labeled_annotations=[
             Path(f) for pattern in args.labeled_annotations for f in glob.glob(pattern, recursive=True)
         ],
+        duplicate_index=_duplicate_index(getattr(args, 'duplicate_index', None)),
     )
     extra_glyphs, extra_report = load_extra_glyphs(args)
     audit['extra_symbol_glyphs'] = {'total': len(extra_glyphs), 'sources': extra_report,
@@ -898,7 +914,8 @@ def train(args: argparse.Namespace) -> None:
     page_hash_cache = Path(args.work_root) / 'pdf_page_hashes.sqlite'
     try:
         claimed = PageHashCache(page_hash_cache).register_evaluation(
-            blueprint_sets(args.data_root).pdfs('evaluation'))
+            blueprint_sets(args.data_root, index=_duplicate_index(
+                getattr(args, 'duplicate_index', None))).pdfs('evaluation'))
         print(f'Evaluation page fingerprints claimed: {claimed}', flush=True)
     except FileNotFoundError:
         pass
@@ -1149,6 +1166,9 @@ def main() -> None:
     p.add_argument('--label-store', type=Path, action='append', default=[],
                    help='Also composite crops of human-verified boxes from this label store '
                         '(training drawings only: 1_blueprints/*.pdf, never 1_blueprints/evaluation)')
+    p.add_argument('--duplicate-index', type=Path, default=None,
+                   help='Page near-duplicate skip index (scripts_dedup_pages.py): each sheet '
+                        'enumerates once. Default $DUPLICATE_PAGE_INDEX, else no filtering')
     p.add_argument('--library-symbol-share', type=float, default=0.5,
                    help='Probability an inserted symbol comes from the libraries instead of NECA')
     p.add_argument('--max-symbols', type=int, default=16,
