@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, urlsplit
 import fitz
 
 from blueprint_symbols import shape_priors as shape_priors_mod
+from blueprint_symbols.label_schema import CLASS_DEVICE
 
 SIOCGIFADDR = 0x8915
 _INTERFACE_IPS_TTL = 5.0
@@ -73,8 +74,54 @@ def _shape_note(shape_priors: dict | None, family: str, variant: str, bbox) -> s
         return None
     observed = shape_priors_mod.aspect_of(bbox)
     return f"{observed:.2f}:1 vs ideal {ideal:.2f}:1"
+
+
+def _shape_ideal(shape_priors: dict | None, family, variant):
+    """The ideal aspect for a class, for snap-to-ideal while dragging."""
+    if not shape_priors:
+        return None
+    try:
+        ideal = shape_priors_mod.ideal_aspect(
+            shape_priors_mod.class_name(str(family), str(variant)), shape_priors)
+    except (TypeError, ValueError):
+        return None
+    return round(float(ideal), 4) if ideal else None
 RENDER_CACHE = Path("/tmp/model_review_cache")
 RENDER_CACHE_MAX = 400
+
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_STATE = {"running": False}
+
+
+def _prefetch_targets(proposals_root: Path, pdir: Path, page: int,
+                      data_root: Path) -> list[tuple[Path, int]]:
+    """The pages to warm: the next ones with a pending proposal in this
+    document, then the first device page of the next document with pending
+    proposals (the review dropdown order)."""
+    targets: list[tuple[Path, int]] = []
+    pages = _pages(pdir)
+    targets.extend((pdir, p) for p in sorted(pages) if p > page and _pending(pages[p]))
+    docs = sorted(d for d in proposals_root.iterdir()
+                  if d.is_dir() and (d / "document.json").is_file())
+    names = [d.name for d in docs]
+    if pdir.name in names:
+        for other in docs[names.index(pdir.name) + 1:]:
+            opages = _pages(other)
+            first = [p for p in sorted(opages) if _pending(opages[p])]
+            if first:
+                targets.append((other, first[0]))
+                break
+    return targets
+
+
+def _warm_page(pdir: Path, page: int, data_root: Path) -> None:
+    """Render one page into the disk cache (ignores failures)."""
+    try:
+        pdf = _pdf_for(pdir, data_root)
+        if pdf is not None and page >= 1:
+            _page_image(pdir.name, pdf, page, 1.0)
+    except Exception:
+        pass
 
 
 def _page_image(name: str, pdf: Path, page: int, zoom: float) -> tuple[bytes, str]:
@@ -233,6 +280,18 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  #stack img{display:block}
  canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
  #status{position:fixed;bottom:0;left:0;right:0;background:#1b1b1b;padding:6px 14px;color:#9f9;min-height:18px;font-size:13px}
+ #picker{display:none;position:fixed;top:46px;left:180px;right:20px;bottom:30px;background:#1b1b1be8;
+  border:1px solid #555;border-radius:10px;z-index:20;padding:10px;overflow:auto}
+ #picker.on{display:block}
+ #picker .pk-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+ #picker .pk-fam{display:inline-block;margin:3px;padding:5px 10px;border-radius:6px;background:#2a2a2a;
+  border:1px solid #444;cursor:pointer}
+ #picker .pk-fam:hover{background:#3a3a3a}
+ #picker .pk-fam.sel{outline:2px solid #8cf}
+ #picker .pk-var{display:inline-block;margin:3px;padding:5px 10px;border-radius:6px;background:#23303a;
+  border:1px solid #356;cursor:pointer;color:#cfe}
+ #picker .pk-var:hover{background:#2f4a5e}
+ #picker .pk-foot{position:sticky;bottom:0;padding-top:8px}
 </style></head><body>
 <header>
  <label>Doc <select id="doc"></select></label>
@@ -243,6 +302,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <button data-act="wrong_label" class="wl" title="a device is there but the class is wrong">Wrong label (W)</button>
  <button data-act="no_device" class="nd" title="nothing at this spot">No device (N)</button>
  <button data-act="blank" class="blk" title="this page has no devices at all">Page blank (K)</button>
+ <button data-act="flag" class="flg" title="flag this page for a full labelling pass">Flag page (F)</button>
  <button id="nextdev" title="jump to the next pending proposal — next box, next page with proposals, or next document">Next device (J)</button>
  <button id="labels" title="show/hide the box labels; the selected box always keeps its label">Labels (L)</button>
  <span id="pending"></span>
@@ -252,7 +312,13 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <div id="side"><b>Model proposals on this page</b><div id="list"></div></div>
  <div id="stage"><div id="stack"><img id="pageimg"><canvas id="cv"></canvas></div></div>
 </div>
-<div id="status">click a box to select &middot; drag a new rectangle over the selected proposal to fix its size &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank &middot; J next device &middot; L labels</div>
+<div id="status">click a box to select &middot; drag a new rectangle over the selected proposal to fix its size and accept it &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank &middot; F flag page &middot; J next device &middot; L labels</div>
+<div id="picker"><div class="pk-head"><span id="pk-title">Pick the correct device type</span>
+ <button id="pk-close">&#10005;</button></div>
+ <div id="pk-families"></div>
+ <div id="pk-variants"></div>
+ <div class="pk-foot"><button id="pk-none">no suggestion (class negative only)</button></div>
+</div>
 <script src="/ui.js"></script></body></html>"""
 
 UI_JS = r"""let docs=[], doc=null, pageCount=1, page=1, zoom=1.0, boxes=[], sel=-1,
@@ -307,6 +373,8 @@ async function show(d, p, opts){
   };
   img.src='/render?d='+encodeURIComponent(doc)+'&p='+page+'&z='+zoom;
   if(img.complete) img.onload();
+  // warm the next device page (this doc) and the next document's first one
+  fetch('/prefetch?d='+encodeURIComponent(doc)+'&p='+page).catch(()=>{});
 }
 let showLabels = localStorage.getItem('bps_boxlabels') === '1';
 function draw(){const c=$('cv'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
@@ -344,14 +412,52 @@ document.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click',()
  const a=b.dataset.act;
  if(a==='blank'){ if(!confirm('Mark this page as having NO devices? Every pending proposal is rejected as no-device.'))return;
    api('/act',{d:doc,page:page,action:'blank'}).then(r=>{status(r.note||r.error);show(doc,page);}); return;}
- if(a==='wrong_label'){ const c=prompt('Correct class (family.variant, blank = class-negative only):');
-   if(c===null)return; const [f,v]=c?c.split('.'):[null,null];
-   act('wrong_label',{family:f,variant:v||''}); return;}
+ if(a==='flag'){ api('/act',{d:doc,page:page,action:'flag'}).then(r=>{
+     status(r.note||r.error); if(r.note)loadDocs().then(()=>show(doc,page)); }); return;}
+ if(a==='wrong_label'){ if(sel<0){status('select a proposal first (click it)');return;}
+   openPicker(); return;}
  act(a);
 }));
+// Wrong-label picker: the other labeler's device vocabulary, family by family
+let catalog=null;
+function openPicker(){
+ if(!catalog){ api('/catalog').then(c=>{catalog=c;drawPicker();}).catch(e=>status(String(e.message||e))); }
+ else drawPicker();
+}
+function drawPicker(){
+ const fam=$('pk-families'); fam.innerHTML='';
+ for(const f of Object.keys(catalog.families)){
+  const b=document.createElement('button'); b.className='pk-fam'; b.textContent=f;
+  b.addEventListener('click',()=>{ fam.querySelectorAll('.pk-fam').forEach(x=>x.classList.remove('sel'));
+    b.classList.add('sel'); showVariants(f); });
+  fam.appendChild(b);
+ }
+ $('pk-variants').innerHTML='<i style="color:#888">pick a family</i>';
+ $('picker').classList.add('on');
+}
+function showVariants(family){
+ const v=$('pk-variants'); v.innerHTML='';
+ for(const variant of catalog.families[family]){
+  const b=document.createElement('button'); b.className='pk-var'; b.textContent=variant;
+  b.addEventListener('click',()=>{ $('picker').classList.remove('on');
+    act('wrong_label',{family:family,variant:variant}); });
+  v.appendChild(b);
+ }
+}
+$('pk-close').addEventListener('click',()=>$('picker').classList.remove('on'));
+$('pk-none').addEventListener('click',()=>{ $('picker').classList.remove('on');
+ act('wrong_label',{family:null,variant:''}); });
 function cvsPoint(e){
  const c=$('cv'),r=c.getBoundingClientRect();
  return {x:(e.clientX-r.left)*c.width/r.width, y:(e.clientY-r.top)*c.height/r.height};
+}
+function snapStore(store, ideal){     // centre+area kept, ratio set to the class ideal
+ if(!ideal) return store;
+ const w=store[2]-store[0], h=store[3]-store[1];
+ const cx=(store[0]+store[2])/2, cy=(store[1]+store[3])/2;
+ const nh=Math.sqrt(w*h/ideal), nw=nh*ideal;
+ return [Math.round((cx-nw/2)*100)/100, Math.round((cy-nh/2)*100)/100,
+         Math.round((cx+nw/2)*100)/100, Math.round((cy+nh/2)*100)/100];
 }
 function clickSelect(e){
  const p=cvsPoint(e); const tol=24*scaleF(); let best=-1, bd=tol*tol;
@@ -374,9 +480,17 @@ window.addEventListener('mousemove',e=>{
  drag.x1=p.x; drag.y1=p.y;
  draw();
  if(drag.moved){const g=$('cv').getContext('2d');
+  const raw=[Math.min(drag.x0,drag.x1),Math.min(drag.y0,drag.y1),
+             Math.max(drag.x0,drag.x1),Math.max(drag.y0,drag.y1)];
   g.strokeStyle='#4af';g.lineWidth=4;g.setLineDash([10,6]);
-  g.strokeRect(Math.min(drag.x0,drag.x1),Math.min(drag.y0,drag.y1),
-               Math.abs(drag.x1-drag.x0),Math.abs(drag.y1-drag.y0));
+  g.strokeRect(raw[0],raw[1],raw[2]-raw[0],raw[3]-raw[1]);
+  const ideal=(sel>=0&&boxes[sel])?boxes[sel].ideal:null;
+  if(ideal){                       // guide: the snapped, shape-correct box
+   const inv=1/scaleF();
+   const sn=snapStore(raw.map(v=>v*inv),ideal);
+   g.strokeStyle='#6f6';g.lineWidth=3;
+   g.strokeRect(sn[0]*scaleF(),sn[1]*scaleF(),(sn[2]-sn[0])*scaleF(),(sn[3]-sn[1])*scaleF());
+  }
   g.setLineDash([]);}
 });
 window.addEventListener('mouseup',e=>{
@@ -389,6 +503,9 @@ window.addEventListener('mouseup',e=>{
    .map(v=>Math.round(v*inv*100)/100);
  if(store[2]-store[0]<2||store[3]-store[1]<2){status('dragged box is too small');draw();return;}
  const b=boxes[sel];
+ // Snap to the device's ideal aspect (centre and area preserved) unless the
+ // drag was already close to it.
+ store=snapStore(store,b.ideal);
  // Right symbol, wrong box: the drag corrects the box AND accepts it, so the
  // whole case is one gesture instead of drag-then-A.
  api('/act',{d:doc,page:page,action:'resize',instance_id:b.instance_id,bbox:store})
@@ -435,6 +552,7 @@ document.addEventListener('keydown',e=>{
  else if(k==='k')document.querySelector('[data-act=blank]').click();
  else if(k==='j')nextDevice();
  else if(k==='l')toggleLabels();
+ else if(k==='f')document.querySelector('[data-act=flag]').click();
  else if(k==='arrowright'||k==='pagedown'){page=Math.min(pageCount,page+1);show();}
  else if(k==='arrowleft'||k==='pageup'){page=Math.max(1,page-1);show();}
 });
@@ -551,7 +669,9 @@ class Handler(BaseHTTPRequestHandler):
                           "variant": i.get("symbol_variant", ""),
                           "conf": float(i.get("model_confidence") or i.get("proposal_score") or 0),
                           "shape": _shape_note(self.shape_priors, i.get("symbol_family", "?"),
-                                               i.get("symbol_variant", ""), i["bbox_xyxy"])}
+                                               i.get("symbol_variant", ""), i["bbox_xyxy"]),
+                          "ideal": _shape_ideal(self.shape_priors, i.get("symbol_family", "?"),
+                                                i.get("symbol_variant", ""))}
                          for i in _pending(pdata)]
                 pdf = _pdf_for(pdir, self.data_root)
                 page_count = fitz.open(pdf).page_count if pdf else 1
@@ -581,6 +701,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "private, max-age=604800")
                 self.end_headers()
                 self.wfile.write(body)
+            elif url.path == "/catalog":
+                # The same device vocabulary the other labeler uses, so the
+                # wrong-label picker offers exactly the applicable types.
+                families = {}
+                for family, variants in sorted(CLASS_DEVICE.items()):
+                    names = sorted(variants) if isinstance(variants, (list, tuple, set)) else []
+                    if names:
+                        families[family] = names
+                self._json(200, {"families": families})
+            elif url.path == "/prefetch":
+                # Warm the render cache for the next page that has a device
+                # (this document) and the first device page of the next
+                # document, so the reviewer's next jumps are instant.
+                pdir = self._pdir(q.get("d"))
+                self._spawn_prefetch(pdir, int(q.get("p") or 1))
+                self._json(200, {"ok": True})
             elif url.path == "/scan":
                 self._json(200, self._start_scan())
             elif url.path == "/scan_status":
@@ -644,6 +780,20 @@ class Handler(BaseHTTPRequestHandler):
                 rej.append(hit)
                 pdata["rejected_proposals"] = rej
                 note = f"rejected as {action}"
+            elif action == "flag":
+                # Flag this page for a full manual / semi-automatic labelling
+                # pass: it goes on the flag list for the human to work through.
+                pdata["flagged_for_labeling"] = True
+                pdata["flagged_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                flags = _load_json(self.proposals_root / "flagged_pages.json")
+                entries = flags.get("flagged") if isinstance(flags.get("flagged"), list) else []
+                if not any(e.get("doc") == pdir.name and e.get("page") == page for e in entries):
+                    entries.append({"doc": pdir.name, "page": page,
+                                    "pdf_name": _pdf_for(pdir, self.data_root).name
+                                    if _pdf_for(pdir, self.data_root) else pdir.name,
+                                    "flagged_at": pdata["flagged_at"]})
+                _save_json(self.proposals_root / "flagged_pages.json", {"flagged": entries})
+                note = f"page flagged for labelling ({len(entries)} on the flag list)"
             elif action == "blank":
                 n = 0
                 rej = list(pdata.get("rejected_proposals") or [])
@@ -692,6 +842,22 @@ class Handler(BaseHTTPRequestHandler):
                              "remaining": len(_pending(pdata))})
         except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
             self._json(409, {"error": str(exc)})
+
+    def _spawn_prefetch(self, pdir: Path, page: int) -> None:
+        with _PREFETCH_LOCK:
+            if _PREFETCH_STATE["running"]:
+                return
+            _PREFETCH_STATE["running"] = True
+        threading.Thread(target=self._prefetch, args=(pdir, page), daemon=True).start()
+
+    def _prefetch(self, pdir: Path, page: int) -> None:
+        try:
+            for target_dir, target_page in _prefetch_targets(
+                    self.proposals_root, pdir, page, self.data_root):
+                _warm_page(target_dir, target_page, self.data_root)
+        finally:
+            with _PREFETCH_LOCK:
+                _PREFETCH_STATE["running"] = False
 
     def _start_scan(self) -> dict:
         weights = self.weights
