@@ -28,6 +28,7 @@ import kotlin.math.hypot
 
 internal enum class ToolGroup(val label: String) { TAKEOFF("Takeoff"), MARKUP("Markup") }
 
+@kotlinx.serialization.Serializable
 internal enum class DrawingMode(val title: String, val hint: String, val group: ToolGroup) {
     Navigate("Pan", "Drag to pan. Pinch to zoom.", ToolGroup.TAKEOFF),
     Measure("Measure", "Place Point A then Point B (or drag if configured in settings).", ToolGroup.TAKEOFF),
@@ -60,6 +61,10 @@ internal enum class DrawingMode(val title: String, val hint: String, val group: 
     val usesLoupe: Boolean
         get() = this == Reference || this == Measure || this == Route || this == Adjust || this == Dimension
 
+    /** Spans and routes lock to 45° increments when the ortho-lock switch is on. */
+    val supportsOrtho: Boolean
+        get() = usesSpan || this == Route
+
     /** Placed points snap to the line map (with the measuring or the calibrating setting). */
     val snaps: Boolean
         get() = this == Reference || this == Measure || this == Route || this == Adjust || this == Dimension
@@ -72,6 +77,12 @@ internal enum class EraserMode(val label: String) {
     PARTIAL("Partial"),
     WHOLE("Whole stroke"),
 }
+
+/**
+ * Whether the page's snap line map can be used. [UNAVAILABLE] means the build failed or found no
+ * lines, which is worth saying out loud rather than quietly not snapping.
+ */
+internal enum class LineMapLoadStatus { OFF, LOADING, READY, UNAVAILABLE }
 
 internal enum class CountGrouping(val label: String) {
     DEVICE("Device"),
@@ -116,6 +127,10 @@ internal sealed interface EditorDialog {
     data object PageItems : EditorDialog
     data object Takeoff : EditorDialog
     data object SendRoute : EditorDialog
+    /** The project-wide markups list: filter, sort, jump to a mark, cycle its status, export CSV. */
+    data object MarkupsList : EditorDialog
+    /** Markup visibility layers: which kinds, statuses and tags stay on the canvas. */
+    data object VisibilityFilter : EditorDialog
 }
 
 /**
@@ -131,6 +146,8 @@ internal data class EditorSession(
     val selectedZoneId: String? = null,
     /** A saved route to highlight (opened from a run with "View on plan"). */
     val focusedRouteId: String? = null,
+    /** A markup to highlight and center (opened from the markups list's "Jump"). */
+    val focusedMarkId: String? = null,
 ) {
     val firstPoint: PlanPoint? get() = (op as? EditOp.FirstPoint)?.point
     val routePoints: List<PlanPoint> get() = (op as? EditOp.Tracing)?.points.orEmpty()
@@ -442,42 +459,35 @@ internal object EditorActions {
 private const val MAX_SAVED_ROUTE_POINTS = 500
 private const val MAX_SAVED_BUNDLE_CHARS = 64 * 1024
 
-/** Saves active editor navigation, mode, zone, route focus, and bounded in-progress op across process death. */
+/** Saves active editor navigation, mode, zone, route focus, open dialog and bounded in-progress op across process death. */
 internal val SessionSaver = Saver<EditorSession, String>(
     save = { session ->
-        buildJsonObject {
+        fun encode(includeOp: Boolean, includeDialog: Boolean): String = buildJsonObject {
             put("page", JsonPrimitive(session.page))
             put("mode", JsonPrimitive(session.mode.name))
             session.selectedZoneId?.let { put("selectedZoneId", JsonPrimitive(it)) }
             session.focusedRouteId?.let { put("focusedRouteId", JsonPrimitive(it)) }
-            when (val op = session.op) {
-                EditOp.Idle -> Unit
-                is EditOp.FirstPoint -> put(
-                    "first",
-                    buildJsonArray {
-                        add(JsonPrimitive(op.point.x))
-                        add(JsonPrimitive(op.point.y))
-                    },
-                )
-                is EditOp.Tracing -> if (op.points.size <= MAX_SAVED_ROUTE_POINTS) {
-                    put(
-                        "tracing",
-                        buildJsonArray {
-                            op.points.forEach { pt ->
-                                add(JsonPrimitive(pt.x))
-                                add(JsonPrimitive(pt.y))
-                            }
-                        },
-                    )
+            session.focusedMarkId?.let { put("focusedMarkId", JsonPrimitive(it)) }
+            if (includeOp) {
+                when (val op = session.op) {
+                    EditOp.Idle -> Unit
+                    is EditOp.FirstPoint -> put("first", pointArray(op.point))
+                    is EditOp.Tracing -> if (op.points.size <= MAX_SAVED_ROUTE_POINTS) put("tracing", pointsArray(op.points))
                 }
             }
-        }.toString().takeIf { it.length <= MAX_SAVED_BUNDLE_CHARS }
-            ?: buildJsonObject {
-                put("page", JsonPrimitive(session.page))
-                put("mode", JsonPrimitive(session.mode.name))
-                session.selectedZoneId?.let { put("selectedZoneId", JsonPrimitive(it)) }
-                session.focusedRouteId?.let { put("focusedRouteId", JsonPrimitive(it)) }
-            }.toString()
+            if (includeDialog) session.dialog?.let { dialog ->
+                encodeDialog(dialog)?.let { put("dialog", it) }
+            }
+        }.toString()
+        val everything = encode(includeOp = true, includeDialog = true)
+        when {
+            everything.length <= MAX_SAVED_BUNDLE_CHARS -> everything
+            else -> {
+                val withoutOp = encode(includeOp = false, includeDialog = true)
+                if (withoutOp.length <= MAX_SAVED_BUNDLE_CHARS) withoutOp
+                else encode(includeOp = false, includeDialog = false)
+            }
+        }
     },
     restore = { raw ->
         runCatching {
@@ -488,6 +498,7 @@ internal val SessionSaver = Saver<EditorSession, String>(
             } ?: DrawingMode.Adjust
             val selectedZoneId = obj["selectedZoneId"]?.jsonPrimitive?.contentOrNull
             val focusedRouteId = obj["focusedRouteId"]?.jsonPrimitive?.contentOrNull
+            val focusedMarkId = obj["focusedMarkId"]?.jsonPrimitive?.contentOrNull
             val op: EditOp = obj["first"]?.jsonArray?.takeIf { it.size == 2 }?.let { arr ->
                 val x = arr[0].jsonPrimitive.doubleOrNull
                 val y = arr[1].jsonPrimitive.doubleOrNull
@@ -503,16 +514,113 @@ internal val SessionSaver = Saver<EditorSession, String>(
                     if (pts.size == arr.size / 2 && pts.isNotEmpty()) EditOp.Tracing(pts) else EditOp.Idle
                 }
             } ?: EditOp.Idle
+            val dialog = obj["dialog"]?.jsonObject?.let(::decodeDialog)
             EditorSession(
                 page = page,
                 mode = mode,
                 op = op,
+                dialog = dialog,
                 selectedZoneId = selectedZoneId,
                 focusedRouteId = focusedRouteId,
+                focusedMarkId = focusedMarkId,
             )
         }.getOrDefault(EditorSession())
     },
 )
+
+/** Every dialog carries only primitives, ids and page points, so the bundle stays small. */
+private fun encodeDialog(dialog: EditorDialog): JsonObject? = when (dialog) {
+    is EditorDialog.NewZone -> dialogPoints("newZone", first = dialog.first, second = dialog.second)
+    is EditorDialog.Reference -> dialogPoints("reference", zoneId = dialog.zoneId, first = dialog.first, second = dialog.second)
+    is EditorDialog.EditStagedReference -> dialogId("editStagedReference", dialog.stagedId)
+    EditorDialog.StagedCalibrationList -> dialogType("stagedCalibrationList")
+    is EditorDialog.PlaceText -> dialogPoints("placeText", point = dialog.point)
+    EditorDialog.PickSymbol -> dialogType("pickSymbol")
+    is EditorDialog.PlaceCallout -> dialogPoints("placeCallout", first = dialog.first, second = dialog.second)
+    is EditorDialog.PlaceCloudCallout -> dialogPoints("placeCloudCallout", first = dialog.first, second = dialog.second)
+    is EditorDialog.PlacePhoto -> dialogPoints("placePhoto", point = dialog.point)
+    is EditorDialog.ViewPhoto -> dialogId("viewPhoto", dialog.markId)
+    is EditorDialog.PlaceDetailLink -> dialogPoints("placeDetailLink", point = dialog.point)
+    is EditorDialog.EditDetailLink -> dialogId("editDetailLink", dialog.markId)
+    is EditorDialog.EditMarkStyle -> dialogId("editMarkStyle", dialog.markId)
+    is EditorDialog.EditMeasurement -> dialogId("editMeasurement", dialog.id)
+    EditorDialog.Calibration -> dialogType("calibration")
+    EditorDialog.PageItems -> dialogType("pageItems")
+    EditorDialog.Takeoff -> dialogType("takeoff")
+    EditorDialog.SendRoute -> dialogType("sendRoute")
+    EditorDialog.MarkupsList -> dialogType("markupsList")
+    EditorDialog.VisibilityFilter -> dialogType("visibilityFilter")
+}
+
+private fun dialogType(type: String): JsonObject = buildJsonObject { put("type", JsonPrimitive(type)) }
+
+private fun dialogId(type: String, id: String?): JsonObject = buildJsonObject {
+    put("type", JsonPrimitive(type))
+    id?.let { put("id", JsonPrimitive(it)) }
+}
+
+private fun dialogPoints(
+    type: String,
+    first: PlanPoint? = null,
+    second: PlanPoint? = null,
+    point: PlanPoint? = null,
+    zoneId: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", JsonPrimitive(type))
+    first?.let { put("first", pointArray(it)) }
+    second?.let { put("second", pointArray(it)) }
+    point?.let { put("point", pointArray(it)) }
+    zoneId?.let { put("zoneId", JsonPrimitive(it)) }
+}
+
+/** A saved dialog with a field missing or unparseable reads as no dialog rather than crashing. */
+private fun decodeDialog(json: JsonObject): EditorDialog? {
+    val type = json["type"]?.jsonPrimitive?.contentOrNull ?: return null
+    val first = json["first"]?.jsonArray?.toPointOrNull()
+    val second = json["second"]?.jsonArray?.toPointOrNull()
+    val point = json["point"]?.jsonArray?.toPointOrNull()
+    val id = json["id"]?.jsonPrimitive?.contentOrNull
+    val zoneId = json["zoneId"]?.jsonPrimitive?.contentOrNull
+    return when (type) {
+        "newZone" -> if (first != null && second != null) EditorDialog.NewZone(first, second) else null
+        "reference" -> if (first != null && second != null) EditorDialog.Reference(zoneId, first, second) else null
+        "editStagedReference" -> id?.let(EditorDialog::EditStagedReference)
+        "stagedCalibrationList" -> EditorDialog.StagedCalibrationList
+        "placeText" -> point?.let(EditorDialog::PlaceText)
+        "pickSymbol" -> EditorDialog.PickSymbol
+        "placeCallout" -> if (first != null && second != null) EditorDialog.PlaceCallout(first, second) else null
+        "placeCloudCallout" -> if (first != null && second != null) EditorDialog.PlaceCloudCallout(first, second) else null
+        "placePhoto" -> point?.let(EditorDialog::PlacePhoto)
+        "viewPhoto" -> id?.let(EditorDialog::ViewPhoto)
+        "placeDetailLink" -> point?.let(EditorDialog::PlaceDetailLink)
+        "editDetailLink" -> id?.let(EditorDialog::EditDetailLink)
+        "editMarkStyle" -> EditorDialog.EditMarkStyle(id)
+        "editMeasurement" -> id?.let(EditorDialog::EditMeasurement)
+        "calibration" -> EditorDialog.Calibration
+        "pageItems" -> EditorDialog.PageItems
+        "takeoff" -> EditorDialog.Takeoff
+        "sendRoute" -> EditorDialog.SendRoute
+        "markupsList" -> EditorDialog.MarkupsList
+        "visibilityFilter" -> EditorDialog.VisibilityFilter
+        else -> null
+    }
+}
+
+private fun pointArray(point: PlanPoint): JsonArray = buildJsonArray {
+    add(JsonPrimitive(point.x))
+    add(JsonPrimitive(point.y))
+}
+
+private fun pointsArray(points: List<PlanPoint>): JsonArray = buildJsonArray {
+    points.forEach { add(JsonPrimitive(it.x)); add(JsonPrimitive(it.y)) }
+}
+
+private fun JsonArray.toPointOrNull(): PlanPoint? {
+    if (size != 2) return null
+    val x = this[0].jsonPrimitive.doubleOrNull ?: return null
+    val y = this[1].jsonPrimitive.doubleOrNull ?: return null
+    return PlanPoint(x, y)
+}
 
 /** Saves staged calibration references across process death within Binder Bundle limits. */
 internal val CalibrationDraftSaver = Saver<List<StagedCalibrationRef>?, String>(

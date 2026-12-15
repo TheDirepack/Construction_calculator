@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -151,26 +150,9 @@ internal fun PdfImportPreviewDialog(
         value = probePdfPageCount(file)
     }
     val loadedCount = (pageCountResult as? PageCountResult.Loaded)?.count
-    AlertDialog(
-        onDismissRequest = onCancel,
-        title = { Text("Import $name?", maxLines = 2, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                when (val result = pageCountResult) {
-                    null -> Text("Reading pages…")
-                    PageCountResult.OutOfMemory -> Text(
-                        "Not enough memory to preview this PDF. Close other apps and try again.",
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                    PageCountResult.Failed -> Text("This PDF can't be opened.", color = MaterialTheme.colorScheme.error)
-                    is PageCountResult.Loaded -> {
-                        val count = result.count
-                        Text(if (count == 1) "1 page. Tap a page to import and open it." else "$count pages. Tap a page to import and open it.", style = MaterialTheme.typography.bodySmall)
-                        PageThumbnailGrid(file, count, current = null, labels = emptyMap(), onOpen = onImport)
-                    }
-                }
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onCancel,
+        title = "Import $name?",
         confirmButton = {
             if (pageCountResult == PageCountResult.OutOfMemory) {
                 TextButton(onClick = { retryKey++ }) { Text("Try again") }
@@ -179,7 +161,30 @@ internal fun PdfImportPreviewDialog(
             }
         },
         dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
-    )
+        // The page grid is lazy: it takes the leftover height rather than being scrolled.
+        scrollBody = false,
+    ) {
+        when (val result = pageCountResult) {
+            null -> Text("Reading pages…")
+            PageCountResult.OutOfMemory -> Text(
+                "Not enough memory to preview this PDF. Close other apps and try again.",
+                color = MaterialTheme.colorScheme.error,
+            )
+            PageCountResult.Failed -> Text("This PDF can't be opened.", color = MaterialTheme.colorScheme.error)
+            is PageCountResult.Loaded -> {
+                val count = result.count
+                Text(if (count == 1) "1 page. Tap a page to import and open it." else "$count pages. Tap a page to import and open it.", style = MaterialTheme.typography.bodySmall)
+                PageThumbnailGrid(
+                    file = file,
+                    pageCount = count,
+                    current = null,
+                    labels = emptyMap(),
+                    onOpen = onImport,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
 }
 
 /** Remembers a page selection across recompositions for a page picker. */

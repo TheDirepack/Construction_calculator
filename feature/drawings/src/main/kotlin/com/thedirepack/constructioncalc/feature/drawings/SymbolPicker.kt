@@ -196,87 +196,9 @@ internal fun SymbolDialog(
     }
     val listState = rememberLazyListState()
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it.take(80); listState.requestScrollToItem(0) },
-                    label = { Text("Search devices") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (option in filters) {
-                        FilterChip(
-                            selected = option == filter,
-                            onClick = { filterKey = option.label; listState.requestScrollToItem(0) },
-                            label = { Text(option.label, maxLines = 1) },
-                        )
-                    }
-                    TextButton(onClick = { creatingSet = true }) { Text("+ Set") }
-                }
-                (saveProblem ?: importProblem)?.let {
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
-                when {
-                    catalog == null -> Text("Loading devices…", style = MaterialTheme.typography.bodySmall)
-                    visible.isEmpty() -> Text(
-                        when {
-                            query.isNotBlank() -> "No device matches “${query.trim()}”."
-                            filter == SymbolFilter.Favorites -> "Star symbols to add them to Favorites."
-                            filter == SymbolFilter.Recent -> "Picked symbols will appear here."
-                            else -> "No symbols in this set yet."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
-                LazyColumn(state = listState, modifier = Modifier.heightIn(max = 380.dp)) {
-                    items(visible, key = { it.id }) { choice ->
-                        val favorite = choice.id in meta.favorites
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Row(
-                                Modifier.weight(1f).clickable { choose(choice) }.padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                SymbolPreview(choice)
-                                Column(Modifier.weight(1f)) {
-                                    val current = choice.deviceId == currentDeviceId
-                                    Text(
-                                        if (current) "${choice.name} (current)" else choice.name,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    val detail = when (choice) {
-                                        is SymbolChoice.Device -> choice.device.category.takeIf { filter !is SymbolFilter.Category }
-                                        is SymbolChoice.Imported -> "Imported SVG"
-                                    }
-                                    detail?.let {
-                                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                            if (meta.sets.isNotEmpty()) TextButton(onClick = { assigning = choice }) { Text("Set") }
-                            IconButton(onClick = {
-                                val addFavorite = choice.id !in meta.favorites
-                                saveMeta { current ->
-                                    current.copy(favorites = if (addFavorite) current.favorites + choice.id else current.favorites - choice.id)
-                                }
-                            }) {
-                                Icon(
-                                    painterResource(if (favorite) R.drawable.ic_plan_star else R.drawable.ic_plan_star_outline),
-                                    contentDescription = if (favorite) "Remove ${choice.name} from favorites" else "Favorite ${choice.name}",
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = title,
         confirmButton = {
             TextButton(
                 onClick = { importSvg.launch(arrayOf("image/svg+xml", "application/xml", "text/xml")) },
@@ -284,7 +206,84 @@ internal fun SymbolDialog(
             ) { Text(if (importing) "Importing…" else "Import SVG") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+        // The device list stays lazy: it scrolls inside the leftover height instead of clipping.
+        scrollBody = false,
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it.take(80); listState.requestScrollToItem(0) },
+            label = { Text("Search devices") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (option in filters) {
+                FilterChip(
+                    selected = option == filter,
+                    onClick = { filterKey = option.label; listState.requestScrollToItem(0) },
+                    label = { Text(option.label, maxLines = 1) },
+                )
+            }
+            TextButton(onClick = { creatingSet = true }) { Text("+ Set") }
+        }
+        (saveProblem ?: importProblem)?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        when {
+            catalog == null -> Text("Loading devices…", style = MaterialTheme.typography.bodySmall)
+            visible.isEmpty() -> Text(
+                when {
+                    query.isNotBlank() -> "No device matches “${query.trim()}”."
+                    filter == SymbolFilter.Favorites -> "Star symbols to add them to Favorites."
+                    filter == SymbolFilter.Recent -> "Picked symbols will appear here."
+                    else -> "No symbols in this set yet."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(8.dp),
+            )
+        }
+        LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
+            items(visible, key = { it.id }) { choice ->
+                val favorite = choice.id in meta.favorites
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.weight(1f).clickable { choose(choice) }.padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        SymbolPreview(choice)
+                        Column(Modifier.weight(1f)) {
+                            val current = choice.deviceId == currentDeviceId
+                            Text(
+                                if (current) "${choice.name} (current)" else choice.name,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val detail = when (choice) {
+                                is SymbolChoice.Device -> choice.device.category.takeIf { filter !is SymbolFilter.Category }
+                                is SymbolChoice.Imported -> "Imported SVG"
+                            }
+                            detail?.let {
+                                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                    if (meta.sets.isNotEmpty()) TextButton(onClick = { assigning = choice }) { Text("Set") }
+                    IconButton(onClick = {
+                        val addFavorite = choice.id !in meta.favorites
+                        saveMeta { current ->
+                            current.copy(favorites = if (addFavorite) current.favorites + choice.id else current.favorites - choice.id)
+                        }
+                    }) {
+                        Icon(
+                            painterResource(if (favorite) R.drawable.ic_plan_star else R.drawable.ic_plan_star_outline),
+                            contentDescription = if (favorite) "Remove ${choice.name} from favorites" else "Favorite ${choice.name}",
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     if (creatingSet) {
         RenameDialog(

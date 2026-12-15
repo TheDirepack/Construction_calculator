@@ -123,7 +123,7 @@ class PdfEditorTest : AppUiTest() {
         icon("Measure").performScrollTo().activate()
         placeSpan(1)
 
-        compose.onNodeWithText(" · Use", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Published ✓", substring = true).assertIsDisplayed()
         val drawing = savedProject().drawings.single()
         val measurement = drawing.measurements.single()
         // A quarter inch on paper represents 12 inches on site. A paper inch is 72 points.

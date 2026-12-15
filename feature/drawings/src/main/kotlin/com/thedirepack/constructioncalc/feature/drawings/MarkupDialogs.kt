@@ -29,6 +29,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +61,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -72,6 +74,7 @@ import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.Project
 import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
+import com.thedirepack.constructioncalc.feature.drawings.domain.label
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -96,6 +99,11 @@ private fun arrowLabel(style: PlanArrowStyle): String = when (style) {
     PlanArrowStyle.FILLED_BOTH -> "Filled both"
 }
 
+/** Where the photo viewer's decode stands: still reading, off this device, undecodable, or ready. */
+private enum class PhotoLoadState { LOADING, MISSING, FAILED, READY }
+
+private data class PhotoLoad(val state: PhotoLoadState, val bitmap: Bitmap?)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MarkupStyleDialog(
@@ -104,20 +112,14 @@ internal fun MarkupStyleDialog(
     initial: MarkupToolStyle,
     onDismiss: () -> Unit,
     onConfirm: (MarkupToolStyle) -> Unit,
+    /** When given, the style being built can be named and kept as a reusable preset. */
+    presetStore: MarkupPresetStore? = null,
+    onPresetSaved: (String) -> Unit = {},
 ) {
     var style by remember(initial) { mutableStateOf(initial) }
-    val widthPresets = when {
-        kind.isTextSized() -> listOf(9.0, 11.0, 13.0, 16.0, 20.0, 26.0)
-        kind == PlanMarkKind.HIGHLIGHT -> listOf(6.0, 10.0, 12.0, 18.0, 24.0)
-        kind == PlanMarkKind.PHOTO || kind == PlanMarkKind.DETAIL_LINK -> listOf(18.0, 24.0, 32.0, 42.0)
-        else -> listOf(1.0, 2.0, 3.5, 5.0, 8.0)
-    }
-    val widthRange = when {
-        kind.isTextSized() -> 8f..32f
-        kind == PlanMarkKind.HIGHLIGHT -> 4f..32f
-        kind == PlanMarkKind.PHOTO || kind == PlanMarkKind.DETAIL_LINK -> 14f..48f
-        else -> 0.8f..12f
-    }
+    var presetNameOpen by remember(initial) { mutableStateOf(false) }
+    val widthPresets = kind.widthPresets()
+    val widthRange = kind.widthRange()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -132,15 +134,26 @@ internal fun MarkupStyleDialog(
                     for (option in markupColorPalette) {
                         val selected = (style.color and 0xFFFFFFL) == (option.argb and 0xFFFFFFL)
                         val ringColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                        // 48dp hit target around a compact dot.
                         Box(
                             Modifier
-                                .size(34.dp)
+                                .size(MIN_TOUCH_TARGET)
                                 .clip(CircleShape)
-                                .background(Color(option.argb.toInt()))
-                                .border(if (selected) 3.dp else 1.dp, ringColor, CircleShape)
                                 .clickable { style = style.copy(color = option.argb) }
-                                .semantics { contentDescription = option.name },
-                        )
+                                .semantics {
+                                    contentDescription = option.name
+                                    this.selected = selected
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(option.argb.toInt()))
+                                    .border(if (selected) 3.dp else 1.dp, ringColor, CircleShape),
+                            )
+                        }
                     }
                 }
 
@@ -224,12 +237,11 @@ internal fun MarkupStyleDialog(
                         for (option in fillChoices) {
                             val selected = hasFill && (style.fillColor?.and(0xFFFFFFL) == (option.argb and 0xFFFFFFL))
                             val ringColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            // 48dp hit target around a compact dot.
                             Box(
                                 Modifier
-                                    .size(30.dp)
+                                    .size(MIN_TOUCH_TARGET)
                                     .clip(CircleShape)
-                                    .background(Color(option.argb.toInt()))
-                                    .border(if (selected) 3.dp else 1.dp, ringColor, CircleShape)
                                     .clickable {
                                         val defaultFillOpacity = if (kind == PlanMarkKind.CALLOUT || kind == PlanMarkKind.CLOUD_CALLOUT || kind == PlanMarkKind.TEXT) 0.90f else 0.25f
                                         style = style.copy(
@@ -237,8 +249,20 @@ internal fun MarkupStyleDialog(
                                             fillOpacity = if (style.fillOpacity > 0f) style.fillOpacity else defaultFillOpacity,
                                         )
                                     }
-                                    .semantics { contentDescription = "Fill ${option.name}" },
-                            )
+                                    .semantics {
+                                        contentDescription = "Fill ${option.name}"
+                                        this.selected = selected
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(option.argb.toInt()))
+                                        .border(if (selected) 3.dp else 1.dp, ringColor, CircleShape),
+                                )
+                            }
                         }
                     }
                     if (style.fillColor != null && style.fillOpacity > 0f) {
@@ -256,9 +280,58 @@ internal fun MarkupStyleDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onConfirm(style) }) { Text("Apply") } },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (presetStore != null && kind.supportsStyle()) {
+                    TextButton(onClick = { presetNameOpen = true }) { Text("Save as preset") }
+                }
+                TextButton(onClick = { onConfirm(style) }) { Text("Apply") }
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+    if (presetNameOpen && presetStore != null) {
+        var name by rememberSaveable(presetNameOpen) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { presetNameOpen = false },
+            title = { Text("Save preset") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it.take(60) },
+                        singleLine = true,
+                        label = { Text("Preset name") },
+                        placeholder = { Text("e.g. Red Punch Cloud") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "The preset keeps this style for ${kind.label().lowercase()} and appears in the tool dock.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = name.isNotBlank(),
+                    onClick = {
+                        presetNameOpen = false
+                        presetStore.save(
+                            MarkupPreset(
+                                id = MarkupPresetStore.newPresetId(),
+                                name = name.trim(),
+                                mode = kind.toDrawingMode(),
+                                style = style,
+                            ),
+                        )
+                        onPresetSaved("Saved preset “${name.trim()}”")
+                    },
+                ) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { presetNameOpen = false }) { Text("Cancel") } },
+        )
+    }
 }
 
 @Composable
@@ -598,21 +671,36 @@ internal fun PhotoViewerDialog(
     var caption by rememberSaveable(photoSha256, initialCaption) { mutableStateOf(initialCaption) }
     var importing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var photoZoom by remember(photoSha256) { mutableStateOf(1f) }
-    var photoOffset by remember(photoSha256) { mutableStateOf(Offset.Zero) }
+    // Zoom and pan survive rotation, so a photo inspected at 3x doesn't snap back on turning the device.
+    var photoZoom by rememberSaveable(photoSha256) { mutableStateOf(1f) }
+    var photoOffsetX by rememberSaveable(photoSha256) { mutableStateOf(0f) }
+    var photoOffsetY by rememberSaveable(photoSha256) { mutableStateOf(0f) }
+    val photoOffset = Offset(photoOffsetX, photoOffsetY)
+    val resetPhotoView = {
+        photoZoom = 1f
+        photoOffsetX = 0f
+        photoOffsetY = 0f
+    }
 
-    val bitmap by produceState<Bitmap?>(null, photoSha256) {
-        value = if (photoSha256 == null) null else try {
-            withContext(Dispatchers.IO) {
-                val file = photos.file(photoSha256)
-                if (!file.isFile) null else decodeSampledPhotoWithOomRetry(file)
+    val load by produceState<PhotoLoad?>(null, photoSha256) {
+        value = when (photoSha256) {
+            null -> PhotoLoad(PhotoLoadState.MISSING, null)
+            else -> {
+                val decoded = try {
+                    withContext(Dispatchers.IO) {
+                        val file = photos.file(photoSha256)
+                        if (!file.isFile) null else decodeSampledPhotoWithOomRetry(file)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    null
+                } catch (_: Exception) {
+                    null
+                }
+                if (decoded != null) PhotoLoad(PhotoLoadState.READY, decoded)
+                else PhotoLoad(PhotoLoadState.FAILED, null)
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: OutOfMemoryError) {
-            null
-        } catch (_: Exception) {
-            null
         }
     }
 
@@ -658,10 +746,7 @@ internal fun PhotoViewerDialog(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("Pinned photo", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                     if (photoZoom > 1.05f) {
-                        TextButton(onClick = {
-                            photoZoom = 1f
-                            photoOffset = Offset.Zero
-                        }) {
+                        TextButton(onClick = { resetPhotoView() }) {
                             Text("Reset (${(photoZoom * 100).roundToInt()}%)")
                         }
                     }
@@ -675,84 +760,110 @@ internal fun PhotoViewerDialog(
                         .clipToBounds(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val loaded = bitmap
-                    if (loaded != null && !loaded.isRecycled) {
-                        val doubleTapDist = with(LocalDensity.current) { 48.dp.toPx() }
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .pointerInput(photoSha256) {
-                                    var lastTapMs = 0L
-                                    var lastTapPos = Offset.Zero
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                        var lastPos = down.position
-                                        var moved = false
-                                        var multi = false
-                                        do {
-                                            val event = awaitPointerEvent()
-                                            if (event.changes.count { it.pressed } > 1) {
-                                                multi = true
-                                                val nextZoom = (photoZoom * event.calculateZoom()).coerceIn(1f, 6f)
-                                                photoZoom = nextZoom
-                                                photoOffset = if (nextZoom <= 1.02f) Offset.Zero else photoOffset + event.calculatePan()
-                                                event.changes.forEach { it.consume() }
-                                            } else if (!multi && photoZoom > 1.02f) {
-                                                val change = event.changes.firstOrNull { it.id == down.id }
-                                                if (change != null) {
-                                                    val delta = change.position - lastPos
-                                                    moved = moved || (change.position - down.position).getDistance() > viewConfiguration.touchSlop
-                                                    lastPos = change.position
-                                                    if (moved) {
-                                                        photoOffset += delta
-                                                        change.consume()
-                                                    }
-                                                }
-                                            } else if (!multi) {
-                                                val change = event.changes.firstOrNull { it.id == down.id }
-                                                if (change != null) {
-                                                    moved = moved || (change.position - down.position).getDistance() > viewConfiguration.touchSlop
-                                                }
-                                            }
-                                        } while (event.changes.any { it.pressed })
-                                        if (!multi && !moved) {
-                                            if (isDoubleTap(lastTapMs, lastTapPos, down.uptimeMillis, down.position, doubleTapDist)) {
-                                                lastTapMs = 0L
-                                                if (photoZoom > 1.25f) {
-                                                    photoZoom = 1f
-                                                    photoOffset = Offset.Zero
-                                                } else {
-                                                    photoZoom = 2.5f
-                                                }
-                                            } else {
-                                                lastTapMs = down.uptimeMillis
-                                                lastTapPos = down.position
-                                            }
-                                        }
-                                    }
-                                },
-                            contentAlignment = Alignment.Center,
+                    val loaded = load
+                    when {
+                        loaded == null || loaded.state == PhotoLoadState.LOADING -> Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Image(
-                                bitmap = loaded.asImageBitmap(),
-                                contentDescription = caption.ifBlank { "Field photo" },
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer {
-                                        scaleX = photoZoom
-                                        scaleY = photoZoom
-                                        translationX = photoOffset.x
-                                        translationY = photoOffset.y
-                                    },
-                            )
+                            CircularProgressIndicator()
+                            Text("Opening photo…", style = MaterialTheme.typography.bodyMedium)
                         }
-                    } else {
-                        Text(
+
+                        loaded.state == PhotoLoadState.MISSING -> Text(
                             if (photoSha256 == null) "No photo attached."
                             else "This photo file isn't on this device yet.",
                             style = MaterialTheme.typography.bodyMedium,
                         )
+
+                        loaded.state == PhotoLoadState.FAILED -> Text(
+                            "This photo couldn't be decoded. It may be corrupted or too large for this device.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+
+                        else -> {
+                            val image = loaded.bitmap
+                            if (image != null && !image.isRecycled) {
+                                val doubleTapDist = with(LocalDensity.current) { 48.dp.toPx() }
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(photoSha256) {
+                                            var lastTapMs = 0L
+                                            var lastTapPos = Offset.Zero
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                var lastPos = down.position
+                                                var moved = false
+                                                var multi = false
+                                                do {
+                                                    val event = awaitPointerEvent()
+                                                    if (event.changes.count { it.pressed } > 1) {
+                                                        multi = true
+                                                        val nextZoom = (photoZoom * event.calculateZoom()).coerceIn(1f, 6f)
+                                                        photoZoom = nextZoom
+                                                        val pan = event.calculatePan()
+                                                        if (nextZoom <= 1.02f) {
+                                                            photoOffsetX = 0f
+                                                            photoOffsetY = 0f
+                                                        } else {
+                                                            photoOffsetX += pan.x
+                                                            photoOffsetY += pan.y
+                                                        }
+                                                        event.changes.forEach { it.consume() }
+                                                    } else if (!multi && photoZoom > 1.02f) {
+                                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                                        if (change != null) {
+                                                            val delta = change.position - lastPos
+                                                            moved = moved || (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                                                            lastPos = change.position
+                                                            if (moved) {
+                                                                photoOffsetX += delta.x
+                                                                photoOffsetY += delta.y
+                                                                change.consume()
+                                                            }
+                                                        }
+                                                    } else if (!multi) {
+                                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                                        if (change != null) {
+                                                            moved = moved || (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                                                        }
+                                                    }
+                                                } while (event.changes.any { it.pressed })
+                                                if (!multi && !moved) {
+                                                    if (isDoubleTap(lastTapMs, lastTapPos, down.uptimeMillis, down.position, doubleTapDist)) {
+                                                        lastTapMs = 0L
+                                                        if (photoZoom > 1.25f) {
+                                                            resetPhotoView()
+                                                        } else {
+                                                            photoZoom = 2.5f
+                                                        }
+                                                    } else {
+                                                        lastTapMs = down.uptimeMillis
+                                                        lastTapPos = down.position
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Image(
+                                        bitmap = image.asImageBitmap(),
+                                        contentDescription = caption.ifBlank { "Field photo" },
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer {
+                                                scaleX = photoZoom
+                                                scaleY = photoZoom
+                                                translationX = photoOffset.x
+                                                translationY = photoOffset.y
+                                            },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (editable) {

@@ -109,7 +109,7 @@ object PlanExports {
         dashCache.evictAll()
     }
 
-    private fun validateSourcePdf(source: File) {
+    internal fun validateSourcePdf(source: File) {
         if (!source.isFile) throw IOException("The original PDF is missing. Re-import it and try again.")
         val head = source.inputStream().use { it.readNBytesCompat(PlanFiles.PDF_HEADER_WINDOW) }
         PlanFiles.pdfHeaderProblem(head)?.let { throw IOException(it) }
@@ -119,6 +119,29 @@ object PlanExports {
         val bytes = DrawingJson.encode(drawing).encodeToByteArray()
         if (bytes.size > PlanFiles.MAX_JSON_BYTES) throw IOException("Drawing JSON is too large to export.")
         out.write(bytes)
+    }
+
+    /**
+     * Exports the drawing's markups as Bluebeam-compatible ISO 32000 annotations embedded in a copy
+     * of [source] (the original file is never modified; the copy is written to [out]). The result
+     * opens in Bluebeam Revu with live count groups, calibrated measurements, review statuses, and
+     * renders correctly everywhere because every annotation carries an appearance stream.
+     */
+    fun writeBluebeamPdf(
+        source: File,
+        drawing: PlanDrawing,
+        out: OutputStream,
+        formatLength: (Quantity) -> String,
+        cacheDir: File = File(System.getProperty("java.io.tmpdir") ?: "."),
+        initPdfBox: () -> Unit = {},
+    ) {
+        validateSourcePdf(source)
+        initPdfBox()
+        PDDocument.load(source, pdfBoxMemory(cacheDir, source.length())).use { original ->
+            original.isAllSecurityToBeRemoved = true
+            BluebeamPdfWriter.annotate(original, drawing, formatLength)
+            original.save(out)
+        }
     }
 
     /** Adds a vector form to each marked source page. The PDF in project storage is never written. */
@@ -776,7 +799,7 @@ object PlanExports {
         }
     }
 
-    private fun measureHelveticaBoldPoints(text: String, fontSize: Float): Float {
+    internal fun measureHelveticaBoldPoints(text: String, fontSize: Float): Float {
         var total = 0
         for (ch in text) {
             val code = ch.code
@@ -900,7 +923,7 @@ object PlanExports {
     }
 }
 
-private val HELVETICA_BOLD_WIDTHS = intArrayOf(
+internal val HELVETICA_BOLD_WIDTHS = intArrayOf(
     278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278,
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
     975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,

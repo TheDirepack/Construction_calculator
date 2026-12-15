@@ -32,6 +32,7 @@ import com.thedirepack.constructioncalc.core.model.Project
 import com.thedirepack.constructioncalc.core.ui.format
 import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
 import com.thedirepack.constructioncalc.feature.drawings.domain.PlanTakeoff
+import com.thedirepack.constructioncalc.feature.drawings.domain.exportTakeoffCsv
 
 /** Totals for the whole drawing: lengths by page and label, symbol counts, and routes sent to runs. */
 @Composable
@@ -39,6 +40,7 @@ internal fun TakeoffDialog(
     project: Project,
     drawing: PlanDrawing,
     onShowRoute: (PlanRunRoute) -> Unit,
+    onExportCsv: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val settings = rememberAppSettings()
@@ -159,7 +161,16 @@ internal fun TakeoffDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (!takeoff.isEmpty) {
+                    TextButton(onClick = { onExportCsv(exportTakeoffCsv(takeoff, format = { settings.format(it) })) }) {
+                        Text("Export CSV")
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text("Done") }
+            }
+        },
     )
 }
 
@@ -213,7 +224,7 @@ internal fun MeasurementDialog(
                     Text(measurement.label)
                 }
                 Row {
-                    if (length != null) TextButton(onClick = { onUse(length) }) { Text("Use length") }
+                    if (length != null) TextButton(onClick = { onUse(length) }) { Text("Publish length") }
                     if (editable) TextButton(onClick = onDelete) { Text("Delete", color = MaterialTheme.colorScheme.error) }
                 }
             }

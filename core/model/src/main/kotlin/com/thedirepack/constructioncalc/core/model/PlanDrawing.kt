@@ -63,8 +63,13 @@ data class PlanCalibrationLayer(
      * override mode and enough references on [page]), its local references determine the per-page
      * field, anchored by the overall document scale when sparse. Otherwise all document-wide
      * references are fitted together so calibrating once covers every page.
+     *
+     * Memoized through [CalibrationFitCache]: the layer is immutable, so the same page asks once.
      */
-    fun fit(page: Int): PlanCalibration? {
+    fun fit(page: Int): PlanCalibration? = CalibrationFitCache.documentFit(this, page)
+
+    /** Solves the fit for [page]; the work behind [fit]. */
+    internal fun fitUncached(page: Int): PlanCalibration? {
         val activeMode = modeFor(page)
         val pageAll = references.filter { it.page == page }
         val pageFitting = pageAll.filterNot { it.check }
@@ -137,7 +142,11 @@ data class PlanZone(
             maxOf(minOf(first.y, second.y), minOf(other.first.y, other.second.y)) <
                 minOf(maxOf(first.y, second.y), maxOf(other.first.y, other.second.y))
 
-    fun fit(): PlanCalibration? {
+    /** Memoized zone fit; the zone is immutable, so the same zone asks once. */
+    fun fit(): PlanCalibration? = CalibrationFitCache.zoneFit(this)
+
+    /** Solves this zone's fit; the work behind [fit]. */
+    internal fun fitUncached(): PlanCalibration? {
         val fitting = references.filterNot { it.check }
         val field: ScaleField = if (fitting.isEmpty()) {
             val scale = preset?.toQuantity()?.value?.toDouble() ?: return null
@@ -489,6 +498,30 @@ enum class PlanMarkKind {
     DIMENSION, CLOUD, CLOUD_CALLOUT, PHOTO, DETAIL_LINK,
 }
 
+/**
+ * The review state of a markup: a Bluebeam-style status that cycles
+ * Open → In progress → Resolved → Verified and back to Open.
+ *
+ * Every mark carries one, so a punch walk can be closed out on the phone: filter the markups list
+ * to "Open", tap each item's status as it is handled, and export the result as CSV for the record.
+ */
+@Serializable
+enum class PlanMarkStatus(val label: String) {
+    OPEN("Open"),
+    IN_PROGRESS("In progress"),
+    RESOLVED("Resolved"),
+    VERIFIED("Verified"),
+    ;
+
+    /** The next status in the cycle; [VERIFIED] wraps back to [OPEN]. */
+    fun next(): PlanMarkStatus = when (this) {
+        OPEN -> IN_PROGRESS
+        IN_PROGRESS -> RESOLVED
+        RESOLVED -> VERIFIED
+        VERIFIED -> OPEN
+    }
+}
+
 @Serializable
 enum class PlanDashStyle { SOLID, DASHED, DOTTED }
 
@@ -577,9 +610,17 @@ data class PlanMark(
     val photoSha256: String? = null,
     val targetPage: Int? = null,
     val targetDrawingId: String? = null,
+    /** Review status of this markup; defaults to [PlanMarkStatus.OPEN] for marks made before statuses existed. */
+    val status: PlanMarkStatus = PlanMarkStatus.OPEN,
+    /** Optional note recorded with the last status change ("Poured 10/14", "Verified with super"). */
+    val statusNote: String = "",
+    /** When [status] last changed, in epoch milliseconds; null until the status is changed in the editor. */
+    val statusUpdatedAtEpochMs: Long? = null,
 ) {
     init {
         require(page >= 0 && points.size in 1..20_000 && text.length <= 2_000)
+        require(statusNote.length <= 2_000)
+        require(statusUpdatedAtEpochMs == null || statusUpdatedAtEpochMs >= 0L)
         require(circuitTag.length <= 80)
         require(areaTag.length <= 80)
         require((kind == PlanMarkKind.SYMBOL) == (symbol != null)) { "A symbol mark needs its placement, and only symbol marks have one." }
@@ -593,6 +634,10 @@ data class PlanMark(
         require(targetPage == null || targetPage >= 0)
         require(targetDrawingId == null || targetDrawingId.isNotBlank() && targetDrawingId.length <= 120)
     }
+
+    /** This mark moved to [next], stamped with [now] (epoch milliseconds). */
+    fun withStatus(next: PlanMarkStatus, now: Long): PlanMark =
+        copy(status = next, statusUpdatedAtEpochMs = now)
 }
 
 @Serializable

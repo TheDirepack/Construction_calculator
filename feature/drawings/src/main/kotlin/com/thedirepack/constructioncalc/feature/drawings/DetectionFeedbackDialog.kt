@@ -1,15 +1,9 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,76 +44,9 @@ internal fun DetectionFeedbackDialog(
     val prediction = requireNotNull(mark.symbol).deviceId
     val saveEnabled = kind != DetectionCorrectionKind.OTHER || note.isNotBlank()
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Why is this detection wrong?") },
-        text = {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 520.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    "The box and page coordinates stay on the drawing, so this export can retrain the " +
-                        "detector on this exact miss.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                DetectionCorrectionKind.entries.forEach { option ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .selectable(selected = kind == option, onClick = { kind = option }),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = kind == option, onClick = null)
-                        Text(option.label, Modifier.padding(start = 4.dp))
-                    }
-                }
-
-                if (kind == DetectionCorrectionKind.WRONG_DEVICE_TAG) {
-                    HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        DevicePreview(prediction, drawing.customSymbols, 20.dp)
-                        Text(
-                            "Predicted: ${PlanSymbolCounts.name(drawing, prediction)}",
-                            Modifier
-                                .weight(1f)
-                                .padding(start = 8.dp),
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        correctedDeviceId?.let { DevicePreview(it, drawing.customSymbols, 20.dp) }
-                        Text(
-                            correctedDeviceId?.let {
-                                "Correct: ${PlanSymbolCounts.name(drawing, it)}"
-                            } ?: "No correct tag selected",
-                            Modifier
-                                .weight(1f)
-                                .padding(start = 8.dp),
-                        )
-                    }
-                    OutlinedButton(onClick = { choosingTag = true }) { Text("Set correct tag") }
-                }
-
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                OutlinedTextField(
-                    value = note,
-                    onValueChange = { note = it.take(1_000) },
-                    label = { Text("Note for training") },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 2,
-                    supportingText = {
-                        Text("Required for Other. Optional for everything else.")
-                    },
-                )
-                Text(
-                    "Model: ${manifest.name} · ${manifest.imageSize} px",
-                    style = MaterialTheme.typography.labelSmall,
-                )
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = "Why is this detection wrong?",
         confirmButton = {
             TextButton(
                 enabled = saveEnabled,
@@ -127,7 +54,65 @@ internal fun DetectionFeedbackDialog(
             ) { Text("Save correction") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+    ) {
+        Text(
+            "The box and page coordinates stay on the drawing, so this export can retrain the " +
+                "detector on this exact miss.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        DetectionCorrectionKind.entries.forEach { option ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .selectable(selected = kind == option, onClick = { kind = option }),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = kind == option, onClick = null)
+                Text(option.label, Modifier.padding(start = 4.dp))
+            }
+        }
+
+        if (kind == DetectionCorrectionKind.WRONG_DEVICE_TAG) {
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DevicePreview(prediction, drawing.customSymbols, 20.dp)
+                Text(
+                    "Predicted: ${PlanSymbolCounts.name(drawing, prediction)}",
+                    Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp),
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                correctedDeviceId?.let { DevicePreview(it, drawing.customSymbols, 20.dp) }
+                Text(
+                    correctedDeviceId?.let {
+                        "Correct: ${PlanSymbolCounts.name(drawing, it)}"
+                    } ?: "No correct tag selected",
+                    Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp),
+                )
+            }
+            OutlinedButton(onClick = { choosingTag = true }) { Text("Set correct tag") }
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        OutlinedTextField(
+            value = note,
+            onValueChange = { note = it.take(1_000) },
+            label = { Text("Note for training") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            supportingText = {
+                Text("Required for Other. Optional for everything else.")
+            },
+        )
+        Text(
+            "Model: ${manifest.name} · ${manifest.imageSize} px",
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
 
     if (choosingTag) {
         SymbolDialog(

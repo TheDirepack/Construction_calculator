@@ -9,16 +9,22 @@ import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import android.view.MotionEvent
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -99,6 +105,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -131,6 +139,90 @@ private data class RegionTile(val bitmap: Bitmap, val region: RectF, val scale: 
 
 private data class LoupeState(val screenPos: Offset, val pagePoint: PlanPoint, val snapped: SnappedPoint?)
 
+/**
+ * Screen-space insets (px) already covered by editor chrome, for placing overlays that must not
+ * hide under it: the compact top bar (top), the contextual action dock (bottom), the vertical
+ * tool rail (end) and the page stepper (start/bottom).
+ */
+internal data class OverlayOcclusionInsets(
+    val topPx: Float = 0f,
+    val endPx: Float = 0f,
+    val bottomPx: Float = 0f,
+    val startPx: Float = 0f,
+)
+
+/** Which corner of the canvas the precision loupe is drawn in. */
+internal enum class LoupeCorner { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT }
+
+/** Where the precision loupe is drawn: its corner, centre and (possibly shrunk) radius. */
+internal data class LoupePlacement(val corner: LoupeCorner, val center: Offset, val radius: Float)
+
+/** The loupe shrinks in steps of this many pixels until it fits clear of the chrome. */
+private const val LOUPE_SHRINK_STEP_PX = 2f
+
+/**
+ * Places the precision loupe in the corner that keeps it clear of the editor chrome
+ * ([occlusions]) and of the finger ([finger] plus [fingerClearance]), trying top-left, top-right
+ * and bottom-left in that order. A corner whose disc is partly covered shrinks (down from
+ * [desiredRadius]) until it fits; if a smaller disc still does not fit, the next corner is tried.
+ * Returns null when every corner is covered: the loupe is better hidden than lying about where
+ * the point is.
+ */
+internal fun chooseLoupePlacement(
+    viewport: Size,
+    finger: Offset,
+    desiredRadius: Float,
+    margin: Float,
+    fingerClearance: Float = 0f,
+    // The geometry Rect: this file also uses android.graphics.Rect for pixel source rectangles.
+    occlusions: List<androidx.compose.ui.geometry.Rect> = emptyList(),
+): LoupePlacement? {
+    if (viewport.width <= 0f || viewport.height <= 0f || desiredRadius <= 0f) return null
+    val wanted = desiredRadius.coerceAtMost(minOf(viewport.width, viewport.height) / 2f)
+    // The finger keeps the loupe off it at full size: shrinking never trades that for a bigger disc.
+    val fingerKeepOut = wanted + fingerClearance.coerceAtLeast(0f)
+    fun centerAt(corner: LoupeCorner, radius: Float) = when (corner) {
+        LoupeCorner.TOP_LEFT -> Offset(margin + radius, margin + radius)
+        LoupeCorner.TOP_RIGHT -> Offset(viewport.width - margin - radius, margin + radius)
+        LoupeCorner.BOTTOM_LEFT -> Offset(margin + radius, viewport.height - margin - radius)
+    }
+    fun fits(center: Offset, radius: Float): Boolean {
+        if (center.x - radius < 0f || center.y - radius < 0f) return false
+        if (center.x + radius > viewport.width || center.y + radius > viewport.height) return false
+        val dx = center.x - finger.x
+        val dy = center.y - finger.y
+        if (dx * dx + dy * dy < fingerKeepOut * fingerKeepOut) return false
+        for (rect in occlusions) {
+            val nearestX = center.x.coerceIn(rect.left, rect.right)
+            val nearestY = center.y.coerceIn(rect.top, rect.bottom)
+            val ox = center.x - nearestX
+            val oy = center.y - nearestY
+            if (ox * ox + oy * oy < radius * radius) return false
+        }
+        return true
+    }
+    for (corner in LoupeCorner.entries) {
+        var radius = wanted
+        while (radius > 0f) {
+            val center = centerAt(corner, radius)
+            if (fits(center, radius)) return LoupePlacement(corner, center, radius)
+            radius -= LOUPE_SHRINK_STEP_PX
+        }
+    }
+    return null
+}
+
+/**
+ * The occlusion the editor's chrome covers, in dp, as the layout knows it (the contextual dock and
+ * the tool rail are sized in dp). [PlanCanvas] converts it to px rects for [chooseLoupePlacement].
+ */
+internal data class OverlayOcclusionInsetsDp(
+    val top: Dp = 0.dp,
+    val end: Dp = 0.dp,
+    val bottom: Dp = 0.dp,
+    val start: Dp = 0.dp,
+)
+
 private data class StylusHoverState(
     val screenPos: Offset,
     val pagePoint: PlanPoint,
@@ -142,37 +234,6 @@ private sealed interface PageState {
     data object Loading : PageState
     data class Loaded(val page: PageBitmap) : PageState
     data class Error(val message: String) : PageState
-}
-
-internal sealed interface PageCountResult {
-    data class Loaded(val count: Int) : PageCountResult
-    data object OutOfMemory : PageCountResult
-    data object Failed : PageCountResult
-}
-
-internal fun pdfPageCount(file: File): Int =
-    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-        // PdfRenderer owns the descriptor once construction succeeds. The outer scope also closes it
-        // if the constructor fails before taking ownership.
-        PdfRenderer(descriptor).use { it.pageCount }
-    }
-
-internal suspend fun probePdfPageCount(
-    file: File,
-    countPages: (File) -> Int = ::pdfPageCount,
-    onOutOfMemory: () -> Unit = { trimDrawingsMemory(aggressive = true) },
-): PageCountResult = withContext(Dispatchers.IO) {
-    try {
-        val count = countPages(file)
-        if (count > 0) PageCountResult.Loaded(count) else PageCountResult.Failed
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: OutOfMemoryError) {
-        onOutOfMemory()
-        PageCountResult.OutOfMemory
-    } catch (_: Exception) {
-        PageCountResult.Failed
-    }
 }
 
 internal fun loadPage(file: File, pageIndex: Int, maxPixels: Float = 2000f): PageBitmap =
@@ -215,6 +276,33 @@ private class PageViewport(val quarterTurns: Int) {
     }
 
     fun state(): ViewportState = ViewportState(zoom, scroll)
+
+    /**
+     * Adopts a new viewport size, keeping the page point that was centred centred. A rotation that
+     * re-fits the page must not also throw away where the reader was looking.
+     */
+    fun resize(page: PageBitmap, previous: IntSize, next: IntSize) {
+        if (next == previous) return
+        if (previous.width <= 0 || previous.height <= 0) {
+            // First layout: keep the restored zoom and scroll as they are.
+            size = next
+            return
+        }
+        val moved = computeViewportResize(
+            current = state(),
+            pageWidth = page.width,
+            pageHeight = page.height,
+            quarterTurns = quarterTurns,
+            viewportWidth = previous.width.toFloat(),
+            viewportHeight = previous.height.toFloat(),
+            newViewportWidth = next.width.toFloat(),
+            newViewportHeight = next.height.toFloat(),
+        )
+        cancelAnimations()
+        size = next
+        zoom = moved.zoom
+        scroll = moved.scroll
+    }
 
     private fun center() = Offset(size.width / 2f, size.height / 2f)
 
@@ -337,6 +425,22 @@ private class PageViewport(val quarterTurns: Int) {
     }
 }
 
+/**
+ * Frees a superseded tile a few frames after it stops being drawn. Recycling it the instant the
+ * state changes could pull the pixels out from under the frame the render thread is still drawing,
+ * so the old bitmap is handed to a scheduled executor instead of the drawing thread.
+ */
+private val tileRecycler = Executors.newSingleThreadScheduledExecutor { runnable ->
+    Thread(runnable, "plan-tile-recycle").apply { isDaemon = true }
+}
+
+private fun recycleTileLater(bitmap: Bitmap?) {
+    if (bitmap == null || bitmap.isRecycled) return
+    tileRecycler.schedule({
+        if (!bitmap.isRecycled) bitmap.recycle()
+    }, (TILE_RECYCLE_FRAMES * 16L), TimeUnit.MILLISECONDS)
+}
+
 private fun PlanPoint.offset() = toOffset()
 
 private fun PageBitmap.hit(point: PlanPoint) = point.x in 0.0..width.toDouble() && point.y in 0.0..height.toDouble()
@@ -419,6 +523,8 @@ internal fun PlanCanvas(
     selectedPathEdge: Int? = null,
     handles: List<EndpointHandle> = emptyList(),
     selectedMark: PlanMark?,
+    /** A markup jumped to from the markups list: centered, and drawn with a pulsing halo. */
+    focusedMarkId: String? = null,
     onMoveMark: (PlanMark) -> Unit,
     onMoveEndpoint: (EndpointHandle, PlanPoint) -> Unit = { _, _ -> },
     activeStyle: MarkupToolStyle? = null,
@@ -446,6 +552,12 @@ internal fun PlanCanvas(
     liveMeasureLabel: ((PlanPoint, PlanPoint) -> String?)? = null,
     onTapStagedRef: ((String) -> Unit)? = null,
     hudBottomPadding: Dp = 6.dp,
+    /** Snap spans, routes and dimensions to 45° increments off the anchored point. */
+    orthoLock: Boolean = false,
+    /** Chrome drawn over the canvas, so the loupe can avoid it. */
+    overlayOcclusion: OverlayOcclusionInsetsDp = OverlayOcclusionInsetsDp(),
+    /** Reports when a placed point is being dragged or traced, so chrome can fade out of the way. */
+    onCanvasInteraction: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -455,13 +567,15 @@ internal fun PlanCanvas(
     val reportPageSize by rememberLatest(onPageSize)
     val setCropProvider by rememberLatest(onCropProvider)
     val selected by rememberUpdatedState(selectedMark)
+    val currentFocusedMarkId by rememberUpdatedState(focusedMarkId)
     val currentMarks by rememberUpdatedState(marks)
     val moveMark by rememberLatest(onMoveMark)
     val cacheKey = "${file.absolutePath}#${file.length()}#${file.lastModified()}#$pageIndex"
     val cachedPage = remember(cacheKey) {
         pageBitmapCache.get(cacheKey)?.takeUnless { it.image.isRecycled }
     }
-    val state by key(cacheKey) {
+    var pageRetry by remember(cacheKey) { mutableStateOf(0) }
+    val state by key(cacheKey, pageRetry) {
         produceState<PageState>(if (cachedPage != null) PageState.Loaded(cachedPage) else PageState.Loading) {
             if (cachedPage != null) {
                 value = PageState.Loaded(cachedPage)
@@ -521,9 +635,23 @@ internal fun PlanCanvas(
     val currentRoutePoints by rememberUpdatedState(routePoints)
     val currentLiveMeasureLabel by rememberLatest(liveMeasureLabel)
     val currentOnTapStagedRef by rememberLatest(onTapStagedRef)
+    val currentOrthoLock by rememberUpdatedState(orthoLock)
+    val currentOnCanvasInteraction by rememberLatest(onCanvasInteraction)
 
     val density = LocalDensity.current
     val snapRadiusPx = with(density) { 24.dp.toPx() }
+    // Loupe placement needs the chrome occlusion in px; the editor sizes it in dp.
+    val currentOcclusionPx = remember(overlayOcclusion, density) {
+        with(density) {
+            OverlayOcclusionInsets(
+                topPx = overlayOcclusion.top.toPx(),
+                endPx = overlayOcclusion.end.toPx(),
+                bottomPx = overlayOcclusion.bottom.toPx(),
+                startPx = overlayOcclusion.start.toPx(),
+            )
+        }
+    }
+    val loupeFingerClearancePx = with(density) { 12.dp.toPx() }
     val currentEraserRadiusPx by rememberUpdatedState(with(density) { eraserSizeDp.dp.toPx() })
     val outlinePx = with(density) { 2.dp.toPx() }
     val dotPx = with(density) { 4.dp.toPx() }
@@ -563,7 +691,14 @@ internal fun PlanCanvas(
     Box(modifier.clipToBounds().background(background), contentAlignment = Alignment.Center) {
         when (val current = state) {
             is PageState.Loading -> CircularProgressIndicator()
-            is PageState.Error -> Text(current.message)
+            is PageState.Error -> Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(24.dp),
+            ) {
+                Text(current.message)
+                TextButton(onClick = { pageRetry++ }) { Text("Try again") }
+            }
             is PageState.Loaded -> {
                 val page = current.page
 
@@ -590,6 +725,38 @@ internal fun PlanCanvas(
                             saveViewportState(views, viewKey, quarterTurns, z, x, y)
                         }
                 }
+                // Jumping to a markup from the list brings it to the middle of the screen and
+                // close enough to read, so a walk list lands where it said it would.
+                LaunchedEffect(currentFocusedMarkId, pageIndex) {
+                    val mark = currentMarks.firstOrNull { it.id == currentFocusedMarkId } ?: return@LaunchedEffect
+                    viewport.animateTo(
+                        scope,
+                        page,
+                        computeMarkFocusTarget(
+                            current = viewport.state(),
+                            pageWidth = page.width,
+                            pageHeight = page.height,
+                            quarterTurns = quarterTurns,
+                            viewportWidth = viewport.size.width.toFloat(),
+                            viewportHeight = viewport.size.height.toFloat(),
+                            point = mark.centerPoint(),
+                        ),
+                    )
+                }
+                val focusedMark = currentFocusedMarkId?.let { id -> currentMarks.firstOrNull { it.id == id } }
+                // The halo pulses only while a mark is focused: an always-on infinite transition
+                // would keep a frame clock running for the life of the editor.
+                val focusPulse = if (focusedMark != null) {
+                    val transition = rememberInfiniteTransition(label = "mark-focus")
+                    transition.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(tween(durationMillis = 1100, easing = LinearEasing), RepeatMode.Restart),
+                        label = "mark-focus-pulse",
+                    ).value
+                } else {
+                    0f
+                }
                 DisposableEffect(viewport, viewKey) {
                     setCropProvider {
                         viewport.visibleRegion(page, margin = 0f)?.let {
@@ -614,7 +781,20 @@ internal fun PlanCanvas(
                 var hoverState by remember(page) { mutableStateOf<StylusHoverState?>(null) }
                 var stylusHovering by remember(page) { mutableStateOf(false) }
                 var lastStylusActivityMs by remember(page) { mutableStateOf(0L) }
-                var regionTile by remember(page) { mutableStateOf<RegionTile?>(null) }
+                var regionTile by remember(cacheKey) { mutableStateOf<RegionTile?>(null) }
+                // The tile belongs to one page of one file; a page or drawing swap retires it.
+                LaunchedEffect(cacheKey) {
+                    val stale = regionTile
+                    if (stale != null) {
+                        regionTile = null
+                        recycleTileLater(stale.bitmap)
+                    }
+                }
+                fun showTile(next: RegionTile?) {
+                    val previous = regionTile
+                    regionTile = next
+                    if (previous != null && previous != next) recycleTileLater(previous.bitmap)
+                }
 
                 // Quantized tile request key so high-zoom vector PDFs re-render crisply after pan/zoom settles.
                 val tileKey = remember(
@@ -633,7 +813,7 @@ internal fun PlanCanvas(
 
                 LaunchedEffect(file, pageIndex, page, tileKey) {
                     if (tileKey == null) {
-                        if (viewport.zoom < TILE_CLEAR_THRESHOLD) regionTile = null
+                        if (viewport.zoom < TILE_CLEAR_THRESHOLD) showTile(null)
                         return@LaunchedEffect
                     }
                     delay(TILE_DEBOUNCE_MS)
@@ -648,7 +828,7 @@ internal fun PlanCanvas(
                             if (!rendered.isRecycled) rendered.recycle()
                             return@LaunchedEffect
                         }
-                        regionTile = RegionTile(rendered, visible, targetScale)
+                        showTile(RegionTile(rendered, visible, targetScale))
                         rendered = null
                     } catch (cancelled: CancellationException) {
                         if (rendered != null && !rendered.isRecycled) rendered.recycle()
@@ -659,12 +839,26 @@ internal fun PlanCanvas(
                     }
                 }
 
+                /**
+                 * Ortho-lock: when a span or route has an anchor, the placed point snaps to the
+                 * nearest 45° increment off it. Snapping to a drawn line wins over ortho, so the
+                 * caller keeps the raw point until the line map has missed.
+                 */
+                fun orthoLocked(point: PlanPoint): PlanPoint {
+                    if (!currentOrthoLock) return point
+                    val anchor = when {
+                        currentMode == DrawingMode.Route -> currentRoutePoints.lastOrNull()
+                        else -> currentPending
+                    } ?: return point
+                    return constrainOrtho(anchor, point)
+                }
+
                 fun resolvePoint(screenPos: Offset, transform: PageTransform, snapAllowed: Boolean = currentMode.snaps): Pair<PlanPoint, SnappedPoint?> {
                     val raw = transform.toPage(screenPos)
-                    if (!currentSnapEnabled || !snapAllowed) return raw to null
-                    val map = currentLineMap ?: return raw to null
+                    if (!currentSnapEnabled || !snapAllowed) return orthoLocked(raw) to null
+                    val map = currentLineMap ?: return orthoLocked(raw) to null
                     val radiusPt = (snapRadiusPx / transform.scale).toDouble().coerceIn(4.0, 48.0)
-                    val hit = map.snap(raw.x, raw.y, radiusPt, currentSnapTarget) ?: return raw to null
+                    val hit = map.snap(raw.x, raw.y, radiusPt, currentSnapTarget) ?: return orthoLocked(raw) to null
                     val pt = PlanPoint(hit.x, hit.y)
                     return pt to SnappedPoint(pt, hit.kind)
                 }
@@ -672,7 +866,7 @@ internal fun PlanCanvas(
                 Canvas(
                     Modifier
                         .fillMaxSize()
-                        .onSizeChanged { viewport.size = it }
+                        .onSizeChanged { viewport.resize(page, viewport.size, it) }
                         .semantics { contentDescription = "Drawing page ${pageIndex + 1}. ${mode.hint}" }
                         .pointerInput(page, viewport) {
                             awaitPointerEventScope {
@@ -852,6 +1046,12 @@ internal fun PlanCanvas(
                                 }
                                 if (grabbed != null) endpointDrag = EndpointDrag(grabbed, anchor, grabbed.point)
 
+                                // While a point is being placed, traced or dragged, the editor fades the
+                                // non-essential chrome so it never covers the canvas or the finger.
+                                if (drawing || partialErasing || pointAiming || mode == DrawingMode.Route || grabbed != null) {
+                                    currentOnCanvasInteraction(true)
+                                }
+
                                 var last = first
                                 var lastPosition = down.position
                                 var moved = false
@@ -989,10 +1189,19 @@ internal fun PlanCanvas(
                                                             }
                                                         }
                                                     }
-                                                    val (point, snapped) = if (drawing || grabbedMark != null || partialErasing) {
+                                                    val (resolved, snapped) = if (drawing || grabbedMark != null || partialErasing) {
                                                         t.toPage(change.position) to null
                                                     } else {
                                                         resolvePoint(change.position, t)
+                                                    }
+                                                    // A drag-across span has no pending anchor yet, so ortho-lock
+                                                    // measures the leg off the gesture's own down point.
+                                                    val point = if (resolved != first && mode.usesSpan && currentPending == null &&
+                                                        currentOrthoLock && page.hit(first)
+                                                    ) {
+                                                        constrainOrtho(first, resolved)
+                                                    } else {
+                                                        resolved
                                                     }
                                                     onPage = page.hit(point)
                                                     if (onPage) {
@@ -1144,6 +1353,7 @@ internal fun PlanCanvas(
                                     loupe = null
                                     endpointDrag = null
                                     markPreview = null
+                                    currentOnCanvasInteraction(false)
                                 }
                             }
                         },
@@ -1255,6 +1465,20 @@ internal fun PlanCanvas(
                                 markPath,
                                 currentDimensionLabel,
                                 customSymbols,
+                            )
+                        }
+                        // A jumped-to markup: a halo that breathes, so it is unmistakable even
+                        // among marks of the same color.
+                        focusedMark?.let { mark ->
+                            val (first, second) = mark.bounds(pad = 8.0 + 10.0 * focusPulse)
+                            drawRect(
+                                color = Color(0xFF126FB4).copy(alpha = 0.30f + 0.45f * (1f - focusPulse)),
+                                topLeft = first.offset(),
+                                size = Size(
+                                    (second.x - first.x).toFloat(),
+                                    (second.y - first.y).toFloat(),
+                                ),
+                                style = Stroke(width = outline * 2.5f),
                             )
                         }
                         (markPreview ?: selectedMark)?.let { mark ->
@@ -1434,22 +1658,44 @@ internal fun PlanCanvas(
 
                     // Snapping loupe / magnifier overlay drawn in screen coordinates so fingers never hide the target.
                     loupe?.let { active ->
-                        drawSnappingLoupe(
-                            loupe = active,
-                            snapTarget = currentSnapTarget,
-                            page = page,
-                            tile = regionTile,
-                            transform = transform,
-                            radius = loupeRadiusPx,
+                        // The editor chrome covers parts of the canvas; those become solid rects so
+                        // the loupe is never drawn underneath them.
+                        val canvasSize = size
+                        val occlusions = buildList {
+                            val top = currentOcclusionPx.topPx
+                            val end = currentOcclusionPx.endPx
+                            val bottom = currentOcclusionPx.bottomPx
+                            val start = currentOcclusionPx.startPx
+                            if (top > 0f) add(androidx.compose.ui.geometry.Rect(0f, 0f, canvasSize.width, top))
+                            if (end > 0f) add(androidx.compose.ui.geometry.Rect(canvasSize.width - end, 0f, canvasSize.width, canvasSize.height))
+                            if (bottom > 0f) add(androidx.compose.ui.geometry.Rect(0f, canvasSize.height - bottom, canvasSize.width, canvasSize.height))
+                            if (start > 0f) add(androidx.compose.ui.geometry.Rect(0f, 0f, start, canvasSize.height))
+                        }
+                        val placement = chooseLoupePlacement(
+                            viewport = size,
+                            finger = active.screenPos,
+                            desiredRadius = loupeRadiusPx,
                             margin = loupeMarginPx,
-                            borderWidth = loupeBorderPx,
-                            labelTextSize = loupeLabelSizePx,
-                            bitmapPaint = bitmapPaint,
-                            labelPaint = loupeLabelPaint,
-                            clipPath = loupeClipPath,
-                            srcRect = loupeSrcRect,
-                            dstRect = loupeDstRect,
+                            fingerClearance = loupeFingerClearancePx,
+                            occlusions = occlusions,
                         )
+                        if (placement != null) {
+                            drawSnappingLoupe(
+                                loupe = active,
+                                placement = placement,
+                                snapTarget = currentSnapTarget,
+                                page = page,
+                                tile = regionTile,
+                                transform = transform,
+                                borderWidth = loupeBorderPx,
+                                labelTextSize = loupeLabelSizePx,
+                                bitmapPaint = bitmapPaint,
+                                labelPaint = loupeLabelPaint,
+                                clipPath = loupeClipPath,
+                                srcRect = loupeSrcRect,
+                                dstRect = loupeDstRect,
+                            )
+                        }
                     }
                 }
                 if (pageCount > 1 && onPageStep != null) {
@@ -1495,19 +1741,19 @@ internal fun PlanCanvas(
                             Icon(painterResource(R.drawable.ic_plan_zoom_out), contentDescription = "Zoom out")
                         }
                         val offFit = abs(viewport.zoom - FIT_CANVAS_ZOOM) > 0.04f || viewport.scroll != Offset.Zero
-                        TextButton(
-                            onClick = {
-                                val target = if (offFit) ViewportState(FIT_CANVAS_ZOOM, Offset.Zero) else ViewportState(2.0f, Offset.Zero)
-                                viewport.animateTo(scope, page, target)
-                            },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                        // Fit is its own control, never a mode of the percentage read-out: the percentage
+                        // is a display, the button is the only way back to page fit.
+                        IconButton(
+                            onClick = { viewport.animateTo(scope, page, ViewportState(FIT_CANVAS_ZOOM, Offset.Zero)) },
+                            enabled = offFit,
                         ) {
-                            if (offFit) {
-                                Icon(painterResource(R.drawable.ic_plan_fit), contentDescription = "Fit to page", Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                            }
-                            Text("${(viewport.zoom * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium)
+                            Icon(painterResource(R.drawable.ic_plan_fit), contentDescription = "Fit to page")
                         }
+                        Text(
+                            "${(viewport.zoom * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 6.dp),
+                        )
                         IconButton(
                             onClick = { viewport.zoomFromCenter(scope, page, 1.5f) },
                             enabled = viewport.zoom < MAX_CANVAS_ZOOM - 0.01f,
@@ -1523,12 +1769,11 @@ internal fun PlanCanvas(
 
 private fun DrawScope.drawSnappingLoupe(
     loupe: LoupeState,
+    placement: LoupePlacement,
     snapTarget: SnapTarget,
     page: PageBitmap,
     tile: RegionTile?,
     transform: PageTransform,
-    radius: Float,
-    margin: Float,
     borderWidth: Float,
     labelTextSize: Float,
     bitmapPaint: Paint,
@@ -1537,11 +1782,18 @@ private fun DrawScope.drawSnappingLoupe(
     srcRect: Rect,
     dstRect: RectF,
 ) {
-    // Place loupe in top-left, or shift to top-right when finger is near top-left.
-    val placeRight = loupe.screenPos.x < size.width * 0.45f && loupe.screenPos.y < size.height * 0.45f
-    val cx = if (placeRight) size.width - margin - radius else margin + radius
-    val cy = margin + radius
-    val center = Offset(cx, cy)
+    // The placement comes from chooseLoupePlacement: the corner that is clear of the contextual
+    // dock, the tool rail and the finger, with a radius shrunk to fit that space.
+    val cx = placement.center.x
+    val cy = placement.center.y
+    val radius = placement.radius
+    val center = placement.center
+    // The snap badge sits outside the disc, on the side with room.
+    val badgeY = if (placement.corner == LoupeCorner.BOTTOM_LEFT) {
+        cy - radius - labelTextSize * 0.4f
+    } else {
+        cy + radius + labelTextSize * 1.3f
+    }
 
     // Sample half-width in PDF points for ~2.5x magnification over the current display scale.
     val loupeScale = transform.scale * 2.5f
@@ -1623,7 +1875,7 @@ private fun DrawScope.drawSnappingLoupe(
         drawIntoCanvas { canvas ->
             labelPaint.textSize = labelTextSize
             labelPaint.color = accent.toArgb()
-            canvas.nativeCanvas.drawText(badgeText, cx, cy + radius + labelTextSize * 1.3f, labelPaint)
+            canvas.nativeCanvas.drawText(badgeText, cx, badgeY, labelPaint)
         }
     }
 }
@@ -1700,6 +1952,7 @@ private const val TILE_CLEAR_THRESHOLD = 1.7f
 private const val TILE_DEBOUNCE_MS = 120L
 private const val PAGE_DEBOUNCE_MS = 150L
 private const val MAX_TILE_PIXELS = 2048f
+private const val TILE_RECYCLE_FRAMES = 3
 
 private fun saveViewportState(
     views: android.content.SharedPreferences,

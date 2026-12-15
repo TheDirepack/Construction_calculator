@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,6 +58,7 @@ import com.thedirepack.constructioncalc.core.model.PlanPath
 import com.thedirepack.constructioncalc.core.model.PlanReference
 import kotlinx.coroutines.delay
 import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.core.measure.Dimension
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PathSegment
 import com.thedirepack.constructioncalc.core.model.PlanCalibrationLayer
@@ -95,6 +97,24 @@ private val scaleModeLabels = mapOf(
 
 private fun presetWarning(pageSize: PageSize?): String? =
     ScalePresets.warning(pageSize?.width?.toDouble(), pageSize?.height?.toDouble())
+
+/**
+ * Saves a length entry across rotation and process death. [Quantity] holds a [Rational], which
+ * has no bundle representation, so it round-trips through its exact text form; an unparseable
+ * value restores as "empty" rather than throwing.
+ */
+private val QuantitySaver = Saver<Quantity?, String>(
+    save = { quantity ->
+        quantity?.let { "${it.value.toString()}|${it.dimension.name}" }.orEmpty()
+    },
+    restore = { raw ->
+        if (raw.isEmpty()) null
+        else runCatching {
+            val (exact, dimension) = raw.split("|", limit = 2)
+            Quantity(Rational.parse(exact), Dimension.valueOf(dimension))
+        }.getOrNull()
+    },
+)
 
 /**
  * Preset scales, one family at a time so the list fits a phone: Architectural, Engineering or
@@ -259,7 +279,7 @@ internal fun ReferenceDialog(
     onDismiss: () -> Unit,
     onConfirm: (StoredQuantity, Boolean) -> Unit,
 ) {
-    var length by remember(initialLength) { mutableStateOf(initialLength) }
+    var length by rememberSaveable(initialLength, stateSaver = QuantitySaver) { mutableStateOf(initialLength) }
     var check by rememberSaveable(initialCheck) { mutableStateOf(initialCheck) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -726,34 +746,31 @@ internal fun TextMarkupDialog(
     var value by rememberSaveable(initial, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(text = initial, selection = TextRange(initial.length)))
     }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (helperText != null) {
-                    Text(
-                        helperText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                OutlinedTextField(
-                    value = value,
-                    onValueChange = { updated ->
-                        value = if (updated.text.length <= 2_000) updated else updated.copy(text = updated.text.take(2_000))
-                    },
-                    label = { Text(label) },
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = title,
         confirmButton = {
             TextButton(onClick = { onConfirm(value.text.trim()) }, enabled = allowEmpty || value.text.isNotBlank()) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+    ) {
+        if (helperText != null) {
+            Text(
+                helperText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        OutlinedTextField(
+            value = value,
+            onValueChange = { updated ->
+                value = if (updated.text.length <= 2_000) updated else updated.copy(text = updated.text.take(2_000))
+            },
+            label = { Text(label) },
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
 }
 
 @Composable
@@ -930,9 +947,9 @@ internal fun SendRouteToRunDialog(
     var selectedRunId by rememberSaveable(project.id) { mutableStateOf(project.runs.firstOrNull()?.id) }
     var createNewRun by rememberSaveable(project.id) { mutableStateOf(project.runs.isEmpty()) }
     var newRunName by rememberSaveable { mutableStateOf("Plan route") }
-    var startVertical by remember { mutableStateOf<Quantity?>(null) }
+    var startVertical by rememberSaveable(stateSaver = QuantitySaver) { mutableStateOf<Quantity?>(null) }
     var startUp by rememberSaveable { mutableStateOf(true) }
-    var endVertical by remember { mutableStateOf<Quantity?>(null) }
+    var endVertical by rememberSaveable(stateSaver = QuantitySaver) { mutableStateOf<Quantity?>(null) }
     var endUp by rememberSaveable { mutableStateOf(false) }
 
     val startInches = startVertical?.value?.toDouble()?.coerceAtLeast(0.0) ?: 0.0
@@ -952,89 +969,9 @@ internal fun SendRouteToRunDialog(
     val totalDegrees = remember(segments) { RunPath.totalDegrees(segments) }
     val bendCount = remember(segments) { segments.count { it is PathSegment.Bend } }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Send route to Run") },
-        text = {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    "Plan horizontal: ≈ ${settings.format(summary.totalHorizontalQuantity)} (${summary.legs.size} legs, ${summary.corners.size} corners)",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    "Total route: ≈ ${settings.format(totalLength)} · $bendCount bend(s) (${totalDegrees.roundToInt()}°)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (totalDegrees > 360.0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                )
-                if (totalDegrees > 360.0) {
-                    Text(
-                        "Exceeds 360° between pull points — add a pull point in Wire Pull Planner.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                HorizontalDivider()
-                Text("Optional vertical drops / rises", style = MaterialTheme.typography.labelLarge)
-                MeasureField(
-                    label = "Start vertical (optional)",
-                    value = startVertical,
-                    onValueChange = { startVertical = it },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (startInches > 0.0) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(selected = startUp, onClick = { startUp = true }, label = { Text("Rise up") })
-                        FilterChip(selected = !startUp, onClick = { startUp = false }, label = { Text("Drop down") })
-                    }
-                }
-                MeasureField(
-                    label = "End vertical (optional)",
-                    value = endVertical,
-                    onValueChange = { endVertical = it },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (endInches > 0.0) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(selected = endUp, onClick = { endUp = true }, label = { Text("Rise up") })
-                        FilterChip(selected = !endUp, onClick = { endUp = false }, label = { Text("Drop down") })
-                    }
-                }
-                HorizontalDivider()
-                Text("Target run in ${project.name}", style = MaterialTheme.typography.labelLarge)
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    for (run in project.runs) {
-                        FilterChip(
-                            selected = !createNewRun && selectedRunId == run.id,
-                            onClick = {
-                                createNewRun = false
-                                selectedRunId = run.id
-                            },
-                            label = { Text(run.name) },
-                        )
-                    }
-                    FilterChip(
-                        selected = createNewRun,
-                        onClick = { createNewRun = true },
-                        label = { Text("+ New run") },
-                    )
-                }
-                if (createNewRun) {
-                    OutlinedTextField(
-                        value = newRunName,
-                        onValueChange = { newRunName = it.take(120) },
-                        label = { Text("New run name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = "Send route to Run",
         confirmButton = {
             val canSend = if (createNewRun) newRunName.isNotBlank() else selectedRunId != null
             TextButton(
@@ -1046,7 +983,81 @@ internal fun SendRouteToRunDialog(
             ) { Text("Send to Run") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+    ) {
+        Text(
+            "Plan horizontal: ≈ ${settings.format(summary.totalHorizontalQuantity)} (${summary.legs.size} legs, ${summary.corners.size} corners)",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(
+            "Total route: ≈ ${settings.format(totalLength)} · $bendCount bend(s) (${totalDegrees.roundToInt()}°)",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (totalDegrees > 360.0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+        )
+        if (totalDegrees > 360.0) {
+            Text(
+                "Exceeds 360° between pull points — add a pull point in Wire Pull Planner.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        HorizontalDivider()
+        Text("Optional vertical drops / rises", style = MaterialTheme.typography.labelLarge)
+        MeasureField(
+            label = "Start vertical (optional)",
+            value = startVertical,
+            onValueChange = { startVertical = it },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (startInches > 0.0) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = startUp, onClick = { startUp = true }, label = { Text("Rise up") })
+                FilterChip(selected = !startUp, onClick = { startUp = false }, label = { Text("Drop down") })
+            }
+        }
+        MeasureField(
+            label = "End vertical (optional)",
+            value = endVertical,
+            onValueChange = { endVertical = it },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (endInches > 0.0) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = endUp, onClick = { endUp = true }, label = { Text("Rise up") })
+                FilterChip(selected = !endUp, onClick = { endUp = false }, label = { Text("Drop down") })
+            }
+        }
+        HorizontalDivider()
+        Text("Target run in ${project.name}", style = MaterialTheme.typography.labelLarge)
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            for (run in project.runs) {
+                FilterChip(
+                    selected = !createNewRun && selectedRunId == run.id,
+                    onClick = {
+                        createNewRun = false
+                        selectedRunId = run.id
+                    },
+                    label = { Text(run.name) },
+                )
+            }
+            FilterChip(
+                selected = createNewRun,
+                onClick = { createNewRun = true },
+                label = { Text("+ New run") },
+            )
+        }
+        if (createNewRun) {
+            OutlinedTextField(
+                value = newRunName,
+                onValueChange = { newRunName = it.take(120) },
+                label = { Text("New run name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
 }
 
 @Composable

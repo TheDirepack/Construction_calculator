@@ -4,13 +4,19 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.PointerType
 import com.thedirepack.constructioncalc.core.model.PlanPoint
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.sin
 
 internal const val MIN_CANVAS_ZOOM = 0.85f
 internal const val FIT_CANVAS_ZOOM = 1.0f
 internal const val DOUBLE_TAP_ZOOM = 2.5f
 internal const val MAX_CANVAS_ZOOM = 24f
+/** The zoom a jump to a markup settles at: close enough to read it, not so close it fills the screen. */
+internal const val FOCUS_MARK_ZOOM = 2.5f
 internal const val PALM_COOLDOWN_MS = 250L
 internal const val PALM_INTERRUPT_WINDOW_MS = 120L
 internal const val DOUBLE_TAP_TIMEOUT_MS = 380L
@@ -82,6 +88,62 @@ internal fun clampViewportScroll(
 }
 
 /**
+ * Keeps the page point at the viewport centre fixed when the viewport is resized (a
+ * portrait<->landscape rotation, a foldable unfolding, a split-screen drag). The page is re-fitted
+ * to the new viewport, so the scale changes; [current]'s scroll is re-solved so the same page point
+ * that was centred stays centred, then clamped so part of the page stays on screen.
+ *
+ * Degenerate inputs (first layout, a zero viewport) fall back to clamping the existing scroll.
+ */
+internal fun computeViewportResize(
+    current: ViewportState,
+    pageWidth: Float,
+    pageHeight: Float,
+    quarterTurns: Int,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    newViewportWidth: Float,
+    newViewportHeight: Float,
+): ViewportState {
+    if (viewportWidth <= 0f || viewportHeight <= 0f || newViewportWidth <= 0f || newViewportHeight <= 0f ||
+        pageWidth <= 0f || pageHeight <= 0f
+    ) {
+        return ViewportState(
+            zoom = current.zoom,
+            scroll = clampViewportScroll(
+                scroll = current.scroll,
+                pageWidth = pageWidth,
+                pageHeight = pageHeight,
+                quarterTurns = quarterTurns,
+                viewportWidth = newViewportWidth,
+                viewportHeight = newViewportHeight,
+                zoom = current.zoom,
+            ),
+        )
+    }
+    val before = computePageTransform(current, pageWidth, pageHeight, quarterTurns, viewportWidth, viewportHeight)
+    val focal = before.toPage(Offset(viewportWidth / 2f, viewportHeight / 2f))
+    val after = computePageTransform(current, pageWidth, pageHeight, quarterTurns, newViewportWidth, newViewportHeight)
+    val focalOnScreen = after.toScreen(focal)
+    val nextScroll = Offset(
+        newViewportWidth / 2f + current.scroll.x - focalOnScreen.x,
+        newViewportHeight / 2f + current.scroll.y - focalOnScreen.y,
+    )
+    return ViewportState(
+        zoom = current.zoom,
+        scroll = clampViewportScroll(
+            scroll = nextScroll,
+            pageWidth = pageWidth,
+            pageHeight = pageHeight,
+            quarterTurns = quarterTurns,
+            viewportWidth = newViewportWidth,
+            viewportHeight = newViewportHeight,
+            zoom = current.zoom,
+        ),
+    )
+}
+
+/**
  * Applies a simultaneous zoom around [centroid] and screen-space [pan] to [current], preserving the
  * page point under [centroid] while clamping zoom to [MIN_CANVAS_ZOOM]..[MAX_CANVAS_ZOOM].
  */
@@ -110,6 +172,40 @@ internal fun computeViewportMove(
     return ViewportState(
         zoom = nextZoom,
         scroll = clampViewportScroll(nextScroll, pageWidth, pageHeight, quarterTurns, viewportWidth, viewportHeight, nextZoom),
+    )
+}
+
+/**
+ * The viewport that centers [point] (a page point, such as a markup's [PlanMark.centerPoint]) at
+ * [FOCUS_MARK_ZOOM], for "Jump" from the markups list. The user's closer zoom is kept, and the
+ * scroll is clamped so part of the page stays on screen.
+ */
+internal fun computeMarkFocusTarget(
+    current: ViewportState,
+    pageWidth: Float,
+    pageHeight: Float,
+    quarterTurns: Int,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    point: PlanPoint,
+): ViewportState {
+    if (viewportWidth <= 0f || viewportHeight <= 0f || pageWidth <= 0f || pageHeight <= 0f) {
+        return ViewportState(current.zoom.coerceAtLeast(FOCUS_MARK_ZOOM), Offset.Zero)
+    }
+    val target = computePageTransform(current, pageWidth, pageHeight, quarterTurns, viewportWidth, viewportHeight)
+    val markOnScreen = target.toScreen(point)
+    val viewportCenter = Offset(viewportWidth / 2f, viewportHeight / 2f)
+    return computeViewportMove(
+        current = current,
+        pageWidth = pageWidth,
+        pageHeight = pageHeight,
+        quarterTurns = quarterTurns,
+        viewportWidth = viewportWidth,
+        viewportHeight = viewportHeight,
+        centroid = markOnScreen,
+        pan = viewportCenter - markOnScreen,
+        // Never zoom out to reach the focus zoom: a closer look stays as close.
+        zoomFactor = (FOCUS_MARK_ZOOM / current.zoom.coerceAtLeast(0.01f)).coerceAtLeast(1f),
     )
 }
 
@@ -156,6 +252,31 @@ internal fun isDoubleTap(
         nowMs >= lastTimeMs &&
         (nowMs - lastTimeMs) <= DOUBLE_TAP_TIMEOUT_MS &&
         (pos - lastPos).getDistance() <= maxDistancePx
+
+/**
+ * Snaps [target] onto the nearest 45° increment around [origin] (0°, 45°, 90°, 135°, 180°, …),
+ * keeping the distance from the origin so the span's reach is unchanged. This is the ortho-lock
+ * used by the span, route, line, arrow, dimension and measure tools.
+ *
+ * A zero-length (or non-finite) delta leaves [origin] in place: there is no angle to snap to.
+ */
+internal fun constrainOrtho(origin: PlanPoint, target: PlanPoint): PlanPoint {
+    val dx = target.x - origin.x
+    val dy = target.y - origin.y
+    if ((dx == 0.0 && dy == 0.0) || !dx.isFinite() || !dy.isFinite()) return origin
+    val length = hypot(dx, dy)
+    if (length == 0.0 || !length.isFinite()) return origin
+    val steps = kotlin.math.atan2(dy, dx) / ORTHO_STEP_RADIANS
+    // floor(x + 0.5) rounds half up, so exactly-22.5° picks the larger angle deterministically.
+    val snapped = kotlin.math.floor(steps + 0.5) * ORTHO_STEP_RADIANS
+    return PlanPoint(
+        x = origin.x + kotlin.math.cos(snapped) * length,
+        y = origin.y + kotlin.math.sin(snapped) * length,
+    )
+}
+
+/** 45° in radians, the ortho-lock increment. */
+private const val ORTHO_STEP_RADIANS = Math.PI / 4.0
 
 internal enum class PointerIntent { ACTIVE_TOOL, PAN_ONLY, TEMP_ERASE, IGNORE }
 

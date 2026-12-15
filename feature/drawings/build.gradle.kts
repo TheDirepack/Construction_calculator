@@ -7,6 +7,8 @@ android {
 }
 
 dependencies {
+    // Editor state tests need a Main dispatcher for viewModelScope (retained recognition runs).
+    testImplementation(libs.kotlinx.coroutines.test)
     implementation(project(":core:plans"))
     // Reads the drawn lines of vector sheets for snapping.
     implementation(libs.pdfbox.android)

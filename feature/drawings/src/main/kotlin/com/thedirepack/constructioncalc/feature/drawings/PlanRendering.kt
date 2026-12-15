@@ -7,6 +7,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.plans.SnapKind
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,43 @@ internal fun pdfPageSize(file: File, pageIndex: Int): PageSize =
             }
         }
     }
+
+/** How many pages a PDF has, or why its page count couldn't be read. */
+internal sealed interface PageCountResult {
+    data class Loaded(val count: Int) : PageCountResult
+    data object OutOfMemory : PageCountResult
+    data object Failed : PageCountResult
+}
+
+internal fun pdfPageCount(file: File): Int =
+    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+        // PdfRenderer owns the descriptor once construction succeeds. The outer scope also closes it
+        // if the constructor fails before taking ownership.
+        PdfRenderer(descriptor).use { it.pageCount }
+    }
+
+/**
+ * Reads a PDF's page count, reporting why it couldn't be read when it can't. Counting opens its own
+ * [PdfRenderer], so it takes [PdfWork]'s render lock: native PDF opens never race each other (or a
+ * big page render) into an out-of-memory error.
+ */
+internal suspend fun probePdfPageCount(
+    file: File,
+    countPages: (File) -> Int = ::pdfPageCount,
+    onOutOfMemory: () -> Unit = { trimDrawingsMemory(aggressive = true) },
+): PageCountResult = withContext(Dispatchers.IO) {
+    try {
+        val count = PdfWork.render { countPages(file) }
+        if (count > 0) PageCountResult.Loaded(count) else PageCountResult.Failed
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: OutOfMemoryError) {
+        onOutOfMemory()
+        PageCountResult.OutOfMemory
+    } catch (_: Exception) {
+        PageCountResult.Failed
+    }
+}
 
 /**
  * Renders [region] of a page (in page points) at [scale] pixels per point, straight from the PDF:

@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -94,92 +93,91 @@ internal fun SheetBrowser(
     }
     val listState = rememberLazyListState(page)
     val searching = includePdfText && query.isNotEmpty() && textMatches == null
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Sheets") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(projectName, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(drawingName, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = {
-                        search = it
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = "Sheets",
+        dismissButton = { TextButton(onClick = { labelPage = page }) { Text("Label current sheet") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        // The sheet list is lazy, so the body scrolls itself inside the leftover height.
+        scrollBody = false,
+    ) {
+        Text(projectName, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(drawingName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        OutlinedTextField(
+            value = search,
+            onValueChange = {
+                search = it
+                listState.requestScrollToItem(0)
+            },
+            label = { Text(if (includePdfText) "Sheets and PDF text" else "Sheet number or title") },
+            trailingIcon = if (search.isNotEmpty()) {
+                {
+                    IconButton(onClick = {
+                        search = ""
                         listState.requestScrollToItem(0)
-                    },
-                    label = { Text(if (includePdfText) "Sheets and PDF text" else "Sheet number or title") },
-                    trailingIcon = if (search.isNotEmpty()) {
-                        {
-                            IconButton(onClick = {
-                                search = ""
-                                listState.requestScrollToItem(0)
-                            }) {
-                                Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Clear search")
-                            }
-                        }
-                    } else null,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SheetScope.entries.forEach { option ->
-                        FilterChip(selected = scope == option, onClick = {
-                            scope = option
+                    }) {
+                        Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Clear search")
+                    }
+                }
+            } else null,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            SheetScope.entries.forEach { option ->
+                FilterChip(selected = scope == option, onClick = {
+                    scope = option
+                    listState.requestScrollToItem(0)
+                }, label = { Text(option.label) })
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Box(Modifier.weight(1f, fill = false)) {
+                FilterChip(selected = discipline != null, onClick = { disciplinesOpen = true }, label = {
+                    Text(discipline?.label ?: "Discipline", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                })
+                DropdownMenu(expanded = disciplinesOpen, onDismissRequest = { disciplinesOpen = false }) {
+                    val available = SheetDiscipline.entries.filter {
+                        it in disciplines.values || it == discipline ||
+                            it == SheetDiscipline.UNCLASSIFIED && disciplines.size < count
+                    }
+                    (listOf(null) + available).forEach { option ->
+                        DropdownMenuItem(text = { Text(option?.label ?: "All disciplines") }, onClick = {
+                            discipline = option
+                            disciplinesOpen = false
                             listState.requestScrollToItem(0)
-                        }, label = { Text(option.label) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(Modifier.weight(1f, fill = false)) {
-                        FilterChip(selected = discipline != null, onClick = { disciplinesOpen = true }, label = {
-                            Text(discipline?.label ?: "Discipline", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         })
-                        DropdownMenu(expanded = disciplinesOpen, onDismissRequest = { disciplinesOpen = false }) {
-                            val available = SheetDiscipline.entries.filter {
-                                it in disciplines.values || it == discipline ||
-                                    it == SheetDiscipline.UNCLASSIFIED && disciplines.size < count
-                            }
-                            (listOf(null) + available).forEach { option ->
-                                DropdownMenuItem(text = { Text(option?.label ?: "All disciplines") }, onClick = {
-                                    discipline = option
-                                    disciplinesOpen = false
-                                    listState.requestScrollToItem(0)
-                                })
-                            }
-                        }
-                    }
-                    FilterChip(selected = includePdfText, onClick = {
-                        includePdfText = !includePdfText
-                        listState.requestScrollToItem(0)
-                    }, label = { Text("PDF text") })
-                }
-                if (searching) Text("Searching PDF text…", style = MaterialTheme.typography.labelSmall)
-                textMatches?.status?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
-                if (pages.isEmpty() && !searching) {
-                    Text(when {
-                        indexing && (query.isNotEmpty() || discipline != null) -> "Looking for sheet labels…"
-                        scope == SheetScope.FAVORITES && visits.favorites.isEmpty() -> "Star sheets to find them here."
-                        else -> "No matching sheets"
-                    })
-                }
-                LazyColumn(state = listState, modifier = Modifier.heightIn(max = 380.dp)) {
-                    items(pages, key = { it }) { index ->
-                        SheetRow(
-                            file = file,
-                            index = index,
-                            label = sheetLabels[index],
-                            current = index == page,
-                            favorite = index in visits.favorites,
-                            onOpen = { onPage(index) },
-                            onFavorite = { onFavorite(index) },
-                        )
                     }
                 }
             }
-        },
-        dismissButton = { TextButton(onClick = { labelPage = page }) { Text("Label current sheet") } },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
+            FilterChip(selected = includePdfText, onClick = {
+                includePdfText = !includePdfText
+                listState.requestScrollToItem(0)
+            }, label = { Text("PDF text") })
+        }
+        if (searching) Text("Searching PDF text…", style = MaterialTheme.typography.labelSmall)
+        textMatches?.status?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+        if (pages.isEmpty() && !searching) {
+            Text(when {
+                indexing && (query.isNotEmpty() || discipline != null) -> "Looking for sheet labels…"
+                scope == SheetScope.FAVORITES && visits.favorites.isEmpty() -> "Star sheets to find them here."
+                else -> "No matching sheets"
+            })
+        }
+        LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
+            items(pages, key = { it }) { index ->
+                SheetRow(
+                    file = file,
+                    index = index,
+                    label = sheetLabels[index],
+                    current = index == page,
+                    favorite = index in visits.favorites,
+                    onOpen = { onPage(index) },
+                    onFavorite = { onFavorite(index) },
+                )
+            }
+        }
+    }
     labelPage?.let { index ->
         SheetLabelDialog(index, sheetLabels[index], index in customLabels, onDismiss = { labelPage = null }) {
             onLabel(index, it)
