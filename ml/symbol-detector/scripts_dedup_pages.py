@@ -131,13 +131,20 @@ class _SeenPages:
     SAME_PAGE_MAX_BITS; clustering needs every kept page within an explicit
     threshold (ordered by distance) plus the same-page-number preference, so
     the pass keeps its own small index instead of forking the core module.
+
+    Fingerprints are stored packed (512 bytes per page) and distances are
+    computed in chunks: a 35k-page corpus must not materialize a
+    35k x 4096 bool temporary per page (that is what OOM-killed the first
+    full-corpus run).
     """
+
+    CHUNK = 2048
 
     def __init__(self) -> None:
         import numpy as np
 
         self._np = np
-        self._bits = np.zeros((0, 4096), dtype=bool)
+        self._packed = np.zeros((0, 512), dtype=np.uint8)
         self._names: list[str] = []
 
     @staticmethod
@@ -146,19 +153,30 @@ class _SeenPages:
 
         return np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8)).astype(bool)
 
+    def _packed_bits(self) -> np.ndarray:
+        return self._packed if self._packed.shape[0] else self._np.zeros((0, 512), np.uint8)
+
     def matches_within(self, fingerprint: str, *, threshold: int | None = None):
         threshold = SAME_PAGE_MAX_BITS if threshold is None else int(threshold)
         bits = self._unpack(fingerprint)
         if not self._names:
             return []
-        distance = (self._bits != bits).sum(axis=1)
-        order = self._np.argsort(distance, kind="stable")
-        return [(self._names[i], int(distance[i]))
-                for i in order if distance[i] <= threshold]
+        np = self._np
+        found: list[tuple[str, int]] = []
+        for start in range(0, len(self._names), self.CHUNK):
+            chunk = self._packed_bits()[start:start + self.CHUNK]
+            distance = np.unpackbits(chunk, axis=1).astype(bool)
+            gap = (distance != bits).sum(axis=1)
+            for local in np.flatnonzero(gap <= threshold):
+                found.append((self._names[start + int(local)], int(gap[local])))
+        found.sort(key=lambda item: item[1])
+        return found
 
     def add(self, fingerprint: str) -> None:
-        bits = self._unpack(fingerprint)
-        self._bits = self._np.vstack([self._bits, bits[None]])
+        import numpy as np
+
+        self._packed = np.vstack([self._packed,
+                                  np.packbits(self._unpack(fingerprint))[None]])
         self._names.append("")
 
     def name_last(self, key: str) -> None:

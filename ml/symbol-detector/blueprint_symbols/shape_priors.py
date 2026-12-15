@@ -27,14 +27,22 @@ from pathlib import Path
 
 # Rules the human gave (Dec 14), by symbol family.variant. Values are the
 # ideal width/height ratio. A missing entry means "use the learned mean".
+# Values are orientation-independent ideals: a ratio of r also accepts 1/r
+# (a box and its 90-degree rotation are the same shape), which is what
+# ``shape_deviation`` and ``snap_box`` compare against.
 FIXED_ASPECTS: dict[str, float] = {
     'luminaire.troffer_2x2': 1.0,      # two by two -> square
     'luminaire.troffer_2x4': 2.0,      # two by four -> 2x one dimension
     'luminaire.linear': 4.0,           # trough -> ~4:1 strip
     'luminaire.exit_sign_single_face': 1.0,
-    'luminaire.exit_sign_single_face_double_arrow': 1.0,
+    # Data-corrected (aspect survey, 24 human boxes, IQR 0.81-0.85; the
+    # learned mean 0.84 agrees): the double-arrow sign is 0.83, not square.
+    'luminaire.exit_sign_single_face_double_arrow': 0.83,
     'luminaire.exit_sign_double_face': 1.0,
     'luminaire.recessed_downlight': 1.0,
+    # Orientation-mixed in the labels (38 tall, 5 wide): the invariant is the
+    # slenderness 3.76, so either orientation is on-shape.
+    'luminaire.pendant': 3.76,
     'junction_box.junction_box': 1.0,
     'sensor.occupancy_sensor_dual_technology': 1.0,
     'security_device.glass_break_detector': 1.0,
@@ -90,13 +98,20 @@ def aspect_of(box) -> float | None:
     return w / h
 
 
+def _rotation_folded(ratio: float) -> float:
+    """max(ratio, 1/ratio): a box and its 90-degree rotation are the same
+    shape, so an ideal of 3.76 accepts both 3.76:1 and 1:3.76 boxes."""
+    return ratio if ratio >= 1.0 else 1.0 / ratio
+
+
 def shape_deviation(box, ideal: float) -> float | None:
-    """Signed log aspect deviation from the ideal: 0 is on-shape, +0.69 is
-    twice as elongated, -0.69 half. None for degenerate boxes."""
+    """Signed log aspect deviation from the ideal, rotation-folded: 0 is
+    on-shape, +0.69 is twice as elongated as the ideal, -0.69 half as
+    elongated. None for degenerate boxes."""
     observed = aspect_of(box)
     if observed is None or ideal is None or ideal <= 0:
         return None
-    return math.log(observed / ideal)
+    return math.log(_rotation_folded(observed) / _rotation_folded(ideal))
 
 
 def shape_score(box, ideal: float) -> float | None:
@@ -111,7 +126,9 @@ def is_off_shape(box, ideal: float, *, threshold: float = FLAG_DEVIATION) -> boo
 
 
 def snap_box(box, ideal: float) -> list[float]:
-    """Recentre the box on the ideal aspect, preserving its centre and area.
+    """Recentre the box on the ideal aspect, preserving its centre, area and
+    orientation: a wide box stays wide, a tall box stays tall (orientation-
+    mixed classes such as pendants keep the way they were drawn).
 
     The human's mark stays the region of truth ("the box is what's there,
     the shape is a little variable"): snapping only normalises the outline.
@@ -119,9 +136,13 @@ def snap_box(box, ideal: float) -> list[float]:
     x0, y0, x1, y1 = (float(v) for v in box)
     w, h = max(x1 - x0, 1e-6), max(y1 - y0, 1e-6)
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    area = w * h
-    nh = math.sqrt(area / ideal)
-    nw = nh * ideal
+    folded = _rotation_folded(ideal)
+    if w >= h:                                  # wide box: width is the long side
+        nw = math.sqrt(w * h * folded)
+        nh = nw / folded
+    else:                                       # tall box: height is the long side
+        nh = math.sqrt(w * h * folded)
+        nw = nh / folded
     return [round(cx - nw / 2, 2), round(cy - nh / 2, 2),
             round(cx + nw / 2, 2), round(cy + nh / 2, 2)]
 
