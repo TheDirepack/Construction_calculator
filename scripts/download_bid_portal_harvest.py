@@ -582,6 +582,27 @@ def harvest_zip(slug: str, orig: str, url: str, max_extract: int = 8) -> dict:
             'extracted': results}
 
 
+DISCOVERY_CACHE = BLUEPRINTS_DIR.parent / '_download_logs' / 'discovered_cache.json'
+
+
+def load_discovery_cache() -> dict[str, tuple[str, str, str]]:
+    """Cached (slug, orig, url) triples from a previous discovery pass (board reboots re-run discovery otherwise)."""
+    try:
+        data = json.loads(DISCOVERY_CACHE.read_text())
+    except Exception:
+        return {}
+    return {u: (s, o, u) for u, s, o in data.get('items', []) if isinstance(s, str) and isinstance(o, str)}
+
+
+def save_discovery_cache(items: dict[str, tuple[str, str, str]]) -> None:
+    try:
+        DISCOVERY_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        DISCOVERY_CACHE.write_text(json.dumps(
+            {'items': [[slug, orig, url] for url, (slug, orig, _) in items.items()]}, indent=1))
+    except Exception as e:  # noqa: BLE001
+        print(f'[discovery cache] write failed: {type(e).__name__}', flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workers', type=int, default=3)
@@ -593,6 +614,10 @@ def main() -> None:
                         help='skip these sources')
     parser.add_argument('--only', nargs='*', default=[], metavar='SOURCE',
                         help='run only these sources (same names as --skip)')
+    parser.add_argument('--no-discovery-cache', action='store_true',
+                        help='re-crawl listings instead of using _download_logs/discovered_cache.json')
+    parser.add_argument('--from-cache-only', action='store_true',
+                        help='use the discovery cache and skip all crawling (for post-reboot resumes)')
     args = parser.parse_args()
 
     DEST_DIR = BLUEPRINTS_DIR
@@ -625,7 +650,7 @@ def main() -> None:
             pass  # DIRECT_PDFS handled below
         else:
             args.skip = list(args.skip) + ['direct']
-    for harvest in all_sources:
+    for harvest in (() if args.from_cache_only else all_sources):
         if harvest.__name__.replace('harvest_', '') in args.skip:
             continue
         try:
@@ -638,6 +663,8 @@ def main() -> None:
 
     todo = [v for v in items_by_url.values() if not manifest.has_url(v[2])]
     print(f'Harvest: {len(items_by_url)} discovered, {len(todo)} pending.', flush=True)
+    if items_by_url and not args.no_discovery_cache:
+        save_discovery_cache(items_by_url)
 
     sha_lock = threading.Lock()
     downloaded = 0
