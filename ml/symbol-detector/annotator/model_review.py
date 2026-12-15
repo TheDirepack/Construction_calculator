@@ -266,7 +266,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  header{display:flex;gap:8px;align-items:center;padding:6px 10px;background:#1b1b1b;flex-wrap:wrap}
  select,input,button{font-size:13px;padding:4px 8px;border-radius:6px;border:1px solid #444;background:#2a2a2a;color:#eee}
  button{cursor:pointer} button:hover{background:#3a3a3a} button.on{outline:2px solid #8cf}
- .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}
+ .acc{background:#1c4d1c}.wl{background:#5a4a1c}.nd{background:#5a1c1c}.blk{background:#333}.shp{background:#4a3418}
  #main{display:flex;height:calc(100vh - 46px)}
  #side{width:170px;background:#1b1b1b;overflow-y:auto;padding:6px;font-size:11px}
  @media (max-width: 1100px){ #side{width:110px;font-size:10px;padding:4px} }
@@ -303,6 +303,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <button data-act="no_device" class="nd" title="nothing at this spot">No device (N)</button>
  <button data-act="blank" class="blk" title="this page has no devices at all">Page blank (K)</button>
  <button data-act="flag" class="flg" title="flag this page for a full labelling pass">Flag page (F)</button>
+ <button data-act="shape" class="shp" title="edit the selected box's corners: right device, wrong box shape">Wrong shape (E)</button>
  <button id="nextdev" title="jump to the next pending proposal — next box, next page with proposals, or next document">Next device (J)</button>
  <button id="labels" title="show/hide the box labels; the selected box always keeps its label">Labels (L)</button>
  <span id="pending"></span>
@@ -312,7 +313,7 @@ UI = """<!doctype html><html><head><meta charset="utf-8">
  <div id="side"><b>Model proposals on this page</b><div id="list"></div></div>
  <div id="stage"><div id="stack"><img id="pageimg"><canvas id="cv"></canvas></div></div>
 </div>
-<div id="status">click a box to select &middot; drag a new rectangle over the selected proposal to fix its size and accept it &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank &middot; F flag page &middot; J next device &middot; L labels</div>
+<div id="status">drag the sheet to pan &middot; click a box to select &middot; E wrong shape: drag its corners &middot; Enter commits (snapped to the ideal) &middot; Esc cancels &middot; A accept &middot; W wrong label &middot; N no device &middot; K page blank &middot; F flag page &middot; J next device &middot; L labels</div>
 <div id="picker"><div class="pk-head"><span id="pk-title">Pick the correct device type</span>
  <button id="pk-close">&#10005;</button></div>
  <div id="pk-families"></div>
@@ -387,7 +388,26 @@ function draw(){const c=$('cv'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.h
    g.fillText(`${b.family}.${b.variant} ${b.conf.toFixed(2)}`,x0,Math.max(14,y0-6));
    if(b.shape){g.fillStyle='#ffd24d';
     g.fillText(b.shape,x0,Math.max(14,y0-6)+Math.max(13,Math.round(c.width/160)));}
-  }});}
+  }});
+ if(edit){                        // shape-edit mode: dashed box + corner handles
+  const g2=c.getContext('2d');
+  const [x0,y0,x1,y1]=sbox(edit.box);
+  g2.strokeStyle='#ff9a3b';g2.lineWidth=3;g2.setLineDash([8,5]);
+  g2.strokeRect(x0,y0,x1-x0,y1-y0);g2.setLineDash([]);
+  const r=9*scaleF();
+  for(const h of handlePoint(edit.box)){
+    g2.fillStyle='#ff9a3b';g2.fillRect(h.x-r,h.y-r,2*r,2*r);
+    g2.strokeStyle='#000';g2.lineWidth=2;g2.strokeRect(h.x-r,h.y-r,2*r,2*r);
+  }
+  if(edit.box.ideal){            // the shape-correct guide
+   const inv=1/scaleF();
+   const sn=snapStore(edit.box.bbox.map(v=>v*inv),edit.box.ideal);
+   g2.strokeStyle='#6f6';g2.lineWidth=2;g2.setLineDash([4,4]);
+   g2.strokeRect(sn[0]*scaleF(),sn[1]*scaleF(),(sn[2]-sn[0])*scaleF(),(sn[3]-sn[1])*scaleF());
+   g2.setLineDash([]);
+  }
+ }
+}
 function toggleLabels(){
  showLabels=!showLabels; localStorage.setItem('bps_boxlabels', showLabels?'1':'0');
  $('labels').classList.toggle('on', showLabels); draw();
@@ -416,6 +436,7 @@ document.querySelectorAll('[data-act]').forEach(b=>b.addEventListener('click',()
      status(r.note||r.error); if(r.note)loadDocs().then(()=>show(doc,page)); }); return;}
  if(a==='wrong_label'){ if(sel<0){status('select a proposal first (click it)');return;}
    openPicker(); return;}
+ if(a==='shape'){ enterShapeEdit(); return;}
  act(a);
 }));
 // Wrong-label picker: the other labeler's device vocabulary, family by family
@@ -464,64 +485,100 @@ function clickSelect(e){
  boxes.forEach((b,i)=>{const [x0,y0,x1,y1]=sbox(b);
   const dx=Math.max(x0-p.x,0,p.x-x1), dy=Math.max(y0-p.y,0,p.y-y1);
   const d=dx*dx+dy*dy; if(d<bd){bd=d;best=i;}});
+ if(edit){                       // shape-edit mode: a plain click picks another
+   if(best<0)return;            // box (cancelling the edit) or does nothing
+   cancelShapeEdit();
+ }
  if(best>=0){sel=best; draw(); renderList();}
 }
-let drag=null;
+let drag=null, edit=null;
+// drag = pan the sheet, or move a corner handle in shape-edit mode
+function handlePoint(b){
+ // the four corner handles of a box, in canvas px (hit-test radius 12)
+ const s=scaleF(); const [x0,y0,x1,y1]=sbox(b);
+ return [[x0,y0],[x1,y0],[x0,y1],[x1,y1]].map(([x,y])=>({x,y}));
+}
+function hitHandle(p){
+ if(!edit)return -1;
+ const r=14*scaleF();
+ for(let i=0;i<4;i++){const h=handlePoint(edit.box)[i];
+  if(Math.abs(p.x-h.x)<=r&&Math.abs(p.y-h.y)<=r)return i;}
+ return -1;
+}
+function enterShapeEdit(){
+ if(sel<0){status('select a proposal first (click it)');return;}
+ const b=boxes[sel];
+ edit={box:b, original:[...b.bbox]};
+ drag=null;
+ draw();
+ status('shape edit: drag the corner handles - Enter commits (snapped to the ideal), Esc cancels');
+}
+function commitShapeEdit(){
+ if(!edit)return;
+ const b=edit.box;
+ const store=snapStore([...b.bbox],b.ideal);
+ b.bbox=store;
+ const editBox=b;
+ edit=null;
+ api('/act',{d:doc,page:page,action:'resize',instance_id:editBox.instance_id,bbox:store})
+  .then(r=>{ if(!r.note){status(r.error||'resize failed');draw();return null;}
+    return api('/act',{d:doc,page:page,action:'accept',instance_id:editBox.instance_id}); })
+  .then(r=>{ if(r&&r.note){
+      boxes.splice(boxes.indexOf(editBox),1); sel=-1;
+      $('pending').textContent=boxes.length+' pending';
+      status('shape corrected and accepted: '+editBox.family+'.'+editBox.variant);
+    } else if(r&&r.error){ status('resized but accept failed: '+r.error); }
+    draw(); renderList(); })
+  .catch(err=>status(String(err.message||err)));
+}
+function cancelShapeEdit(){
+ if(!edit)return;
+ edit.box.bbox=[...edit.original];
+ edit=null; draw();
+ status('shape edit cancelled');
+}
 $('cv').addEventListener('mousedown',e=>{
  if(e.button!==0)return;
- const p=cvsPoint(e);
- drag={x0:p.x,y0:p.y,x1:p.x,y1:p.y,moved:false};
+ const stage=$('stage');
+ if(edit){                        // shape-edit mode: handles or pan
+  const h=hitHandle(cvsPoint(e));
+  if(h>=0){ drag={kind:'handle',corner:h}; e.preventDefault(); return; }
+ }
+ drag={kind:'pan',x:e.clientX,y:e.clientY,sl:stage.scrollLeft,st:stage.scrollTop,moved:false};
  e.preventDefault();
 });
 window.addEventListener('mousemove',e=>{
  if(!drag)return;
- const p=cvsPoint(e);
- if(Math.abs(p.x-drag.x0)+Math.abs(p.y-drag.y0)>6)drag.moved=true;
- drag.x1=p.x; drag.y1=p.y;
- draw();
- if(drag.moved){const g=$('cv').getContext('2d');
-  const raw=[Math.min(drag.x0,drag.x1),Math.min(drag.y0,drag.y1),
-             Math.max(drag.x0,drag.x1),Math.max(drag.y0,drag.y1)];
-  g.strokeStyle='#4af';g.lineWidth=4;g.setLineDash([10,6]);
-  g.strokeRect(raw[0],raw[1],raw[2]-raw[0],raw[3]-raw[1]);
-  const ideal=(sel>=0&&boxes[sel])?boxes[sel].ideal:null;
-  if(ideal){                       // guide: the snapped, shape-correct box
-   const inv=1/scaleF();
-   const sn=snapStore(raw.map(v=>v*inv),ideal);
-   g.strokeStyle='#6f6';g.lineWidth=3;
-   g.strokeRect(sn[0]*scaleF(),sn[1]*scaleF(),(sn[2]-sn[0])*scaleF(),(sn[3]-sn[1])*scaleF());
+ const c=$('cv');
+ if(drag.kind==='pan'){
+  const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
+  if(Math.abs(dx)+Math.abs(dy)>4)drag.moved=true;
+  if(drag.moved){
+    const stage=$('stage');
+    stage.scrollLeft=drag.sl-dx; stage.scrollTop=drag.st-dy;
   }
-  g.setLineDash([]);}
+  return;
+ }
+ // handle drag: move that corner of the box (store coords through the scale)
+ const p=cvsPoint(e);
+ const inv=1/scaleF();
+ const b=edit.box;
+ const x0=Math.min(b.bbox[0],b.bbox[2]), x1=Math.max(b.bbox[0],b.bbox[2]);
+ const y0=Math.min(b.bbox[1],b.bbox[3]), y1=Math.max(b.bbox[1],b.bbox[3]);
+ let nx0=x0,ny0=y0,nx1=x1,ny1=y1;
+ if(drag.corner===0){nx0=p.x*inv;ny0=p.y*inv;}
+ if(drag.corner===1){nx1=p.x*inv;ny0=p.y*inv;}
+ if(drag.corner===2){nx0=p.x*inv;ny1=p.y*inv;}
+ if(drag.corner===3){nx1=p.x*inv;ny1=p.y*inv;}
+ if(nx1-nx0>2&&ny1-ny0>2) b.bbox=[Math.round(nx0*100)/100,Math.round(ny0*100)/100,
+                                  Math.round(nx1*100)/100,Math.round(ny1*100)/100];
+ draw();
 });
 window.addEventListener('mouseup',e=>{
  if(!drag)return;
  const d=drag; drag=null;
- if(!d.moved){clickSelect(e);return;}
- if(sel<0){status('select a proposal first (click it), then drag the corrected box');draw();return;}
- const inv=1/scaleF();
- const store=[Math.min(d.x0,d.x1),Math.min(d.y0,d.y1),Math.max(d.x0,d.x1),Math.max(d.y0,d.y1)]
-   .map(v=>Math.round(v*inv*100)/100);
- if(store[2]-store[0]<2||store[3]-store[1]<2){status('dragged box is too small');draw();return;}
- const b=boxes[sel];
- // Snap to the device's ideal aspect (centre and area preserved) unless the
- // drag was already close to it.
- store=snapStore(store,b.ideal);
- // Right symbol, wrong box: the drag corrects the box AND accepts it, so the
- // whole case is one gesture instead of drag-then-A.
- api('/act',{d:doc,page:page,action:'resize',instance_id:b.instance_id,bbox:store})
-  .then(r=>{
-   if(!r.note){status(r.error||'resize failed');return;}
-   return api('/act',{d:doc,page:page,action:'accept',instance_id:b.instance_id});
-  })
-  .then(r=>{
-   if(r&&r.note){
-    boxes.splice(boxes.indexOf(b),1); sel=-1;
-    $('pending').textContent=boxes.length+' pending';
-    status('box corrected and accepted: '+b.family+'.'+b.variant);
-    draw(); renderList();
-   } else if(r&&r.error){ status('resized but accept failed: '+r.error); b.bbox=store; draw(); renderList(); }
-  })
-  .catch(err=>status(String(err.message||err)));
+ if(d.kind==='pan'&&!d.moved)clickSelect(e);
+ draw();
 });
 async function nextDevice(){
  if(boxes.length){
@@ -553,6 +610,9 @@ document.addEventListener('keydown',e=>{
  else if(k==='j')nextDevice();
  else if(k==='l')toggleLabels();
  else if(k==='f')document.querySelector('[data-act=flag]').click();
+ else if(k==='e')document.querySelector('[data-act=shape]').click();
+ else if(k==='enter'&&edit)commitShapeEdit();
+ else if(k==='escape'&&edit)cancelShapeEdit();
  else if(k==='arrowright'||k==='pagedown'){page=Math.min(pageCount,page+1);show();}
  else if(k==='arrowleft'||k==='pageup'){page=Math.max(1,page-1);show();}
 });
