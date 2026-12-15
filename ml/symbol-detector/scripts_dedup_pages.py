@@ -121,7 +121,48 @@ from typing import Any
 
 import numpy as np
 
-from blueprint_symbols.label_schema import SAME_PAGE_MAX_BITS, PageFingerprints, page_fingerprint
+from blueprint_symbols.label_schema import SAME_PAGE_MAX_BITS, page_fingerprint
+
+
+class _SeenPages:
+    """The kept fingerprints with candidate matching.
+
+    label_schema.PageFingerprints matches one candidate within
+    SAME_PAGE_MAX_BITS; clustering needs every kept page within an explicit
+    threshold (ordered by distance) plus the same-page-number preference, so
+    the pass keeps its own small index instead of forking the core module.
+    """
+
+    def __init__(self) -> None:
+        import numpy as np
+
+        self._np = np
+        self._bits = np.zeros((0, 4096), dtype=bool)
+        self._names: list[str] = []
+
+    @staticmethod
+    def _unpack(fingerprint: str):
+        import numpy as np
+
+        return np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8)).astype(bool)
+
+    def matches_within(self, fingerprint: str, *, threshold: int | None = None):
+        threshold = SAME_PAGE_MAX_BITS if threshold is None else int(threshold)
+        bits = self._unpack(fingerprint)
+        if not self._names:
+            return []
+        distance = (self._bits != bits).sum(axis=1)
+        order = self._np.argsort(distance, kind="stable")
+        return [(self._names[i], int(distance[i]))
+                for i in order if distance[i] <= threshold]
+
+    def add(self, fingerprint: str) -> None:
+        bits = self._unpack(fingerprint)
+        self._bits = self._np.vstack([self._bits, bits[None]])
+        self._names.append("")
+
+    def name_last(self, key: str) -> None:
+        self._names[-1] = key
 
 CACHE_FORMAT_VERSION = 4          # bump when the render/fingerprint recipe changes
 INDEX_FILENAME = "duplicate_page_skip_index.json"
@@ -450,7 +491,7 @@ def cluster(entries: list[dict], *, threshold: int) -> dict[str, dict]:
     identical renders and need no second signal."""
     ordered = sorted(entries, key=lambda e: (e["rel"].casefold(), e["page"]))
     exact: dict[str, str] = {}                   # render SHA -> kept page key
-    seen = PageFingerprints()
+    seen = _SeenPages()
     kept_meta: dict[str, dict] = {}
     rows: dict[str, dict] = {}
     for entry in ordered:
