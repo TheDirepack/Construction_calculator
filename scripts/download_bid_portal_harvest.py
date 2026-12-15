@@ -39,10 +39,14 @@ SPEC_RE = re.compile(r'(specification|project.?manual|addend|bid.?tab|notice|res
 
 
 def fetch_html(url: str, timeout: int = 40) -> str:
+    return fetch_bytes(url, timeout=timeout).decode('utf-8', 'ignore')
+
+
+def fetch_bytes(url: str, timeout: int = 120) -> bytes:
     safe_url = re.sub(r'[\x00-\x1f\x7f]', '', url)
     req = urllib.request.Request(safe_url, headers=DEFAULT_HEADERS)
     with urllib.request.urlopen(req, timeout=timeout, context=CTX) as r:
-        return r.read().decode('utf-8', 'ignore')
+        return r.read()
 
 
 def links_from(url: str, html: str) -> list[tuple[str, str]]:
@@ -378,7 +382,7 @@ def harvest_osu(max_projects: int = 120) -> list[tuple[str, str, str]]:
     except Exception as e:  # noqa: BLE001
         print(f'[osu_bids] list failed: {type(e).__name__}: {str(e)[:80]}', flush=True)
         return found
-    for project in dict.fromkeys(projects)[:max_projects]:
+    for project in list(dict.fromkeys(projects))[:max_projects]:
         try:
             for href, text in links_from(project, fetch_html(project, timeout=90)):
                 if '/opportunity/viewFile/' in href:
@@ -426,7 +430,7 @@ def _crawl_two_levels(list_url: str, slug: str, project_filter, file_filter,
     except Exception as e:  # noqa: BLE001
         print(f'[{slug}] list failed: {type(e).__name__}: {str(e)[:80]}', flush=True)
         return found
-    for project in dict.fromkeys(projects)[:max_projects]:
+    for project in list(dict.fromkeys(projects))[:max_projects]:
         try:
             for href, text in links_from(project, fetch_html(project, timeout=90)):
                 if file_filter(href):
@@ -458,11 +462,14 @@ IS_PDF = lambda h: h.lower().split('?')[0].endswith(('.pdf', '.zip'))  # noqa: E
 
 def harvest_contractors() -> list[tuple[str, str, str]]:
     """Table-driven contractor/design-build plan-room crawl (verified 2026-12-14)."""
+    def like(needle: str):
+        return lambda h: needle in h
+
     two_level = [
-        ('gg_contracting', 'https://ggcontracting.ca/tenders/', '/tenders/', IS_PDF, 60),
+        ('gg_contracting', 'https://ggcontracting.ca/tenders/', like('/tenders/'), IS_PDF, 60),
         ('lcs_construct', 'https://lcsconstruct.com/projects/current-jobs-bidding/',
-         '/projects/bid_package/', IS_PDF, 40),
-        ('gmc_network', 'https://www.gmcnetwork.com/bids/', r'/bids/', IS_PDF, 70),
+         like('/projects/bid_package/'), IS_PDF, 40),
+        ('gmc_network', 'https://www.gmcnetwork.com/bids/', like('/bids/'), IS_PDF, 70),
     ]
     one_page = [
         ('dominguez_db', 'https://dominguezdesign-build.com/bidding/', IS_PDF),
@@ -584,6 +591,8 @@ def main() -> None:
                                  'clt_aviation', 'vendornet_wi', 'kdot', 'osu_bids', 'uf_procurement',
                                  'mcps', 'uky', 'ucf_pdc', 'sdusd_archive', 'contractors', 'direct'],
                         help='skip these sources')
+    parser.add_argument('--only', nargs='*', default=[], metavar='SOURCE',
+                        help='run only these sources (same names as --skip)')
     args = parser.parse_args()
 
     DEST_DIR = BLUEPRINTS_DIR
@@ -596,15 +605,35 @@ def main() -> None:
     if 'direct' not in args.skip:
         for slug, name, url in DIRECT_PDFS:
             items_by_url.setdefault(url, (slug, name, url))
-    for harvest in (harvest_missouri, harvest_ohio_ofcc, harvest_msu, harvest_tampa,
-                    harvest_wisdot, harvest_ddc_foil, harvest_iowa_dot, harvest_ncdot,
-                    harvest_surrey, harvest_austin, harvest_ann_arbor,
-                    harvest_charlotte_aviation, harvest_vendornet, harvest_kdot,
-                    harvest_osu, harvest_uf, harvest_mcps, harvest_uky, harvest_ucf,
-                    harvest_sdusd_archive, harvest_contractors):
+    all_sources = (harvest_missouri, harvest_ohio_ofcc, harvest_msu, harvest_tampa,
+                   harvest_wisdot, harvest_ddc_foil, harvest_iowa_dot, harvest_ncdot,
+                   harvest_surrey, harvest_austin, harvest_ann_arbor,
+                   harvest_charlotte_aviation, harvest_vendornet, harvest_kdot,
+                   harvest_osu, harvest_uf, harvest_mcps, harvest_uky, harvest_ucf,
+                   harvest_sdusd_archive, harvest_contractors)
+    SOURCE_ALIASES = {'surrey': 'surrey_bc', 'osu': 'osu_bids', 'uf': 'uf_procurement',
+                      'uky': 'uky', 'ucf': 'ucf_pdc', 'mcps': 'mcps'}
+
+    def source_key(h):
+        return SOURCE_ALIASES.get(h.__name__.replace('harvest_', ''),
+                                  h.__name__.replace('harvest_', ''))
+
+    if args.only:
+        wanted = set(args.only)
+        all_sources = tuple(h for h in all_sources if source_key(h) in wanted)
+        if 'direct' in wanted:
+            pass  # DIRECT_PDFS handled below
+        else:
+            args.skip = list(args.skip) + ['direct']
+    for harvest in all_sources:
         if harvest.__name__.replace('harvest_', '') in args.skip:
             continue
-        for slug, orig, url in harvest():
+        try:
+            source_items = harvest()
+        except Exception as e:  # noqa: BLE001  — one bad source must not kill the run
+            print(f'[{harvest.__name__}] source failed: {type(e).__name__}: {str(e)[:100]}', flush=True)
+            continue
+        for slug, orig, url in source_items:
             items_by_url.setdefault(url, (slug, orig, url))
 
     todo = [v for v in items_by_url.values() if not manifest.has_url(v[2])]
@@ -623,6 +652,7 @@ def main() -> None:
             known_sha256s=known_shas, holdout_tokens=holdout_tokens, sha_lock=sha_lock,
             extra_meta={'source': slug, 'orig_name': orig},
             min_bytes=150_000, min_pages=3, min_large_ratio=0.25, allow_letter_plans=False,
+            max_bytes=90_000_000,  # memory ceiling: OOM-killed on 90+ MB compendiums
         )
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
