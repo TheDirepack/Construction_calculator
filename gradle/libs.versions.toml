@@ -15,6 +15,9 @@ pdfBox = "2.0.27"
 # Android uses 16 KB-aligned native binaries; desktop tests use the latest OpenPnP build.
 opencv = "4.12.0"
 opencvDesktop = "4.9.0-0"
+# On-device YOLO runtimes: LiteRT NPU/GPU and ONNX Runtime QNN.
+litert = "2.4.2"
+onnxRuntimeQnn = "1.29.0"
 
 [libraries]
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfBoxAndroid" }
@@ -38,6 +41,11 @@ junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
+litert-api = { group = "com.google.ai.edge.litert", name = "litert-api", version.ref = "litert" }
+litert-android = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+litert-gpu = { group = "com.google.ai.edge.litert", name = "litert-gpu", version.ref = "litert" }
+litert-npu-qualcomm = { group = "com.google.ai.edge.litert", name = "litert-npu-runtime-qualcomm", version.ref = "litert" }
+onnxruntime-android-qnn = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android-qnn", version.ref = "onnxRuntimeQnn" }
 
 # Build logic (convention plugins)
 android-gradlePlugin = { group = "com.android.tools.build", name = "gradle", version.ref = "agp" }

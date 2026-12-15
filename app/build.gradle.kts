@@ -39,6 +39,15 @@ android {
     lint.error += "Aligned16KB"
 }
 
+// Release ships to physical devices (arm64-v8a, armeabi-v7a); debug stays universal so
+// emulator instrumentation tests keep working. x86/x86_64 natives are only useful on
+// emulators, and the QNN stack and ONNX Runtime are arm64-only anyway.
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.packaging.jniLibs.excludes.addAll(setOf("**/x86/**", "**/x86_64/**"))
+    }
+}
+
 dependencies {
     implementation(project(":core:measure"))
     implementation(project(":core:model"))

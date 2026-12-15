@@ -24,9 +24,17 @@ import androidx.compose.ui.semantics.semantics
 import com.thedirepack.constructioncalc.core.ui.R as CoreR
 import com.thedirepack.constructioncalc.core.data.PlanSymbols
 import com.thedirepack.constructioncalc.core.model.DeviceCatalog
+import com.thedirepack.constructioncalc.core.model.PlanSymbolSource
+import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.PlanReviewState
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
 import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectorStatus
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionCorrection
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionFeedbackExporter
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionFeedbackStore
+import com.thedirepack.constructioncalc.feature.drawings.recognition.NotInstalledDetector
+import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolDetector
+import com.thedirepack.constructioncalc.feature.drawings.recognition.detectionCorrectionFor
 import com.thedirepack.constructioncalc.feature.drawings.recognition.PdfTileSource
 import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionProgress
 import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionStats
@@ -166,11 +174,28 @@ internal fun DrawingEditor(
     }
     var symbolRotation by remember(drawing.id) { mutableStateOf(0.0) }
     var reclassifying by remember(drawing.id) { mutableStateOf<String?>(null) }
+    var incorrectMarkId by remember(drawing.id) { mutableStateOf<String?>(null) }
+    val feedbackStore = remember(context) { DetectionFeedbackStore(context.applicationContext) }
+    var detectionCorrections by remember(context) { mutableStateOf<List<DetectionCorrection>>(emptyList()) }
+    LaunchedEffect(context) {
+        detectionCorrections = withContext(Dispatchers.IO) { feedbackStore.all() }
+    }
     var recognizeOpen by remember(drawing.id) { mutableStateOf(false) }
     var reviewOpen by remember(drawing.id) { mutableStateOf(false) }
     var recognition by remember(drawing.id) { mutableStateOf<RecognitionProgress?>(null) }
     var recognitionJob by remember(drawing.id) { mutableStateOf<Job?>(null) }
-    val detector = remember(context) { SymbolDetectors.installed(context.applicationContext) }
+    val detector by produceState<SymbolDetector>(NotInstalledDetector, context) {
+        value = withContext(Dispatchers.IO) { SymbolDetectors.installed(context.applicationContext) }
+    }
+    // Correcting a detection records what the model got wrong, so it needs the model that
+    // proposed it to still be loadable.
+    val openCorrection: (String) -> Unit = { markId ->
+        if (detector.manifest == null) {
+            host.showMessage("Load a recognition model before recording a correction.")
+        } else {
+            incorrectMarkId = markId
+        }
+    }
     LaunchedEffect(drawing.id) {
         // Read the catalog off the main thread before anything draws or counts symbols.
         val catalog = withContext(Dispatchers.IO) { runCatching { DeviceCatalog.bundled }.getOrNull() } ?: return@LaunchedEffect
@@ -1283,6 +1308,7 @@ internal fun DrawingEditor(
                                                 placement = placed,
                                                 onReplace = { replaceMark(it) },
                                                 onChangeClass = { reclassifying = selectedMark.id },
+                                                onReject = { openCorrection(selectedMark.id) },
                                                 onNext = {
                                                     SymbolReview.nextPending(drawing, page, selectedMark.id)?.let { next ->
                                                         clearSelection()
@@ -1377,6 +1403,24 @@ internal fun DrawingEditor(
                                             }
                                             TextButton(onClick = { recognizeOpen = true }) { Text("Recognize") }
                                             if (pagePending > 0) TextButton(onClick = { reviewOpen = true }) { Text("Review $pagePending") }
+                                            if (detectionCorrections.isNotEmpty()) {
+                                                val items = detectionCorrections
+                                                TextButton(onClick = {
+                                                    val now = System.currentTimeMillis()
+                                                    val text = DetectionFeedbackExporter.encode(items, now)
+                                                    val intent = ProjectSharing.shareFileIntent(
+                                                        context = context,
+                                                        fileName = "Construction Calc detection corrections $now.json",
+                                                        mimeType = ProjectCodec.MIME_TYPE,
+                                                        subject = "Construction Calc detection corrections",
+                                                        body = "${items.size} correction(s) exported for retraining.",
+                                                    ) { output -> output.write(text.toByteArray()) }
+                                                    scope.launch {
+                                                        runCatching { context.startActivity(intent) }
+                                                            .onFailure { host.showMessage(it.message ?: "Couldn't export corrections.") }
+                                                    }
+                                                }) { Text("Corrections (${items.size})") }
+                                            }
                                             TextButton(onClick = {
                                                 val nextIndex = (CountGrouping.entries.indexOf(countGrouping) + 1) % CountGrouping.entries.size
                                                 countGrouping = CountGrouping.entries[nextIndex]
@@ -1690,6 +1734,47 @@ internal fun DrawingEditor(
                 if (classFrom != null) editDrawing { SymbolReview.reclassifyClass(it, page, classFrom, choice) }
                 else if (mark != null) editDrawing { reclassifySymbol(it, mark, choice) }
             }
+        }
+    }
+
+    incorrectMarkId?.let { markId ->
+        val incorrectMark = drawing.marks.firstOrNull { it.id == markId }
+        val manifest = detector.manifest
+        val predicted = incorrectMark?.symbol
+        if (incorrectMark == null || predicted == null || manifest == null ||
+            predicted.source != PlanSymbolSource.DETECTED
+        ) {
+            incorrectMarkId = null
+        } else {
+            DetectionFeedbackDialog(
+                mark = incorrectMark,
+                drawing = drawing,
+                catalog = DeviceCatalog.bundled,
+                manifest = manifest,
+                onDismiss = { incorrectMarkId = null },
+                onSubmit = { kind, correctedDeviceId, note ->
+                    val width = pageSize?.width?.toDouble() ?: incorrectMark.points.first().let { it.x * 2.0 }
+                    val height = pageSize?.height?.toDouble() ?: incorrectMark.points.first().let { it.y * 2.0 }
+                    val item = detectionCorrectionFor(
+                        mark = incorrectMark,
+                        drawingId = drawing.id,
+                        drawingName = drawing.name,
+                        drawingSha256 = drawing.sha256,
+                        pageWidth = width,
+                        pageHeight = height,
+                        kind = kind,
+                        model = manifest,
+                        correctedDeviceId = correctedDeviceId,
+                        note = note,
+                        now = System.currentTimeMillis(),
+                    )
+                    detectionCorrections = feedbackStore.add(item)
+                    editDrawing { SymbolReview.setState(it, setOf(incorrectMark.id), PlanReviewState.REJECTED) }
+                    incorrectMarkId = null
+                    host.showMessage("Saved correction for retraining")
+                    SymbolReview.nextPending(drawing, page, incorrectMark.id)?.let { selectedMarkId = it.id }
+                },
+            )
         }
     }
 

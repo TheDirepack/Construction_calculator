@@ -44,6 +44,7 @@ internal fun SelectedSymbolControls(
     placement: PlanSymbolPlacement,
     onReplace: (PlanMark) -> Unit,
     onChangeClass: () -> Unit,
+    onReject: () -> Unit,
     onNext: () -> Unit,
     onCircuit: () -> Unit,
     onArea: () -> Unit,
@@ -53,8 +54,8 @@ internal fun SelectedSymbolControls(
         PlanReviewState.PENDING -> {
             placement.confidence?.let { Text("${(it * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium) }
             FilledTonalButton(onClick = { update { it.copy(reviewState = PlanReviewState.ACCEPTED) }; onNext() }) { Text("Accept") }
-            TextButton(onClick = { update { it.copy(reviewState = PlanReviewState.REJECTED) }; onNext() }) {
-                Text("Reject", color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = onReject) {
+                Text("Reject / correct", color = MaterialTheme.colorScheme.error)
             }
             TextButton(onClick = onNext) { Text("Next") }
         }

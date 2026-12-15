@@ -131,11 +131,13 @@ internal fun RecognizeDialog(
         text = {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (!ready) {
-                    Text(
+                    val message = if (status is DetectorStatus.Failed) {
+                        status.message
+                    } else {
                         "Symbol recognition isn't installed on this device yet. When the recognition model is " +
-                            "available, this finds every catalog device on a page and adds it for you to review.",
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                            "available, this finds every catalog device on a page and adds it for you to review."
+                    }
+                    Text(message, color = MaterialTheme.colorScheme.error)
                     Text("Place symbols by hand with the Symbol tool in the meantime.", style = MaterialTheme.typography.bodySmall)
                     HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 } else {
