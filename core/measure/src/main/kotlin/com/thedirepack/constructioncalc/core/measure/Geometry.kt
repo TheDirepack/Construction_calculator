@@ -1,6 +1,7 @@
 package com.thedirepack.constructioncalc.core.measure
 
 import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.verified.Triangles.__default as Triangles
 import kotlin.math.acos
 import kotlin.math.asin
 import kotlin.math.atan2
@@ -61,24 +62,21 @@ object Geometry {
             rise != null && run != null -> {
                 solvedRise = rise
                 solvedRun = run
-                val diagSq = rise.value * rise.value + run.value * run.value
-                solvedDiag = Quantity.inches(Evaluator.sqrtRational(diagSq))
+                solvedDiag = Quantity.inches(Rational.fromVerified(Triangles.Hypotenuse(rise.value.fraction, run.value.fraction)))
                 solvedAngle = Math.toDegrees(atan2(rise.value.toDouble(), run.value.toDouble()))
             }
             rise != null && diagonal != null -> {
                 if (diagonal.value <= rise.value) return null
                 solvedRise = rise
                 solvedDiag = diagonal
-                val runSq = diagonal.value * diagonal.value - rise.value * rise.value
-                solvedRun = Quantity.inches(Evaluator.sqrtRational(runSq))
+                solvedRun = missingLeg(diagonal, rise)
                 solvedAngle = Math.toDegrees(asin((rise.value / diagonal.value).toDouble().coerceIn(-1.0, 1.0)))
             }
             run != null && diagonal != null -> {
                 if (diagonal.value <= run.value) return null
                 solvedRun = run
                 solvedDiag = diagonal
-                val riseSq = diagonal.value * diagonal.value - run.value * run.value
-                solvedRise = Quantity.inches(Evaluator.sqrtRational(riseSq))
+                solvedRise = missingLeg(diagonal, run)
                 solvedAngle = Math.toDegrees(acos((run.value / diagonal.value).toDouble().coerceIn(-1.0, 1.0)))
             }
             rise != null && angleDegrees != null -> {
@@ -118,6 +116,9 @@ object Geometry {
             slopePercent = ratio * 100.0,
         )
     }
+
+    private fun missingLeg(diagonal: Quantity, leg: Quantity): Quantity =
+        Quantity.inches(Rational.fromVerified(Triangles.MissingLeg(diagonal.value.fraction, leg.value.fraction)))
 
     private fun isPositiveLength(q: Quantity): Boolean =
         q.dimension == Dimension.LENGTH && q.value.signum > 0

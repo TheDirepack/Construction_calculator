@@ -1,6 +1,10 @@
 package com.thedirepack.constructioncalc.core.measure
 
 import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.verified.Layouts.Layout as VerifiedLayout
+import com.thedirepack.constructioncalc.verified.Layouts.Optional
+import com.thedirepack.constructioncalc.verified.Layouts.__default as Layouts
+import java.math.BigInteger
 
 /**
  * Repeating layout mark calculator for studs, conduit hangers, strut supports, and balusters.
@@ -50,40 +54,17 @@ object Spacing {
         if (!validLength(startOffset, positive = false)) return null
         if (!validLength(endOffset, positive = false)) return null
 
-        val usable = totalSpan.value - startOffset.value - endOffset.value
-        if (usable.signum < 0) return null
+        val layout = Layouts.Regular(
+            totalSpan.value.fraction, onCenter.value.fraction, startOffset.value.fraction, endOffset.value.fraction,
+            MARK_LIMIT,
+        ).toLayout(totalSpan, startOffset, endOffset) ?: return null
 
-        val endLimit = totalSpan.value - endOffset.value
-        val marks = ArrayList<Quantity>()
-        var step = 0L
-        var truncated = false
-        while (true) {
-            val pos = startOffset.value + onCenter.value * Rational.of(step)
-            if (pos > endLimit) break
-            if (marks.size >= MAX_MARKS) {
-                truncated = true
-                break
-            }
-            marks.add(Quantity.inches(pos))
-            step++
+        // Keep the endpoint-append behavior at the adapter boundary when the regular marks fill the cap.
+        return if (includeEnd && !layout.truncated && layout.remainder.value.signum > 0 && layout.markCount < MAX_MARKS) {
+            layout.copy(marks = layout.marks + Quantity.inches(totalSpan.value - endOffset.value))
+        } else {
+            layout
         }
-
-        val lastRegular = marks.lastOrNull()?.value ?: startOffset.value
-        val remainder = endLimit - lastRegular
-        if (includeEnd && !truncated && remainder.signum > 0 && marks.size < MAX_MARKS) {
-            marks.add(Quantity.inches(endLimit))
-        }
-
-        return Layout(
-            totalSpan = totalSpan,
-            usableSpan = Quantity.inches(usable),
-            spacing = onCenter,
-            startOffset = startOffset,
-            endOffset = endOffset,
-            marks = marks,
-            remainder = Quantity.inches(remainder),
-            truncated = truncated,
-        )
     }
 
     /**
@@ -97,30 +78,10 @@ object Spacing {
         endOffset: Quantity = ZERO_LENGTH,
     ): Layout? {
         if (spaces <= 0) return null
-        if (!validLength(totalSpan, positive = true)) return null
-        if (!validLength(startOffset, positive = false)) return null
-        if (!validLength(endOffset, positive = false)) return null
-
-        val usable = totalSpan.value - startOffset.value - endOffset.value
-        if (usable.signum <= 0) return null
-
-        val step = usable / Rational.of(spaces.toLong())
-        val truncated = spaces + 1 > MAX_MARKS
-        val count = minOf(spaces + 1, MAX_MARKS)
-        val marks = List(count) { i ->
-            Quantity.inches(startOffset.value + step * Rational.of(i.toLong()))
-        }
-
-        return Layout(
-            totalSpan = totalSpan,
-            usableSpan = Quantity.inches(usable),
-            spacing = Quantity.inches(step),
-            startOffset = startOffset,
-            endOffset = endOffset,
-            marks = marks,
-            remainder = ZERO_LENGTH,
-            truncated = truncated,
-        )
+        val result = equalLayout(totalSpan, spaces, startOffset, endOffset) ?: return null
+        // Preserve the public API's overflow failure for this legacy input.
+        if (spaces == Int.MAX_VALUE) throw IllegalArgumentException("Illegal Capacity: ${Int.MIN_VALUE}")
+        return result
     }
 
     /**
@@ -134,27 +95,37 @@ object Spacing {
         endOffset: Quantity = ZERO_LENGTH,
     ): Layout? {
         if (count <= 0) return null
-        if (count >= 2) return equalSpaces(totalSpan, count - 1, startOffset, endOffset)
+        return equalLayout(totalSpan, count - 1, startOffset, endOffset)
+    }
+
+    private fun equalLayout(totalSpan: Quantity, spaces: Int, startOffset: Quantity, endOffset: Quantity): Layout? {
         if (!validLength(totalSpan, positive = true)) return null
         if (!validLength(startOffset, positive = false)) return null
         if (!validLength(endOffset, positive = false)) return null
 
-        val usable = totalSpan.value - startOffset.value - endOffset.value
-        if (usable.signum < 0) return null
-        val center = startOffset.value + usable / Rational.of(2)
+        return Layouts.Equal(
+            totalSpan.value.fraction, BigInteger.valueOf(spaces.toLong()), startOffset.value.fraction,
+            endOffset.value.fraction, MARK_LIMIT,
+        ).toLayout(totalSpan, startOffset, endOffset)
+    }
+
+    private fun Optional<VerifiedLayout>.toLayout(totalSpan: Quantity, startOffset: Quantity, endOffset: Quantity): Layout? {
+        if (is_None()) return null
+        val layout = dtor_value()
         return Layout(
             totalSpan = totalSpan,
-            usableSpan = Quantity.inches(usable),
-            spacing = Quantity.inches(usable),
+            usableSpan = Quantity.inches(Rational.fromVerified(layout.dtor_usable())),
+            spacing = Quantity.inches(Rational.fromVerified(layout.dtor_spacing())),
             startOffset = startOffset,
             endOffset = endOffset,
-            marks = listOf(Quantity.inches(center)),
-            remainder = ZERO_LENGTH,
-            truncated = false,
+            marks = layout.dtor_marks().map { Quantity.inches(Rational.fromVerified(it)) },
+            remainder = Quantity.inches(Rational.fromVerified(layout.dtor_remainder())),
+            truncated = layout.dtor_truncated(),
         )
     }
 
     private val ZERO_LENGTH = Quantity.inches(Rational.ZERO)
+    private val MARK_LIMIT = BigInteger.valueOf(MAX_MARKS.toLong())
 
     private fun validLength(q: Quantity, positive: Boolean): Boolean =
         q.dimension == Dimension.LENGTH && if (positive) q.value.signum > 0 else q.value.signum >= 0
