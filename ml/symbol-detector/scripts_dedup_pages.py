@@ -561,6 +561,34 @@ class ClusterState:
         self.kept_meta: dict[str, dict] = {}
         self.rows: dict[str, dict] = {}
 
+    def to_cache(self) -> dict:
+        """The full streaming state, so a later chunk resumes instead of
+        re-clustering every already-indexed page from scratch."""
+        return {"threshold": self.threshold, "rows": self.rows,
+                "exact": self.exact, "kept_meta": self.kept_meta}
+
+    def load_cache(self, payload: dict) -> None:
+        """Restore state written by ``to_cache`` and rebuild the fingerprint
+        index in one bulk numpy operation (a per-page vstack would be O(n^2)).
+
+        Only a seed produced under the SAME threshold is usable: decisions are
+        threshold-dependent, so a changed threshold forces a full re-cluster
+        (the caller treats a rejected seed as absent)."""
+        import numpy as np
+        if payload.get("threshold") != self.threshold:
+            raise ValueError("cluster seed threshold mismatch")
+        self.rows = dict(payload.get("rows") or {})
+        self.exact = dict(payload.get("exact") or {})
+        self.kept_meta = dict(payload.get("kept_meta") or {})
+        kept_keys = [key for key, row in self.rows.items() if row.get("kept")]
+        kept_rows = [self.rows[key] for key in kept_keys]
+        if kept_rows:
+            packed = np.frombuffer(b"".join(bytes.fromhex(row["fingerprint"]) for row in kept_rows),
+                                   dtype=np.uint8).reshape(-1, 512)
+            self.seen = _SeenPages()
+            self.seen._packed = packed
+            self.seen._names = list(kept_keys)
+
     def add_entries(self, entries: list[dict]) -> None:
         """Cluster one PDF's (or the cache's) page entries, in (rel, page) order."""
         ordered = sorted(entries, key=lambda e: (e["rel"].casefold(), e["page"]))
@@ -729,6 +757,16 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
     # share a digest (one render, one cache entry) but each still gets its own
     # cluster row, so a copy stays a duplicate of the original, never of itself.
     state = ClusterState(threshold=threshold)
+    seed = cache.get("cluster")
+    if isinstance(seed, dict) and seed.get("rows"):
+        try:
+            state.load_cache(seed)
+            print(f"[dedup] cluster state resumed: {len(state.rows)} pages "
+                  f"({sum(1 for r in state.rows.values() if r.get('kept'))} kept)", file=sys.stderr)
+        except (ValueError, KeyError, TypeError) as exc:
+            state = ClusterState(threshold=threshold)
+            print(f"[dedup] cluster seed rejected ({exc}); re-clustering", file=sys.stderr)
+    indexed_rels = {key.rsplit("#p", 1)[0] for key in state.rows}
     rendered: dict[str, list] = {}      # digest -> page rows (shared by identical files)
     ordered = sorted(pdfs, key=lambda p: _relative_key(p, data_root).casefold())
     # Parallel rendering pipeline (jobs > 1): worker processes render ahead
@@ -748,12 +786,17 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
                 failures.append({"pdf": rel, "page": row["page"], "error": row["error"]})
                 continue
             page_counts[rel] = page_counts.get(rel, 0) + 1
-        entries = [{"rel": rel, **{k: row[k] for k in (
-            "page", "render_sha256", "fingerprint", "page_width_pt", "page_height_pt",
-            "featureless", "has_text", "text_minhash")}}
-                   for row in pages if "error" not in row]
-        state.add_entries(entries)
-        del entries
+        if rel in indexed_rels:
+            # The seed already carries this PDF's pages and decisions.
+            pass
+        else:
+            entries = [{"rel": rel, **{k: row[k] for k in (
+                "page", "render_sha256", "fingerprint", "page_width_pt", "page_height_pt",
+                "featureless", "has_text", "text_minhash")}}
+                       for row in pages if "error" not in row]
+            state.add_entries(entries)
+            indexed_rels.add(rel)
+            del entries
         if source == "scanned":
             rendered[digest] = pages
             cached_pdfs[digest] = {"page_count": len(pages), "pages": pages}
@@ -828,6 +871,7 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
               if label_store is not None else {})
     warnings = annotate_label_alignment(rows, states, abs_paths)
     documents = fully_duplicate_documents(rows, page_counts, shas)
+    cache["cluster"] = state.to_cache()
     write_json_atomic(cache_path, cache)
     return {
         "data_root": str(data_root),
