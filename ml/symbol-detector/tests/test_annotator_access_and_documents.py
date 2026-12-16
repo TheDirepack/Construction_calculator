@@ -12,6 +12,7 @@ import pytest
 
 fitz = pytest.importorskip("fitz")
 
+from annotator import web  # noqa: E402
 from annotator.web import (  # noqa: E402
     LabelingError, LabelingSession, RevisionConflict, _is_lan_host, _is_private_ip,
     make_handler, openable_pdfs,
@@ -215,3 +216,31 @@ def test_stale_revision_is_still_refused_per_document(tmp_path):
     with pytest.raises(RevisionConflict):
         b_session.save(0, revision=None, instances=[], rejected=[])
     assert session.for_document(str(b)) is b_session
+
+
+def test_netbird_vpn_address_is_trusted(monkeypatch):
+    """The VPN address of this machine must answer, and only that.
+
+    Netbird hands out 100.64.0.0/10 addresses, which ``ipaddress`` does not
+    count as private, so the private-IP check alone refused the server's own VPN
+    address with "local host header required" while a browser on the mesh tried
+    to open it. An address is trusted when it is literally one of this host's
+    interface addresses.
+    """
+    assert not _is_private_ip("100.125.68.145")   # shared address space, not private
+    monkeypatch.setattr(web, "_local_interface_ips", lambda: frozenset({"100.125.68.145"}))
+    assert web._is_lan_host("100.125.68.145")
+    # Other CGNAT addresses (another peer's) stay untrusted.
+    assert not web._is_lan_host("100.99.99.99")
+    assert not web._is_lan_host("example.com")
+    # With no interfaces reported, only loopback/private qualify.
+    monkeypatch.setattr(web, "_local_interface_ips", frozenset)
+    assert not web._is_lan_host("100.125.68.145")
+    assert web._is_lan_host("192.168.1.9")
+
+
+def test_local_interface_ips_reports_this_machines_addresses():
+    ips = web._local_interface_ips()
+    assert "127.0.0.1" in ips, sorted(ips)
+    # Cached: a second call is the same frozenset object, not a fresh lookup.
+    assert web._local_interface_ips() is ips

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -196,11 +197,51 @@ def _is_private_ip(host_part: str) -> bool:
     return ip.is_loopback or ip.is_private or ip.is_unspecified
 
 
+SIOCGIFADDR = 0x8915
+_INTERFACE_IPS_TTL = 5.0
+_interface_ip_cache: tuple[float, frozenset[str]] = (0.0, frozenset())
+
+
+def _local_interface_ips() -> frozenset[str]:
+    """The IPv4 addresses this machine's interfaces currently hold (cached).
+
+    A VPN such as Netbird hands out addresses from 100.64.0.0/10, shared address
+    space that ``ipaddress`` does not count as private, so a browser pointed at
+    this machine's VPN address was refused with "local host header required"
+    even though the address belongs to this host. Comparing a literal IP
+    against this host's own interfaces needs no DNS and cannot be rebound.
+    """
+    global _interface_ip_cache
+    now = time.monotonic()
+    if now - _interface_ip_cache[0] < _INTERFACE_IPS_TTL:
+        return _interface_ip_cache[1]
+    found: set[str] = set()
+    try:
+        interfaces = socket.if_nameindex()
+    except OSError:
+        interfaces = []
+    for _index, ifname in interfaces:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(sock.fileno(), SIOCGIFADDR,
+                                struct.pack("256s", ifname[:15].encode()))
+            found.add(socket.inet_ntoa(packed[20:24]))
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    _interface_ip_cache = (now, frozenset(found))
+    return _interface_ip_cache[1]
+
+
 def _is_lan_host(host_name: str) -> bool:
-    """A Host header this server answers: a private IP, or a LAN machine name
-    (``mypc``, ``mypc.local``). Public DNS names never qualify."""
+    """A Host header this server answers: a private IP, an address of one of
+    this machine's own interfaces (loopback, LAN, or a VPN such as Netbird), or
+    a LAN machine name (``mypc``, ``mypc.local``). Public DNS names never qualify."""
     host_name = host_name.lower().rstrip(".")
     if _is_private_ip(host_name) or host_name == "localhost":
+        return True
+    if host_name in _local_interface_ips():
         return True
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", host_name):
         return False

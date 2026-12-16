@@ -616,27 +616,31 @@ class PageFingerprints:
         """``match`` with the distance: the FIRST earlier name within
         ``threshold`` (default ``SAME_PAGE_MAX_BITS``) differing bits and its
         Hamming distance, or ``(None, -1)`` when nothing is within it. Either
-        way the fingerprint is remembered; ``name_last`` names the new entry.
-
-        First-in-order rather than nearest: pages arrive in a deterministic
-        order, and when a page is within threshold of several earlier pages
-        (e.g. two sheets of one set that differ only in a title) the earliest
-        page owns it, which keeps keep-first clustering stable."""
+        way the fingerprint is remembered; ``name_last`` names the new entry."""
         candidates = self.matches_within(fingerprint, threshold=threshold)
         if candidates:
             return candidates[0]
         self.add(fingerprint)
         return None, -1
 
-    def match(self, fingerprint: str, *, threshold: int | None = None) -> str | None:
-        return self.match_row(fingerprint, threshold=threshold)[0]
-
     def add(self, fingerprint: str) -> None:
-        """Remember ``fingerprint`` unconditionally as its own entry (a match
-        the caller rejected on another signal, e.g. the dedup pass' text
-        gate, still needs a reference page for later compares)."""
-        self._bits = self._np.vstack([self._bits, self._packed(fingerprint)[None]])
-        self._names.append("")
+        np = self._np
+        self._bits = np.vstack([self._bits, self._packed(fingerprint)[None]])
+
+    def name_last(self, key: str) -> None:
+        if self._names:
+            self._names[-1] = key
+        else:
+            self._names.append(key)
+
+    def match(self, fingerprint: str) -> str | None:
+        """The first earlier page within ``SAME_PAGE_MAX_BITS`` differing bits,
+        remembering the fingerprint either way."""
+        return self.match_row(fingerprint)[0]
+
+    def contains(self, fingerprint: str) -> bool:
+        """``match`` without remembering a new page."""
+        return bool(self.matches_within(fingerprint))
 
     def name_last(self, name: str) -> None:
         self._names[-1] = name

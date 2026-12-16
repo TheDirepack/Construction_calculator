@@ -26,26 +26,46 @@ def wall_placement_probability(
     # still occasionally appear in unusual wall-mounted contexts.
     odds = 1.0
     if name in ("receptacle", "data_outlet", "switch", "switch_sensor",
-                "panelboard", "thermostat", "temperature_sensor"):
+                "panelboard", "thermostat", "temperature_sensor",
+                "disconnect", "motor_control"):
         odds = 5.0
-        if name == "receptacle" and "floor" in variant:
+        if name in ("receptacle", "data_outlet") and (
+            "floor" in variant or "ceiling" in variant or variant == "wap"
+        ):
             odds = .05
     elif name in ("luminaire", "light_fixture"):
-        if variant in ("wall_light", "wall_sconce"):
+        if "wall" in variant or variant in (
+            "vanity", "vanity_emergency",
+            "emergency_battery_light", "emergency_remote_head",
+        ):
             odds = 8.0
-        elif variant in ("downlight", "2x2", "2x4", "linear", "strip",
-                         "troffer_2x4", "troffer_2x2", "recessed_can",
-                         "ceiling_outlet", "ceiling_fan"):
-            odds = .05
-        elif variant == "exit_sign":
+        elif "exit" in variant:
             odds = .8
+        elif any(tok in variant for tok in (
+            "downlight", "troffer", "2x2", "2x4", "1x4", "linear", "strip",
+            "pendant", "high_bay", "low_bay", "chandelier", "track",
+            "surface_mounted", "spotlight", "pole", "recessed", "ceiling",
+        )):
+            odds = .05
     elif name in ("fire_alarm", "fire_alarm_device"):
-        if variant in ("smoke_detector", "heat_detector",
-                       "duct_smoke_detector", "beam_smoke_detector"):
+        if any(tok in variant for tok in ("smoke", "heat", "detector", "beam")):
             odds = .07
-        elif variant in ("pull_station", "horn_strobe", "strobe", "horn",
-                         "speaker_strobe", "annunciator", "control_panel"):
+        elif any(tok in variant for tok in (
+            "pull", "horn", "strobe", "speaker", "bell", "annunciator",
+            "panel", "refuge", "responder", "door_holder", "module",
+            "tamper", "waterflow",
+        )):
             odds = 6.0
+    elif name == "sensor":
+        if "wall" in variant or variant in (
+            "thermostat", "humidistat", "vacancy_sensor",
+            "co_sensor", "co2_sensor", "differential_pressure_sensor",
+        ):
+            odds = 5.0
+        elif "ceiling" in variant or any(tok in variant for tok in (
+            "occupancy", "daylight", "photo", "motion",
+        )):
+            odds = .07
     elif name in ("occupancy_sensor", "ceiling_fan"):
         odds = .07
     elif name in ("security_device", "speaker"):

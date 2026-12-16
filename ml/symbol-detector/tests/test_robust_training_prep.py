@@ -87,6 +87,65 @@ def test_export_heldout_clean_stress_and_completeness_guard(tmp_path):
     with pytest.raises(FileExistsError):run(path,tmp_path/'yolo',samples=8)
 
 
+def test_preduplicated_corpus_skips_fingerprint_negative_dedup(tmp_path, monkeypatch):
+    """A corpus already compacted by scripts_compact_duplicates.py certifies
+    its own dedup: BPS_PREDEDUP_CORPUS=1 skips the manifest-time fingerprint
+    scan, so a re-encoded copy of a symbol-free sheet is kept, not dropped."""
+    import blueprint_symbols.dataset_manifest as dm
+    import fitz
+    # the same sheet rendered at two DPIs: identical fingerprints, different bytes
+    pdf = tmp_path / 'sheet.pdf'
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=260)
+    page.draw_circle(fitz.Point(100, 80), 10, color=(0, 0, 0), width=1)
+    page.draw_line(fitz.Point(100, 70), fitz.Point(100, 90), color=(0, 0, 0), width=1)
+    doc.save(str(pdf))
+    ann = []
+    for name, dpi in (('a', 150), ('b', 162)):
+        pix = fitz.open(pdf)[0].get_pixmap(dpi=dpi)
+        img = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)
+        path = tmp_path / f'sheet_{name}.png'
+        cv2.imwrite(str(path), img)
+        data = {'image_path': path.name, 'image_width': pix.width,
+                'image_height': pix.height, 'project_family_id': 'bldg-dup',
+                'source_group_verified': True, 'source_type': 'synthetic_verified',
+                'exhaustive_families': ['receptacle'], 'verified_no_symbols': True,
+                'instances': []}
+        j = tmp_path / f'sheet_{name}.json'
+        j.write_text(json.dumps(data))
+        ann.append(j)
+    # a third independent group so the split has train/val/test to place
+    other = np.full((245, 315, 3), 255, np.uint8)
+    cv2.putText(other, 'BUILDING 2', (3, 235), cv2.FONT_HERSHEY_SIMPLEX, .4, (40, 0, 0), 1)
+    cv2.imwrite(str(tmp_path / 'other.png'), other)
+    data = {'image_path': 'other.png', 'image_width': 315, 'image_height': 245,
+            'project_family_id': 'bldg-2', 'source_group_verified': True,
+            'source_type': 'synthetic_verified', 'exhaustive_families': ['receptacle'],
+            'instances': [{'instance_id': 'i2', 'symbol_family': 'receptacle',
+                           'symbol_variant': 'duplex', 'bbox_xyxy': [76, 55, 96, 75]}]}
+    (tmp_path / 'other.json').write_text(json.dumps(data))
+    ann.append(tmp_path / 'other.json')
+    # and a fourth, so both modes keep at least three groups after any drop
+    third = np.full((245, 315, 3), 255, np.uint8)
+    cv2.putText(third, 'BUILDING 3', (3, 235), cv2.FONT_HERSHEY_SIMPLEX, .4, (80, 0, 0), 1)
+    cv2.imwrite(str(tmp_path / 'third.png'), third)
+    data = {'image_path': 'third.png', 'image_width': 315, 'image_height': 245,
+            'project_family_id': 'bldg-3', 'source_group_verified': True,
+            'source_type': 'synthetic_verified', 'exhaustive_families': ['receptacle'],
+            'instances': [{'instance_id': 'i3', 'symbol_family': 'receptacle',
+                           'symbol_variant': 'duplex', 'bbox_xyxy': [76, 55, 96, 75]}]}
+    (tmp_path / 'third.json').write_text(json.dumps(data))
+    ann.append(tmp_path / 'third.json')
+    monkeypatch.delenv('BPS_PREDEDUP_CORPUS', raising=False)
+    default = dm.build_manifest(ann)
+    kept_default = len(default['source_images'])
+    assert sum(1 for w in default['warnings'] if 'repeat an earlier' in w) == 1
+    monkeypatch.setenv('BPS_PREDEDUP_CORPUS', '1')
+    pre = dm.build_manifest(ann)
+    assert len(pre['source_images']) == kept_default + 1
+    assert not any('repeat an earlier' in w for w in pre['warnings'])
+
+
 def test_teacher_candidates_never_become_ground_truth_and_holdouts_blocked(tmp_path):
     path,manifest,ann=_three_page_manifest(tmp_path)
     eval_group=manifest['split_groups']['test'][0]
@@ -121,3 +180,60 @@ def test_six_gb_launcher_never_trains_without_explicit_run(tmp_path):
     assert conf['architecture']=='yolo26n-p2.yaml' and conf['cache'] is False
     assert conf['pretrained'] is False and conf['initialization']=='random'
     assert 'pretrained_weights' not in conf
+
+
+def test_blank_and_empty_tiles_receive_scan_random_variants(tmp_path):
+    """Blank/empty training tiles with n_variants < train_variants must still
+    receive scan_random variants instead of only clean + vector_random."""
+    ann = []
+    for i in range(3):
+        img = np.full((640, 640, 3), 255, np.uint8)
+        cv2.putText(img, f'BLDG {i}', (10, 620), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (i * 25, 0, 0), 1)
+        cv2.circle(img, (120, 120), 12, (0, 0, 0), 2)
+        p = tmp_path / f'pos_{i}.png'
+        cv2.imwrite(str(p), img)
+        data = {
+            'image_path': p.name, 'image_width': 640, 'image_height': 640,
+            'project_family_id': f'bldg-{i}', 'source_group_verified': True,
+            'source_type': 'synthetic_verified', 'exhaustive_families': ['receptacle'],
+            'instances': [{'instance_id': f'i{i}', 'symbol_family': 'receptacle',
+                           'symbol_variant': 'duplex', 'bbox_xyxy': [108, 108, 132, 132]}],
+        }
+        j = tmp_path / f'pos_{i}.json'
+        j.write_text(json.dumps(data))
+        ann.append(j)
+    for i in range(4):
+        img = np.full((640, 640, 3), 255, np.uint8)
+        # Nearly blank sheet (tiny unique corner mark so hashes differ).
+        img[10 + i, 10 + i] = (0, 0, 0)
+        p = tmp_path / f'blank_{i}.png'
+        cv2.imwrite(str(p), img)
+        data = {
+            'image_path': p.name, 'image_width': 640, 'image_height': 640,
+            'project_family_id': f'blank-{i}', 'source_group_verified': True,
+            'source_type': 'real_blueprint', 'verified_no_symbols': True,
+            'exhaustive_families': [], 'instances': [],
+        }
+        j = tmp_path / f'blank_{i}.json'
+        j.write_text(json.dumps(data))
+        ann.append(j)
+
+    manifest = build_manifest(ann)
+    mpath = tmp_path / 'manifest.json'
+    mpath.write_text(json.dumps(manifest))
+    out = tmp_path / 'yolo'
+    run(
+        mpath, out, samples=6, train_variants=3, blank_variants=2,
+        real_blank_tiles_per_page=6, real_blank_negative_fraction=1.0,
+        verified_wall_blank_fraction=1.0, blank_negative_fraction=1.0,
+        train_negative_fraction=1.0, seed=7,
+    )
+    rows = [json.loads(line) for line in (out / 'sample_provenance.jsonl').read_text().splitlines() if line.strip()]
+    blank_train_variants = {
+        (r.get('damage') or {}).get('variant')
+        for r in rows
+        if r.get('split') == 'train' and r.get('verified_page_negative')
+    }
+    assert 'clean' in blank_train_variants
+    assert 'vector_random' in blank_train_variants
+    assert 'scan_random' in blank_train_variants

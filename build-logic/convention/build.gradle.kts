@@ -13,6 +13,10 @@ gradlePlugin {
             id = "cc.jvm.library"
             implementationClass = "JvmLibraryConventionPlugin"
         }
+        register("dafnyLibrary") {
+            id = "cc.dafny.library"
+            implementationClass = "DafnyLibraryConventionPlugin"
+        }
         register("androidLibrary") {
             id = "cc.android.library"
             implementationClass = "AndroidLibraryConventionPlugin"

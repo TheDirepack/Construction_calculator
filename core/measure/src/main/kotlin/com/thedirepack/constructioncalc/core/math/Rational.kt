@@ -1,97 +1,85 @@
 package com.thedirepack.constructioncalc.core.math
 
+import com.thedirepack.constructioncalc.verified.Rationals.Fraction
 import java.math.BigDecimal
 import java.math.BigInteger
-import java.math.RoundingMode
+import com.thedirepack.constructioncalc.verified.Rationals.__default as Rationals
 
 /**
  * An exact fraction. All measurement math runs on these so that values like 3/16" never pick up
  * floating-point error; rounding only happens when a value is formatted for display.
+ *
+ * The arithmetic is proven in Rationals.dfy (:core:verified). This class checks the preconditions
+ * those proofs rely on and converts to and from Java number types and text.
  */
-class Rational private constructor(val numerator: BigInteger, val denominator: BigInteger) :
-    Comparable<Rational> {
+class Rational private constructor(internal val fraction: Fraction) : Comparable<Rational> {
+
+    val numerator: BigInteger get() = fraction.dtor_num()
+    val denominator: BigInteger get() = fraction.dtor_den()
 
     val signum: Int get() = numerator.signum()
-    val isZero: Boolean get() = numerator.signum() == 0
+    val isZero: Boolean get() = signum == 0
     val isInteger: Boolean get() = denominator == BigInteger.ONE
 
-    operator fun plus(other: Rational) = of(
-        numerator * other.denominator + other.numerator * denominator,
-        denominator * other.denominator,
-    )
+    operator fun plus(other: Rational) = Rational(Rationals.Add(fraction, other.fraction))
 
-    operator fun minus(other: Rational) = this + (-other)
+    operator fun minus(other: Rational) = Rational(Rationals.Sub(fraction, other.fraction))
 
-    operator fun times(other: Rational) =
-        of(numerator * other.numerator, denominator * other.denominator)
+    operator fun times(other: Rational) = Rational(Rationals.Mul(fraction, other.fraction))
 
     operator fun div(other: Rational): Rational {
         if (other.isZero) throw ArithmeticException("Division by zero")
-        return of(numerator * other.denominator, denominator * other.numerator)
+        return Rational(Rationals.Div(fraction, other.fraction))
     }
 
-    operator fun unaryMinus() = Rational(numerator.negate(), denominator)
+    operator fun unaryMinus() = Rational(Rationals.Neg(fraction))
 
-    fun abs() = if (signum < 0) -this else this
+    fun abs() = Rational(Rationals.AbsValue(fraction))
 
     /**
      * Rounds `this * step` to the nearest integer, halves rounding away from zero.
      * `roundToSteps(16)` gives the number of sixteenths closest to this value.
      */
-    fun roundToSteps(step: Long): BigInteger {
-        val scaled = numerator * BigInteger.valueOf(step)
-        val twice = scaled.shiftLeft(1) + denominator * BigInteger.valueOf(scaled.signum().toLong())
-        return twice.divide(denominator.shiftLeft(1)) // BigInteger.divide truncates toward zero
-    }
+    fun roundToSteps(step: Long): BigInteger = Rationals.RoundToSteps(fraction, BigInteger.valueOf(step))
 
-    /**
-     * Rounds `this * step` down toward negative infinity (floor) to an integer number of steps.
-     */
-    fun floorToSteps(step: Long): BigInteger {
-        val scaled = numerator * BigInteger.valueOf(step)
-        val (quot, rem) = scaled.divideAndRemainder(denominator)
-        return if (rem.signum() < 0) quot - BigInteger.ONE else quot
-    }
+    /** Rounds `this * step` down toward negative infinity (floor) to an integer number of steps. */
+    fun floorToSteps(step: Long): BigInteger = Rationals.FloorToSteps(fraction, BigInteger.valueOf(step))
 
-    /**
-     * Rounds `this * step` up toward positive infinity (ceiling) to an integer number of steps.
-     */
-    fun ceilToSteps(step: Long): BigInteger {
-        val scaled = numerator * BigInteger.valueOf(step)
-        val (quot, rem) = scaled.divideAndRemainder(denominator)
-        return if (rem.signum() > 0) quot + BigInteger.ONE else quot
-    }
+    /** Rounds `this * step` up toward positive infinity (ceiling) to an integer number of steps. */
+    fun ceilToSteps(step: Long): BigInteger = Rationals.CeilToSteps(fraction, BigInteger.valueOf(step))
 
-    fun toBigDecimal(scale: Int): BigDecimal =
-        BigDecimal(numerator).divide(BigDecimal(denominator), scale, RoundingMode.HALF_UP)
+    /** Rounded to [scale] decimal places, halves away from zero. */
+    fun toBigDecimal(scale: Int): BigDecimal {
+        val unscaled = if (scale >= 0) {
+            Rationals.RoundToSteps(fraction, BigInteger.TEN.pow(scale))
+        } else if (isZero) {
+            BigInteger.ZERO
+        } else {
+            val decimalStep = BigInteger.TEN.pow(Math.negateExact(scale))
+            Rationals.RoundRatio(numerator, denominator * decimalStep)
+        }
+        return BigDecimal(unscaled, scale)
+    }
 
     fun toDouble(): Double = toBigDecimal(17).toDouble()
 
-    override fun compareTo(other: Rational): Int =
-        (numerator * other.denominator).compareTo(other.numerator * denominator)
+    override fun compareTo(other: Rational): Int = Rationals.Compare(fraction, other.fraction).toInt()
 
-    override fun equals(other: Any?) =
-        other is Rational && numerator == other.numerator && denominator == other.denominator
+    override fun equals(other: Any?) = other is Rational && fraction == other.fraction
 
     override fun hashCode() = 31 * numerator.hashCode() + denominator.hashCode()
 
     override fun toString() = if (isInteger) "$numerator" else "$numerator/$denominator"
 
     companion object {
-        val ZERO = Rational(BigInteger.ZERO, BigInteger.ONE)
-        val ONE = Rational(BigInteger.ONE, BigInteger.ONE)
+        internal fun fromVerified(fraction: Fraction) = Rational(fraction)
+
+        val ZERO = of(0)
+        val ONE = of(1)
 
         fun of(numerator: BigInteger, denominator: BigInteger = BigInteger.ONE): Rational {
             if (denominator.signum() == 0) throw ArithmeticException("Division by zero")
-            if (numerator.signum() == 0) return ZERO
-            val gcd = numerator.gcd(denominator)
-            var n = numerator / gcd
-            var d = denominator / gcd
-            if (d.signum() < 0) {
-                n = n.negate()
-                d = d.negate()
-            }
-            return Rational(n, d)
+            return Rational(Rationals.Of(numerator, denominator))
         }
 
         fun of(numerator: Long, denominator: Long = 1) =

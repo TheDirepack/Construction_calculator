@@ -1245,8 +1245,15 @@ def composite_neca_page(
             is_wall = True
             wall_normal = (float(site.nx), float(site.ny))
         else:
-            # Free-space placement: NOT touching any wall -> extra vector in the center
-            angle = float(rng.choice([0.0, 90.0, 180.0, 270.0]))
+            # Free-space placement: NOT touching any wall -> extra vector in the center.
+            # Respect catalog allowed_rotations so text-bearing symbols (S3, GFCI, WP,
+            # EXIT) are never rotated 180 degrees upside down.
+            from .label_schema import allowed_rotations
+            dev_key = getattr(glyph, "device_key", None)
+            if not dev_key and getattr(glyph, "family", None) and getattr(glyph, "variant", None):
+                dev_key = f"{glyph.family}.{glyph.variant}"
+            allowed_angles = [float(a) for a in allowed_rotations(dev_key)]
+            angle = float(rng.choice(allowed_angles or [0.0, 90.0, 270.0]))
             alpha = _resize_and_rotate_alpha(glyph.alpha, target_px, angle)
             if symbol_chaos_probability:
                 alpha, chaos_details = distort_symbol_alpha(

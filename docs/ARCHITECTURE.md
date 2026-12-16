@@ -9,10 +9,18 @@ contract for building a tool.
 ```
 :app                 Shell: drawer, navigation, ToolHost, the one Settings screen, file import.
                      ToolRegistry lists every tool.
-:core:measure        Pure Kotlin. Rational (exact fractions), Quantity (number/length/area/volume),
-                     feet-inch parsing, the expression evaluator, formatting, the keypad
-                     input state machine (CalcInput), and Decimals (how every number field parses
-                     and prints plain decimals). The calculator brain, reusable by any tool.
+:core:verified      Dafny. The exact math behind the measurement core: Rationals (fractions,
+                     arithmetic, order, step rounding), Roots, Triangles, Layouts (spacing and
+                     stairs), Expressions and Quantities (the evaluator kernel), Formats (fraction
+                     splitting and metric display) and Measures (unit conversion). Gradle verifies
+                     every proof, then translates to Java. One Java boundary, JavaMath, supplies
+                     StrictMath.sqrt; `dafny audit` lists it as the only trusted declaration.
+:core:measure        Pure Kotlin callers and adapters. Rational (exact fractions), Quantity
+                     (number/length/area/volume), feet-inch parsing, the expression evaluator,
+                     formatting, the keypad input state machine (CalcInput), and Decimals (how
+                     every number field parses and prints plain decimals). The calculator brain,
+                     reusable by any tool. The rules live in :core:verified; classes here check
+                     preconditions, convert types and assemble display text.
 :core:electrical     Pure Kotlin. Electrical rules shared by every electrical tool and the design
                      engine, as math only: Ampacity, corrections, ConductorSizing, ConductorProtection
                      (240.4), ConduitFill (Chapter 9, Note 7), FillDerating, Table 8/9 lookups, motors,
@@ -47,8 +55,9 @@ build-logic/         Convention plugins: cc.jvm.library, cc.android.library, cc.
 ```
 
 Dependencies only point down: features → core:ui → core:data → core:model → core:electrical →
-core:measure. Features never depend on each other. They share data through `ResultValue`s and the
-project, and open each other by id (`ToolIds`) with a `ToolTarget`, never by import.
+core:measure → core:verified. Features never depend on each other. They share data through
+`ResultValue`s and the project, and open each other by id (`ToolIds`) with a `ToolTarget`, never by
+import.
 
 ## How the pieces connect
 
@@ -227,6 +236,26 @@ fun VoltageDropScreen(host: ToolHost) {
   code, text, art or layouts.
 - **Accessibility**: content descriptions on icon buttons, no meaning carried by colour alone,
   48dp touch targets.
+
+## Adding verified code
+
+The measurement core's math is written in Dafny in `core/verified/src/main/dafny`. A module owns one
+area (`Rationals`, `Roots`, `Formats`, `Measures`, …); files include the modules they use.
+
+1. Write the function and say what the answer *means* in its `ensures`: the exact value, the
+   nearest value with its tie rule, the smallest/largest that satisfies the limit, or that pieces
+   add back up to the original. `--resource-limit` bounds the solver, never a wall clock, so a proof
+   gives the same result on every machine.
+2. Replace the Kotlin rule with a thin adapter: check preconditions, convert between Kotlin and
+   generated types, and keep user-facing text, Android, I/O and serialization in Kotlin. Delete the
+   Kotlin implementation in the same commit; never leave two.
+3. Approximations cross one narrow boundary. `JavaMath.dfy` declares the extern with the contract
+   Java actually guarantees (for `sqrt`: nonnegative, zero for zero); its Java body scales the
+   operand so very large and very small values stay in `Double` range. Add all such externs there so
+   `dafny audit` lists exactly the trusted declarations.
+4. `scripts/gw :core:verified:translateDafny` verifies everything before translating, so code that
+   does not prove never compiles. Gradle downloads the pinned Dafny release once and checks its
+   SHA-256. No `assume`, `{:axiom}` outside `JavaMath.dfy`, `--no-verify` or `--allow-warnings`.
 
 ## Building
 

@@ -59,6 +59,7 @@ def test_preview_creates_aligned_pairs_and_count_audit(tmp_path):
 
 def test_real_vector_svg_catalog_through_ssl_preview(tmp_path):
     """Exercise CairoSVG -> NECA bank -> compositor -> preview coverage."""
+    pytest.importorskip("cairosvg")
     bank = tmp_path / "bank"
     bank.mkdir()
     (bank / "duplex.svg").write_text(

@@ -7,7 +7,7 @@ It tests API compatibility, NOT semantic zero-shot detection quality.
 import pytest
 pytest.importorskip("transformers", reason="SAM-only API tests need optional Transformers runtime")
 
-import torch
+torch = pytest.importorskip("torch")
 
 from transformers import Sam3Config
 from transformers.models.sam3.configuration_sam3 import (

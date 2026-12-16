@@ -93,7 +93,8 @@ def plan(data: Path, *, batch: int = 2, epochs: int = 300,
     if lr0 is not None:
         cfg['lr0'] = lr0
     if loss_cfg is not None:
-        cfg['phase2_loss_cfg'] = {k: float(v) for k, v in loss_cfg.items()}
+        cfg['phase2_loss_cfg'] = {k: (v if k == 'cls_normalization' else float(v))
+                        for k, v in loss_cfg.items()}
     if real_eval_every > 0:
         active = real_eval_manifest is not None and real_eval_manifest.is_file()
         cfg['real_eval'] = {
@@ -198,12 +199,16 @@ def build_real_selection_callbacks(*, patience: int) -> dict:
                 # never becomes best.pt, like best_real.pt.
                 if _is_main_rank() and metrics.get('eligible', True) is not False:
                     last, best = Path(trainer.last), Path(trainer.best)
-                    if last.is_file():
+                    # Prefer best_real.pt (which carries real_eval metadata for
+                    # ONNX promotion), falling back to last.pt if absent.
+                    best_real = best.with_name('best_real.pt')
+                    src = best_real if best_real.is_file() else last
+                    if src.is_file():
                         tmp = best.with_name(f'.{best.name}.{os.getpid()}.tmp')
-                        shutil.copyfile(last, tmp)
+                        shutil.copyfile(src, tmp)
                         os.replace(tmp, best)
                     else:
-                        print(f'[RealSelection] WARNING: {last} missing; best.pt not updated', flush=True)
+                        print(f'[RealSelection] WARNING: {src} missing; best.pt not updated', flush=True)
             elif (state['best_score'] is None and metrics.get('eligible') is False
                   and metrics.get('page_pool') == 'real_holdout'
                   and metrics.get('val_test_independent') is True
@@ -292,6 +297,21 @@ def main():
                         help='Focal-style attenuation of non-mined verified far background (0 disables)')
     parser.add_argument('--hard-neg-tile-cap', type=float, default=DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
                         help='per-tile cap on mean hard-negative modulation (<=0 disables)')
+    parser.add_argument('--cls-neg-scale', type=float, default=1.0,
+                        help='Weight of the separately-normalised negative term of the '
+                             'classification loss (1.0 = the historical relative strength; '
+                             'lower means fewer false positives suppressed, higher means more)')
+    parser.add_argument('--cls-norm', choices=('upstream', 'balanced'), default='upstream',
+                        help='Classification-loss normalisation: upstream divides the BCE sum '
+                             'by the head positive count; balanced normalises positive and '
+                             'negative terms over their own supports (measured worse on this '
+                             'dataset, opt-in)')
+    parser.add_argument('--shape-prior-weight', type=float,
+                        default=DEFAULT_PHASE2_LOSS_CFG['shape_prior_weight'],
+                        help='Weight of the shape-prior term: penalises each assigned-positive '
+                             'box whose aspect is far from its device class ideal (rotation '
+                             'independent, so a 2x4 either way round is on-shape). Needs the '
+                             'ideal table in BPS_SHAPE_PRIORS; 0.0 (default) is inert.')
     parser.add_argument('--run', action='store_true', help='Explicitly start training on your machine')
     args = parser.parse_args()
     loss_cfg = {
@@ -309,6 +329,9 @@ def main():
         'hard_neg_base_weight': args.hard_neg_base_weight,
         'hard_neg_tile_cap': args.hard_neg_tile_cap,
         'easy_neg_gamma': args.easy_neg_gamma,
+        'cls_neg_scale': args.cls_neg_scale,
+        'cls_normalization': args.cls_norm,
+        'shape_prior_weight': args.shape_prior_weight,
     }
     eval_manifest = args.real_eval_manifest
     if eval_manifest is None and args.real_eval_every > 0:
@@ -341,6 +364,8 @@ def main():
             for v in supervision['samples'].values())
     if not math.isfinite(args.easy_neg_gamma) or args.easy_neg_gamma < 0:
         parser.error('--easy-neg-gamma must be finite and nonnegative')
+    if not math.isfinite(args.shape_prior_weight) or args.shape_prior_weight < 0:
+        parser.error('--shape-prior-weight must be finite and nonnegative')
     if args.easy_neg_gamma > 0 and (not uses_role_aware_loss(supervision) or args.hard_neg_mining <= .5):
         parser.error('--easy-neg-gamma requires role-aware hard-negative mining')
     print(json.dumps(config, indent=2))

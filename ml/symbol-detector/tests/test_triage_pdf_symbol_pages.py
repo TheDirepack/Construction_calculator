@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import pytest
-import fitz
+fitz = pytest.importorskip("fitz")
+pytest.importorskip("PIL")
 from PIL import Image, ImageDraw
 from io import BytesIO
 from scripts_triage_pdf_symbol_pages import scan_pdfs, triage_pdf, write_json_atomic

@@ -305,3 +305,38 @@ def test_real_negative_gate_rejects_synthetic_and_partial_tiles(tmp_path):
     data["sample_roles"]["real"] = "real_blank"
     sidecar.write_text(json.dumps(data))
     assert audit_training_negatives(yaml)["ready"]
+
+
+def test_holdout_eval_is_explicit_and_checks_the_held_out_pages(tmp_path):
+    """PHASE2_HOLDOUT_EVAL: synthetic val/test pass only when asked for, and the
+    held-out pages must then be reviewed, hold symbols and never train."""
+    def _synthetic(name: str) -> str:
+        path = _page(tmp_path / f"{name}.json", name)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "source_type": "synthetic_composite"}))
+        return str(path)
+
+    train = str(_page(tmp_path / "train.json", "drawing"))
+    held = {name: str(_page(tmp_path / f"held_{name}.json", "drawing")) for name in ("selection", "test")}
+    manifest = {
+        "class_ids": {"receptacle": 0},
+        "splits": {"train": [train], "val": [_synthetic("walls-a")], "test": [_synthetic("walls-b")]},
+        "real_holdout": [{"annotation": ref, "eval_set": name} for name, ref in held.items()],
+    }
+    mf = tmp_path / "source_manifest.json"
+
+    def audit(**changes):
+        mf.write_text(json.dumps({**manifest, **changes}))
+        return audit_prepared_evaluation(mf, holdout_eval=True)
+
+    result = audit()
+    assert result["ready"], result["problems"]
+    assert result["splits"]["holdout_test"]["real_verified_positives"] == 1
+    assert not audit_prepared_evaluation(mf)["ready"]          # the default stays strict
+
+    assert any("holdout_test: zero reviewed" in p
+               for p in audit(real_holdout=manifest["real_holdout"][:1])["problems"])
+    assert any("also trained on" in p for p in audit(
+        splits={**manifest["splits"], "train": [train, held["test"]]})["problems"])
+    assert not audit(val_test_independent=False)["ready"]
+    _page(tmp_path / "held_test.json", "drawing", verified=False)
+    assert any("holdout_test: evaluation lacks human completeness" in p for p in audit()["problems"])

@@ -6,6 +6,7 @@ functions/classes inserted on model instances cannot be pickled reliably.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import math
 
@@ -18,6 +19,7 @@ from ultralytics.nn.tasks import DetectionModel
 from ultralytics.utils.loss import E2ELoss, v8DetectionLoss
 from ultralytics.utils.tal import make_anchors
 
+from . import shape_priors as _shape_priors
 from .partial_supervision import DEFAULT_PHASE2_LOSS_CFG
 
 ROLE_PARTIAL = 0
@@ -31,6 +33,67 @@ ROLE_NAME_TO_ID = {
     'real_complete': ROLE_REAL_COMPLETE,
     'real_blank': ROLE_REAL_BLANK,
 }
+
+# Ultralytics version whose v8DetectionLoss normalisation this module overrides.
+PINNED_ULTRALYTICS = '8.4.216'
+
+_SHAPE_PRIORS_ENV = 'BPS_SHAPE_PRIORS'
+_env_priors_cache: dict | None = None
+_env_priors_loaded = False
+
+
+def _env_shape_priors() -> dict | None:
+    """Shape priors from $BPS_SHAPE_PRIORS, loaded once (set ``BPS_SHAPE_PRIORS``
+    to a priors JSON, as written by scripts_build_shape_priors.py, so training
+    knows each device class's ideal width/height ratio)."""
+    global _env_priors_cache, _env_priors_loaded
+    if not _env_priors_loaded:
+        _env_priors_loaded = True
+        path = os.environ.get(_SHAPE_PRIORS_ENV)
+        if path and Path(path).is_file():
+            try:
+                _env_priors_cache = _shape_priors.load_priors(path)
+            except (OSError, ValueError):
+                _env_priors_cache = None
+    return _env_priors_cache
+
+
+def shape_prior_ideals(names, nc: int, priors: dict | None) -> list[float]:
+    """Per-class ideal width/height ratios; 0.0 where no trusted ideal exists.
+
+    ``priors`` must come from a configured source (the ``shape_priors``
+    argument, or ``$BPS_SHAPE_PRIORS`` as loaded by ``_env_shape_priors``).
+    With no priors configured no class has a trusted ideal and the table is
+    all zeros, which keeps the shape-prior term inert instead of silently
+    falling back to a different default set. ``names`` maps class id to the
+    training class name (``family.variant``); a 0.0 entry is never penalised,
+    so classes without an ideal - and models without a names map - contribute
+    exactly zero to the term.
+    """
+    if not priors:
+        return [0.0] * nc
+    table = []
+    for index in range(nc):
+        name = names.get(index) if isinstance(names, dict) else None
+        ideal = _shape_priors.ideal_aspect(name, priors) if name else None
+        table.append(float(ideal) if ideal is not None and ideal > 0
+                     and math.isfinite(ideal) else 0.0)
+    return table
+
+
+def _upstream_normalization() -> bool:
+    """True when the installed Ultralytics is not the pinned version.
+
+    The normalisation override below mirrors v8DetectionLoss 8.4.216 line by
+    line apart from the classification term. On any other version the safest
+    behaviour is the stock one, so a version bump degrades to upstream instead
+    of silently mis-normalising.
+    """
+    try:
+        import ultralytics
+    except Exception:  # pragma: no cover - ultralytics is a hard dependency
+        return True
+    return ultralytics.__version__ != PINNED_ULTRALYTICS
 
 
 def hard_negative_mask(logits: torch.Tensor, eligible: torch.Tensor, topk: int) -> torch.Tensor:
@@ -71,6 +134,8 @@ class PositiveAwareBCE(nn.Module):
         hard_neg_base_weight: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_base_weight'],
         hard_neg_tile_cap: float = DEFAULT_PHASE2_LOSS_CFG['hard_neg_tile_cap'],
         easy_neg_gamma: float = DEFAULT_PHASE2_LOSS_CFG['easy_neg_gamma'],
+        cls_neg_scale: float = DEFAULT_PHASE2_LOSS_CFG['cls_neg_scale'],
+        cls_normalization: str = DEFAULT_PHASE2_LOSS_CFG['cls_normalization'],
     ):
         super().__init__()
         self.real_blank_neg_weight = float(real_blank_neg_weight)
@@ -87,6 +152,12 @@ class PositiveAwareBCE(nn.Module):
         self.hard_neg_base_weight = float(hard_neg_base_weight)
         self.hard_neg_tile_cap = float(hard_neg_tile_cap)
         self.easy_neg_gamma = float(easy_neg_gamma)
+        # Weight of the (separately normalised) negative term of the
+        # classification loss; 1.0 keeps the historical relative strength.
+        self.cls_neg_scale = float(cls_neg_scale)
+        self.cls_normalization = str(cls_normalization)
+        if self.cls_normalization not in ('upstream', 'balanced'):
+            raise ValueError("cls_normalization must be 'upstream' or 'balanced'")
         self.positive_class_weights = None
         if not math.isfinite(self.easy_neg_gamma) or self.easy_neg_gamma < 0:
             raise ValueError('easy_neg_gamma must be finite and nonnegative')
@@ -96,7 +167,13 @@ class PositiveAwareBCE(nn.Module):
             raise ValueError('hard_neg_base_weight must be >= 0')
         self.verified_class_mask = None
         self.sample_role = None
+        # Per-sample trust weight (1.0 = human-verified data, lower for
+        # model-contributed pages), threaded from the supervision sidecar.
+        self.sample_weight = None
         self.near_gt_mask = None
+        # Trainable-entry mask of the last forward pass, published for the
+        # head-balanced classification normalisation in PartialDetectionLoss.
+        self.last_allowed_mask = None
 
     def forward(self, logits: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         coverage = self.verified_class_mask
@@ -117,6 +194,12 @@ class PositiveAwareBCE(nn.Module):
 
         role = self.sample_role
         if role is None:
+            # Validation (and any unroled caller) has no role weighting. Drop
+            # the mask with it: leaving the previous training call's mask in
+            # place would make PartialDetectionLoss normalise the *validation*
+            # loss over the training allowed set, which is a different set of
+            # entries and produces a meaningless metric.
+            self.last_allowed_mask = None
             return base_loss * weights
         if role.ndim != 1 or role.shape[0] != logits.shape[0]:
             raise ValueError('phase-two sample_role mismatches batch size')
@@ -125,6 +208,7 @@ class PositiveAwareBCE(nn.Module):
         p_det = torch.sigmoid(logits.detach()).to(dtype=logits.dtype)
         fp_factor = 1.0 + self.fp_boost * p_det
         half_fp_factor = 1.0 + 0.5 * self.fp_boost * p_det
+        self.last_allowed_mask = weights > 0
 
         near_mask = self.near_gt_mask
         if near_mask is not None:
@@ -179,6 +263,12 @@ class PositiveAwareBCE(nn.Module):
             # and wrong-class penalties unchanged, boost only assigned positives.
             class_weights = self.positive_class_weights.to(device=weights.device, dtype=weights.dtype)
             weights = torch.where(pos_mask, weights * class_weights, weights)
+        sample_weight = self.sample_weight
+        if sample_weight is not None:
+            if sample_weight.ndim != 1 or sample_weight.shape[0] != logits.shape[0]:
+                raise ValueError('phase-two sample_weight mismatches batch size')
+            weights = weights * sample_weight.to(
+                device=weights.device, dtype=weights.dtype)[:, None, None]
         return base_loss * weights
 
     def _apply_hard_negatives(self, logits, weights, role, neg_allowed, near_anchor,
@@ -243,19 +333,227 @@ def near_gt_anchors(anchor_xy: torch.Tensor, boxes: torch.Tensor, *, chunk_size:
 
 
 class PartialDetectionLoss(v8DetectionLoss):
-    """One branch of YOLO26's detection loss with verified negative masking."""
+    """One branch of YOLO26's detection loss with verified negative masking.
 
-    def __init__(self, model, tal_topk=10, tal_topk2=None):
+    ``shape_priors`` optionally supplies the shape-prior ideal table (class
+    name -> ideal width/height); it defaults to the ``$BPS_SHAPE_PRIORS``
+    file, and with no priors configured the shape-prior term is inert.
+    """
+
+    def __init__(self, model, tal_topk=10, tal_topk2=None, shape_priors: dict | None = None):
         super().__init__(model, tal_topk=tal_topk, tal_topk2=tal_topk2)
         raw_cfg = getattr(model, 'phase2_loss_cfg', None) or {}
-        loss_kwargs = {k: float(raw_cfg[k]) for k in DEFAULT_PHASE2_LOSS_CFG if k in raw_cfg}
+        loss_kwargs = {
+            k: (raw_cfg[k] if k == 'cls_normalization' else float(raw_cfg[k]))
+            for k in DEFAULT_PHASE2_LOSS_CFG if k in raw_cfg
+        }
+        # The shape-prior weight belongs to the box term, not the
+        # classification module: keep it out of PositiveAwareBCE's kwargs.
+        self.shape_prior_weight = float(loss_kwargs.pop(
+            'shape_prior_weight', DEFAULT_PHASE2_LOSS_CFG['shape_prior_weight']))
+        if not math.isfinite(self.shape_prior_weight) or self.shape_prior_weight < 0:
+            raise ValueError('shape_prior_weight must be finite and nonnegative')
         self.bce = PositiveAwareBCE(**loss_kwargs)
+        self.cls_neg_scale = self.bce.cls_neg_scale
+        # Ideal aspect per class index, resolved once: explicit priors (tests)
+        # or $BPS_SHAPE_PRIORS. Empty when the weight is 0 or no priors are
+        # configured, so the term is never even evaluated.
+        self.shape_prior_ideals = (
+            shape_prior_ideals(getattr(model, 'names', None), self.nc,
+                               shape_priors if shape_priors is not None else _env_shape_priors())
+            if self.shape_prior_weight > 0 else [])
         if self.class_weights is not None:
             # Reuse Ultralytics' train-label counts and normalized inverse
             # frequency weights. A bounded boost avoids suppressing common
             # classes or extreme changes in the gradient for very rare ones.
             self.bce.positive_class_weights = self.class_weights.detach().clamp(1.0, 3.0)
             self.class_weights = None
+
+    def _classification_loss(self, bce_loss: torch.Tensor, target_scores: torch.Tensor,
+                             target_scores_sum: torch.Tensor) -> torch.Tensor:
+        """Head-balanced, batch-composition-stable classification loss.
+
+        Ultralytics normalises the whole (already weighted) BCE sum by the
+        head's positive count: ``bce.sum() / max(target_scores.sum(), 1)``.
+        Two consequences this project cannot accept:
+
+        * **Head imbalance.** ``one2one`` assigns a single positive per ground
+          truth where ``one2many`` assigns up to ``tal_topk`` (10), so its
+          denominator is ~8-10x smaller while its numerator - the weighted mass
+          over every anchor and all 176 classes - is the same size. Every
+          negative gradient on the head that is actually deployed is therefore
+          amplified ~8-10x, and ProgLoss shifts the training weight onto
+          exactly that head over the run (o2m 0.8 -> 0.1, o2o 0.2 -> 0.9).
+        * **Batch-composition dependence.** A microbatch with no positives
+          floors the denominator at 1, so the full weighted negative mass
+          becomes the loss. Identical blank tiles then produce 10-100x larger
+          gradients in a 0-positive microbatch than in one that happens to
+          contain a symbol, which is what made an untested recipe diverge
+          (box head to 1e12 px, classifier saturated at 1.0).
+
+        Normalising the positive and negative terms over their own supports
+        makes both heads, both batch compositions and all four sample roles
+        comparable, and ``cls_neg_scale`` keeps the old relative negative
+        strength an explicit knob instead of an accident of head assignment.
+        """
+        if (self.bce.cls_normalization != 'balanced'
+                or _upstream_normalization()
+                or getattr(self.bce, 'last_allowed_mask', None) is None):
+            return bce_loss.sum() / target_scores_sum
+        pos = target_scores > 0
+        allowed = self.bce.last_allowed_mask.to(device=bce_loss.device)
+        neg = (~pos) & allowed
+        pos_loss = (bce_loss * pos.to(bce_loss.dtype)).sum() / pos.sum().clamp(min=1)
+        neg_loss = (bce_loss * neg.to(bce_loss.dtype)).sum() / neg.sum().clamp(min=1)
+        return pos_loss + self.cls_neg_scale * neg_loss
+
+    def _shape_prior_loss(self, batch, pred_bboxes, target_scores, fg_mask,
+                          gt_labels, target_gt_idx, target_scores_sum):
+        """Soft shape prior: reward assigned positives for holding their class
+        ideal aspect (a 2x2 troffer square, a 2x4 twice as long, ...).
+
+        For every foreground anchor the matched ground truth's class gives an
+        ideal width/height ratio ``r``; with the predicted box aspect
+        ``a = w / h`` the anchor adds
+
+            weight * (log(a' / r'))^2 * assignment_score
+
+        where both aspects are rotation-normalised first, in log space:
+
+            a' = max(a, 1 / a),   r' = max(r, 1 / r)
+
+        A 2x4 light is 2:1 however it is drawn on the sheet, so a box and its
+        90-degree rotation are the same shape and must cost the same: 0.5:1 on
+        a 2.0 ideal costs exactly zero, like 2:1, while a square box on the
+        same class is penalised. The sum is divided by
+        ``target_scores_sum`` - the same normalisation the CIoU box term uses -
+        so the penalty is batch-composition stable. Everything is computed on
+        ``pred_bboxes`` inside the autograd graph, so the gradient flows into
+        the box head. The term is exactly zero (never NaN) where a class has
+        no trusted ideal, where a predicted box is degenerate (w <= 0 or
+        h <= 0), and on every non-positive anchor. It joins ``loss[0]`` before
+        the box gain, so ``hyp.box`` scales it exactly like the IoU term.
+        Returns ``None`` when nothing would contribute, leaving the box loss
+        tensor untouched.
+        """
+        if (self.shape_prior_weight <= 0
+                or not any(self.shape_prior_ideals)
+                # Validation and unroled callers (no sample_role) keep the
+                # plain loss; the term is a training-time prior only.
+                or batch.get('sample_role') is None
+                or not torch.is_grad_enabled()):
+            return None
+        fg_b, fg_a = fg_mask.nonzero(as_tuple=True)
+        if fg_b.numel() == 0:
+            return None
+        gt = target_gt_idx[fg_b, fg_a].long()
+        cls = gt_labels[fg_b, gt, 0].long()
+        box = pred_bboxes[fg_b, fg_a]
+        w = (box[..., 2] - box[..., 0]).float()
+        h = (box[..., 3] - box[..., 1]).float()
+        ideals = torch.as_tensor(self.shape_prior_ideals, device=w.device,
+                                 dtype=torch.float32)[cls]
+        valid = (ideals > 0) & (w > 0) & (h > 0)
+        if not bool(valid.any()):
+            return None
+        # Substitute neutral values off the valid set so a missing ideal or a
+        # degenerate box contributes exactly zero and cannot produce NaN.
+        one = torch.ones_like(w)
+        safe_w = torch.where(valid, w, one)
+        safe_h = torch.where(valid, h, one)
+        safe_r = torch.where(valid, ideals, one)
+        # Rotation normalisation, in log space: max(a, 1/a) is exp(|log a|),
+        # so fold log-aspect and log-ideal with an absolute value. A plain
+        # torch.maximum / torch.abs is zero-gradient at the exactly-square
+        # cusp, where the box would then receive no push at all; the fold
+        # below keeps that cusp's branch gradient (the wider of the two
+        # equivalent rotations) so a square box on a 2x4 class is corrected.
+        log_aspect = torch.log(safe_w / safe_h)
+        folded_aspect = torch.where(log_aspect >= 0, log_aspect, -log_aspect)
+        folded_ideal = torch.abs(torch.log(safe_r))
+        dev = folded_aspect - folded_ideal
+        penalty = torch.where(valid, dev * dev, torch.zeros_like(dev))
+        anchor_score = target_scores[fg_b, fg_a].sum(-1).to(penalty.dtype)
+        return self.shape_prior_weight * (penalty * anchor_score).sum() / target_scores_sum
+
+    def get_assigned_targets_and_loss(self, preds, batch, **assign_kwargs):
+        """v8DetectionLoss.get_assigned_targets_and_loss (ultralytics 8.4.216)
+        with the balanced classification normalisation above and the
+        opt-in shape prior below.
+
+        ``loss[1]`` is the only always-changed term (see
+        ``_classification_loss``); ``loss[0]`` gains the shape-prior term only
+        when the knob and the priors configure it, and stays bit-identical
+        otherwise (see ``_shape_prior_loss``).
+        """
+        loss = torch.zeros(3, device=self.device)  # box, cls, dfl
+        pred_distri, pred_scores = (
+            preds["boxes"].permute(0, 2, 1).contiguous(),
+            preds["scores"].permute(0, 2, 1).contiguous(),
+        )
+        anchor_points, stride_tensor = make_anchors(preds["feats"], self.stride, 0.5)
+
+        dtype = pred_scores.dtype
+        batch_size = pred_scores.shape[0]
+        imgsz = torch.tensor(preds["feats"][0].shape[2:], device=self.device, dtype=dtype) * self.stride[0]
+
+        # Targets
+        targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1)
+        targets = self.preprocess(targets.to(self.device), batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
+        gt_labels, gt_bboxes = targets.split((1, 4), 2)  # cls, xyxy
+        mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+
+        # Pboxes
+        pred_bboxes = self.bbox_decode(anchor_points, pred_distri)  # xyxy, (b, h*w, 4)
+
+        _, target_bboxes, target_scores, fg_mask, target_gt_idx = self.assigner(
+            pred_scores.detach().sigmoid(),
+            (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
+            anchor_points * stride_tensor,
+            gt_labels,
+            gt_bboxes,
+            mask_gt,
+            **assign_kwargs,
+        )
+
+        target_scores_sum = target_scores.sum().clamp_(min=1)  # on the device: no host sync
+
+        # Cls loss with optional class weighting
+        bce_loss = self.bce(pred_scores, target_scores.to(dtype))  # (bs, num_anchors, nc)
+        if self.class_weights is not None:
+            bce_loss *= self.class_weights
+        loss[1] = self._classification_loss(bce_loss, target_scores.to(dtype), target_scores_sum)
+
+        # Bbox loss: zero on an empty foreground, and pred_distri stays in the graph either way
+        loss[0], loss[2] = self.bbox_loss(
+            pred_distri,
+            pred_bboxes,
+            anchor_points,
+            target_bboxes / stride_tensor,
+            target_scores,
+            target_scores_sum,
+            fg_mask,
+            imgsz,
+            stride_tensor,
+        )
+
+        # Shape prior: reward positives whose predicted box keeps the class's
+        # ideal aspect. Opt-in, inert by default, and zero for classes with
+        # no trusted ideal (see _shape_prior_loss).
+        shape_prior = self._shape_prior_loss(
+            batch, pred_bboxes, target_scores, fg_mask, gt_labels, target_gt_idx,
+            target_scores_sum)
+        if shape_prior is not None:
+            loss[0] = loss[0] + shape_prior
+
+        loss[0] *= self.hyp.box  # box gain
+        loss[1] *= self.hyp.cls  # cls gain
+        loss[2] *= self.hyp.dfl  # dfl gain
+        return (
+            (fg_mask, target_gt_idx, target_bboxes, anchor_points, stride_tensor),
+            loss,
+            dict(zip(self.loss_names, loss.detach())),
+        )  # loss(box, cls, dfl)
 
     def _compute_near_gt_mask(self, preds: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> torch.Tensor:
         pred_scores = preds['scores']
@@ -296,12 +594,19 @@ class PartialDetectionLoss(v8DetectionLoss):
         else:
             self.bce.sample_role = None
             self.bce.near_gt_mask = None
+        weight = batch.get('sample_weight')
+        if isinstance(weight, torch.Tensor):
+            self.bce.sample_weight = weight.to(device=self.device, dtype=torch.float32)
+        else:
+            self.bce.sample_weight = None
         try:
             return super().loss(preds, batch)
         finally:
             self.bce.verified_class_mask = None
             self.bce.sample_role = None
+            self.bce.sample_weight = None
             self.bce.near_gt_mask = None
+            self.bce.last_allowed_mask = None
 
 
 class PartialDetectionModel(DetectionModel):
@@ -335,11 +640,13 @@ class PartialYOLODataset(YOLODataset):
         coverage: dict[str, list[int]],
         num_classes: int,
         sample_roles: dict[str, str] | None = None,
+        sample_weights: dict[str, float] | None = None,
         **kwargs,
     ):
         self.verified_coverage = coverage
         self.supervised_classes = num_classes
         self.sample_roles = sample_roles
+        self.sample_weights = sample_weights
         super().__init__(*args, **kwargs)
         missing = [file for file in self.im_files if Path(file).stem not in coverage]
         if missing:
@@ -361,14 +668,19 @@ class PartialYOLODataset(YOLODataset):
         else:
             role_id = ROLE_PARTIAL if len(verified_ids) < self.supervised_classes else ROLE_SYNTHETIC_COMPLETE
         sample['sample_role'] = torch.tensor(role_id, dtype=torch.long)
+        weight = 1.0 if self.sample_weights is None else float(
+            self.sample_weights.get(image_name, 1.0))
+        sample['sample_weight'] = torch.tensor(weight, dtype=torch.float32)
         return sample
 
     @staticmethod
     def collate_fn(batch):
         masks = torch.stack([sample.pop('verified_class_mask') for sample in batch])
         roles = [sample.pop('sample_role') for sample in batch] if all('sample_role' in s for s in batch) else None
+        weights = torch.stack([sample.pop('sample_weight') for sample in batch])
         data = YOLODataset.collate_fn(batch)
         data['verified_class_mask'] = masks
         if roles is not None:
             data['sample_role'] = torch.stack(roles)
+        data['sample_weight'] = weights
         return data

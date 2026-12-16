@@ -122,7 +122,7 @@ from typing import Any
 
 import numpy as np
 
-from blueprint_symbols.label_schema import SAME_PAGE_MAX_BITS, PageFingerprints, page_fingerprint
+from blueprint_symbols.label_schema import SAME_PAGE_MAX_BITS, page_fingerprint
 
 CACHE_FORMAT_VERSION = 4          # bump when the render/fingerprint recipe changes
 INDEX_FILENAME = "duplicate_page_skip_index.json"
@@ -453,6 +453,102 @@ def _render_task(args: tuple[str, int]) -> dict:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+class _SeenPages:
+    """The kept fingerprints with candidate matching.
+
+    label_schema.PageFingerprints matches one candidate within
+    SAME_PAGE_MAX_BITS; clustering needs every kept page within an explicit
+    threshold (ordered by distance) plus the same-page-number preference, so
+    the pass keeps its own small index instead of forking the core module.
+
+    Fingerprints are stored packed (512 bytes per page) and distances are
+    computed in chunks: a 35k-page corpus must not materialize a
+    35k x 4096 bool temporary per page (that is what OOM-killed the first
+    full-corpus run).
+    """
+
+    CHUNK = 2048
+
+    def __init__(self) -> None:
+        import numpy as np
+
+        self._np = np
+        self._packed = np.zeros((0, 512), dtype=np.uint8)
+        self._names: list[str] = []
+
+    @staticmethod
+    def _unpack(fingerprint: str):
+        import numpy as np
+
+        return np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8)).astype(bool)
+
+    def _packed_bits(self) -> np.ndarray:
+        return self._packed if self._packed.shape[0] else self._np.zeros((0, 512), np.uint8)
+
+    def matches_within(self, fingerprint: str, *, threshold: int | None = None):
+        threshold = SAME_PAGE_MAX_BITS if threshold is None else int(threshold)
+        bits = self._unpack(fingerprint)
+        if not self._names:
+            return []
+        np = self._np
+        found: list[tuple[str, int]] = []
+        for start in range(0, len(self._names), self.CHUNK):
+            chunk = self._packed_bits()[start:start + self.CHUNK]
+            distance = np.unpackbits(chunk, axis=1).astype(bool)
+            gap = (distance != bits).sum(axis=1)
+            for local in np.flatnonzero(gap <= threshold):
+                found.append((self._names[start + int(local)], int(gap[local])))
+        found.sort(key=lambda item: item[1])
+        return found
+
+    def add(self, fingerprint: str) -> None:
+        import numpy as np
+
+        self._packed = np.vstack([self._packed,
+                                  np.packbits(self._unpack(fingerprint))[None]])
+        self._names.append("")
+
+    def name_last(self, key: str) -> None:
+        self._names[-1] = key
+
+CACHE_FORMAT_VERSION = 4          # bump when the render/fingerprint recipe changes
+INDEX_FILENAME = "duplicate_page_skip_index.json"
+LONG_SIDE_PX = 64                 # normalized render: longest page side in pixels
+# Text gate: an estimated word-set Jaccard at or above this (with at least
+# MIN_TEXT_WORDS distinct words on both sides) accepts a fingerprint match.
+# 0.9 is the documented near-copy default for text deduplication
+# (https://getinterlock.ai/docs/data-management/dataset-deduplication); pages
+# with less text than that carry too little evidence and are matched on the
+# image hash alone.
+TEXT_JACCARD_MIN = 0.9
+TEXT_MIN_WORDS = 8
+# Bottom-k one-permutation MinHash over the page's distinct words: a compact
+# text signature (the KB near-duplicate study found text hashing alone
+# perfect on text-rich documents; MinHash is its standard estimator).
+TEXT_MINHASH_K = 96
+# Default near-duplicate threshold for this pass, measured with page_fingerprint
+# (4096 bits) on this corpus and on controlled re-render probes:
+#   * true duplicates in two real smoke batches (WisDOT/CDOT/ODOT standard
+#     sheets re-bound into other contracts, canadabuys/usac re-issued
+#     documents): 0-93 bits, median 7;
+#   * a rescan of an already-rasterized sheet at other JPEG quality and page
+#     size (the corpus' rescan pattern): 3-8 bits;
+#   * a vector sheet re-issued as a JPEG raster (letter-reduced re-issues):
+#     ~161-180 bits, whatever the quality or page size — the vector-vs-raster
+#     render difference, not the rescale, dominates;
+#   * DISTINCT text-poor (scanned) pages: closest pair measured 196 bits;
+#   * distinct text-rich pages can sit at 7-15 bits (a shared template) and are
+#     separated by the text gate, not by this threshold.
+# 128 keeps ~37% headroom over the observed true duplicates and stays ~35%
+# below the measured distinct-sheet floor. Use --threshold 192 to also catch
+# the vector->raster re-issue band, or SAME_PAGE_MAX_BITS (64) for strict
+# matching; the threshold is the pass' precision/recall knob.
+DEFAULT_MAX_DISTANCE = 128
+
+
+# --------------------------------------------------------------------------- data root
+
+
 class ClusterState:
     """Streaming keep-first near-duplicate state: add one PDF's page rows at a
     time and duplicates are emitted immediately. No page list is ever held for
@@ -461,7 +557,7 @@ class ClusterState:
     def __init__(self, *, threshold: int):
         self.threshold = threshold
         self.exact: dict[str, str] = {}          # render SHA -> kept page key
-        self.seen = PageFingerprints()
+        self.seen = _SeenPages()
         self.kept_meta: dict[str, dict] = {}
         self.rows: dict[str, dict] = {}
 

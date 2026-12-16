@@ -190,7 +190,12 @@ def test_model_that_finds_nothing_is_never_eligible() -> None:
 def test_margin_unreachable_is_tier_one_and_scores_below_any_margin_checkpoint() -> None:
     recs = _records([0.9] * 4, [[_det(REC, 0.97)]])
     ch = rpe.choose_operating_point(recs, margin=0.05)
-    assert ch["tier"] == 1 and ch["eligible"] and not ch["margin_ok"]
+    # Tier 1 no cutoff clears the blank maximum; margin_ok is false and the
+    # *scored* eligibility (what selection and export read) refuses it.
+    assert ch["tier"] == 1 and not ch["margin_ok"]
+    calibrated = rpe.per_class_cutoffs(recs)
+    score, _, score_tier = rpe.checkpoint_selection_score(ch, calibrated)
+    assert score_tier < 2, "an unreachable blank margin must not score tier 2"
     assert -1.0 <= ch["real_score"] < 0.0
     good = rpe.choose_operating_point(_records([0.9] + [None] * 9, [[]]), margin=0.05)
     assert good["tier"] == 2 and good["real_score"] > ch["real_score"]
