@@ -177,6 +177,7 @@ def test_fp_first_score_prefers_fewer_false_detections_and_penalizes_blank_fps()
 
 
 def test_verified_blank_backgrounds_exclude_holdout_and_eval_and_produce_complete_train(tmp_path: Path) -> None:
+    fitz = pytest.importorskip("fitz")
     from annotator import label_store
     from blueprint_symbols.composite_supervision import composite_supervision
     from scripts_composite_neca_svg import verified_blank_training_backgrounds
@@ -190,8 +191,6 @@ def test_verified_blank_backgrounds_exclude_holdout_and_eval_and_produce_complet
     (ev / "devices").mkdir()
 
     # Create a real multi-page dummy PDF (6 pages) in 1_blueprints -> 1 blank held out, 4 train blanks, 1 complete.
-    import fitz
-
     train_pdf = bp / "train_doc.pdf"
     doc = fitz.open()
     for i in range(6):

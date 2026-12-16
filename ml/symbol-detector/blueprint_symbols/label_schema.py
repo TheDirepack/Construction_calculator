@@ -584,17 +584,26 @@ class PageFingerprints:
         self._bits = np.zeros((0, 4096), dtype=bool)
         self._names: list[str] = []
 
-    def match(self, fingerprint: str) -> str | None:
+    def _find(self, fingerprint: str):
         np = self._np
         bits = np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8)).astype(bool)
         if len(self._names):
             distance = (self._bits != bits).sum(axis=1)
             best = int(distance.argmin())
             if distance[best] <= SAME_PAGE_MAX_BITS:
-                return self._names[best]
-        self._bits = np.vstack([self._bits, bits[None]])
-        self._names.append("")
-        return None
+                return bits, self._names[best]
+        return bits, None
+
+    def match(self, fingerprint: str) -> str | None:
+        bits, name = self._find(fingerprint)
+        if name is None:
+            self._bits = self._np.vstack([self._bits, bits[None]])
+            self._names.append("")
+        return name
+
+    def contains(self, fingerprint: str) -> bool:
+        """``match`` without remembering a new page."""
+        return self._find(fingerprint)[1] is not None
 
     def name_last(self, name: str) -> None:
         self._names[-1] = name

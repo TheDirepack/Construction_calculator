@@ -22,7 +22,7 @@ except ImportError:
 from .multiscale import ScaleTile, sample_tile
 from .augmentation import photometric
 from .degradation import degrade, choose_profile
-from .dataset_manifest import trusted_training_instance
+from .dataset_manifest import MODEL_REVIEW, training_target, trusted_training_instance
 from .inkling_training import SOURCE_TYPE as INKLING_PSEUDO_SOURCE, supported_pseudo_instance
 from .label_schema import load_training_page
 
@@ -39,6 +39,15 @@ class RasterRecord:
     source_type: str = 'unknown'
     verified_no_symbols: bool = False
     weak_supervision: bool = False
+
+    @property
+    def model_review_only(self) -> bool:
+        """True when this page's learnable targets are only vision-model boxes
+        (``drive_model_review``) with no human-verified label among them: such
+        pages train at a lower trust weight than manually labelled data."""
+        if MODEL_REVIEW not in self.source_type:
+            return False
+        return not any(trusted_training_instance(inst) for inst in self.instances)
 
 
 def read_records(annotation_paths: list[str | Path], *, classes: dict[str, int] | None = None,
@@ -77,7 +86,7 @@ def read_records(annotation_paths: list[str | Path], *, classes: dict[str, int] 
 def _training_target(record: RasterRecord, instance: dict) -> bool:
     if record.weak_supervision:
         return supported_pseudo_instance(instance)
-    return trusted_training_instance(instance)
+    return training_target(instance)
 
 
 def group_split(records: list[RasterRecord], *, val_fraction: float = .15) -> tuple[list[RasterRecord],list[RasterRecord]]:
@@ -246,6 +255,7 @@ class RasterTileDataset(Dataset):
               'verified_page_negative':rec.verified_no_symbols,
               'exhaustive_families':sorted(rec.exhaustive_families),
               'source_type':rec.source_type,
+              'model_review_only':rec.model_review_only,
               'image_path':str(rec.image), 'target_symbol_pixels':target_px,
               'damage':damage_info}
         return np.ascontiguousarray(rgb),targets,info

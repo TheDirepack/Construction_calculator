@@ -532,6 +532,7 @@ class BlueprintSSLDataset(Dataset):
         deterministic_eval: bool = False,
         crop_reuse_views: int = 4,
         crop_bank_size: int = 32,
+        batch_interleave: int = 1,
         fresh_crop_probability: float = 0.20,
         neca_dir: str | Path | None = None,
         max_symbols: int = 16,
@@ -553,6 +554,7 @@ class BlueprintSSLDataset(Dataset):
         extra_glyphs: list | None = None,
         library_symbol_share: float = 0.5,
         page_hash_cache: str | Path | None = None,
+        claim_page_ownership: bool = True,
     ) -> None:
         super().__init__()
         self.size = int(size)
@@ -564,6 +566,13 @@ class BlueprintSSLDataset(Dataset):
         self.items_per_epoch = int(items_per_epoch)
         self.seed = int(seed)
         self.epoch = 0
+        # Shared integer so set_epoch(e) in the main process propagates to
+        # persistent_workers=True DataLoader workers on Linux fork().
+        import multiprocessing
+        try:
+            self._shared_epoch = multiprocessing.RawValue("i", 0)
+        except Exception:
+            self._shared_epoch = None
         self.deterministic_eval = bool(deterministic_eval)
         if not 1 <= crop_reuse_views <= 32 or not 1 <= crop_bank_size <= 128:
             raise ValueError("invalid crop reuse views or crop bank size")
@@ -571,6 +580,13 @@ class BlueprintSSLDataset(Dataset):
             raise ValueError("fresh_crop_probability must be in [0,1]")
         self.crop_reuse_views = int(crop_reuse_views)
         self.crop_bank_size = int(crop_bank_size)
+        # Views of one source burst are emitted `batch_interleave` items
+        # apart, so a physical batch of that many samples is composed of that
+        # many *distinct* source crops (BatchNorm statistics) instead of
+        # `batch_interleave` views of a single drawing.
+        if not 1 <= batch_interleave <= 4096:
+            raise ValueError("invalid batch interleave")
+        self.batch_interleave = int(batch_interleave)
         self.fresh_crop_probability = float(fresh_crop_probability)
         if not 0 <= symbol_augment_probability <= 1 or not 0 <= clean_fraction <= 1 or not 0 <= labeled_focus_probability <= 1:
             raise ValueError("invalid SSL sampling probabilities")
@@ -596,6 +612,7 @@ class BlueprintSSLDataset(Dataset):
             raise ValueError("include_pre_page_preview requires return_metadata")
         # Exact duplicate PDF pages train once (page_hash_cache.PageHashCache).
         self._page_hashes = None
+        self._claim_page_ownership = bool(claim_page_ownership)
         if page_hash_cache is not None:
             from .page_hash_cache import PageHashCache
             self._page_hashes = PageHashCache(page_hash_cache)
@@ -631,9 +648,14 @@ class BlueprintSSLDataset(Dataset):
             # Mix per-project uniform coverage with square-root page-count
             # weighting. Hundreds-page construction PDFs get sampled more,
             # without monopolizing the epoch at the expense of short jobs.
-            sizes = np.sqrt(np.array([len(g) for g in groups], np.float64))
+            # ``page_share`` of the draws instead goes to projects by plain
+            # page count, so every page of a long set gets its turn.
+            pages = np.array([len(g) for g in groups], np.float64)
+            sizes = np.sqrt(pages)
+            by_page = float(info.get('page_share', 0.0))
             self.bucket_group_probs[name] = (
-                .45 / len(groups) + .55 * sizes / sizes.sum()
+                by_page * pages / pages.sum()
+                + (1 - by_page) * (.45 / len(groups) + .55 * sizes / sizes.sum())
             )
 
         if not self.bucket_names:
@@ -650,58 +672,105 @@ class BlueprintSSLDataset(Dataset):
         self._pdf_sampler = None
         self._source_burst = self.crop_reuse_views
         self._source_plan: np.ndarray | None = None
+        self._view_plan: np.ndarray | None = None
+        # Bursts each project got before epoch N, to carry on with its next page.
+        self._visits_epoch = 0
+        self._visits = {n: np.zeros(len(g), np.int64) for n, g in self.bucket_groups.items()}
         self.set_epoch(0)
 
-    def _build_source_plan(self, epoch: int) -> np.ndarray:
+    def _project_draws(self, epoch: int) -> tuple[np.random.Generator, np.ndarray, np.ndarray]:
+        """The epoch's plan RNG, and the bucket and project of each burst."""
+        rng = np.random.default_rng(
+            np.random.SeedSequence([self.seed, epoch, 0x5A2CE])
+        )
+        bursts = (self.items_per_epoch + self._source_burst - 1) // self._source_burst
+        buckets = rng.choice(len(self.bucket_names), size=bursts, p=self.bucket_probs)
+        projects = np.zeros(bursts, np.int64)
+        for b, name in enumerate(self.bucket_names):
+            mine = buckets == b
+            projects[mine] = rng.choice(len(self.bucket_groups[name]), size=int(mine.sum()),
+                                        p=self.bucket_group_probs[name])
+        return rng, buckets, projects
+
+    def _visits_before(self, epoch: int) -> dict[str, np.ndarray]:
+        """Bursts every project got in epochs 0..epoch-1. Replayed from the
+        seed, so resumed runs and recycled workers agree without saved state."""
+        if epoch < self._visits_epoch:
+            self._visits_epoch = 0
+            for counts in self._visits.values():
+                counts[:] = 0
+        for past in range(self._visits_epoch, epoch):
+            _, buckets, projects = self._project_draws(past)
+            for b, name in enumerate(self.bucket_names):
+                self._visits[name] += np.bincount(projects[buckets == b], minlength=len(self._visits[name]))
+        self._visits_epoch = epoch
+        return self._visits
+
+    def _build_source_plan(self, epoch: int) -> tuple[np.ndarray, np.ndarray]:
         """Arrange consecutive *views* of a shared base crop.
 
         Each burst uses one source page and crop-bank slot. PDF views keep
         a common physical center but independently choose real 100–400 DPI
         rasterization scales. Symbol, rotation, warp, and degradation RNGs
         remain independent; raster scans use exact replayed source pixels.
-        Small stable per-page banks get revisited across epochs; an optional
+        A project shows each of its pages once before any page repeats, across
+        epochs; a repeated page moves to its next spatial slot. An optional
         fresh-site fraction prevents limited-bank spatial overfitting.
+
+        Emission order: bursts are handled in blocks of ``batch_interleave``
+        and, inside a block, all views of one burst are emitted before the
+        next burst of the block. A physical batch of ``batch_interleave``
+        samples therefore spans ``batch_interleave`` distinct source crops,
+        which is what BatchNorm statistics need, while the views of one burst
+        stay close together for the worker-local raster/crop caches.
         """
-        rng = np.random.default_rng(
-            np.random.SeedSequence([self.seed, epoch, 0x5A2CE])
-        )
+        before = self._visits_before(epoch)
+        rng, buckets, projects = self._project_draws(epoch)
         count = self.items_per_epoch
         # columns: bucket, project group, page/image, crop slot
         plan = np.zeros((count, 4), dtype=np.int32)
+        # Which view of its source burst each item is (PDF DPI scale index).
+        view_plan = np.zeros((count,), dtype=np.int32)
         cursors: dict[tuple[int, int], int] = {}
         permutations: dict[tuple[int, int], np.ndarray] = {}
-        page_visits: dict[tuple[int, int, int], int] = {}
-        for offset in range(0, count, self._source_burst):
-            b = int(rng.choice(len(self.bucket_names), p=self.bucket_probs))
+        bursts: list[tuple[int, int, int, int]] = []
+        for burst, key in enumerate(zip(buckets.tolist(), projects.tolist())):
+            b, g = key
             name = self.bucket_names[b]
-            g = int(rng.choice(len(self.bucket_groups[name]),
-                               p=self.bucket_group_probs[name]))
-            key = (b, g)
             if key not in permutations:
-                entries = len(self.bucket_groups[name][g])
-                permutations[key] = rng.permutation(entries)
-                cursors[key] = int(rng.integers(entries))
+                permutations[key] = np.random.default_rng(
+                    np.random.SeedSequence([self.seed, b, g, 0x9A6E])
+                ).permutation(len(self.bucket_groups[name][g]))
+                cursors[key] = int(before[name][g])
             order = permutations[key]
-            idx = int(order[cursors[key] % len(order)])
+            visit, turn = divmod(cursors[key], len(order))
+            idx = int(order[turn])
             cursors[key] += 1
-            # Each visited page cycles across the full spatial slot bank
-            # without replacement *within this epoch*. Epoch offset changes
-            # the starting slot; long pages do not keep revisiting a handful
-            # of randomly chosen regions while others are never sampled.
-            visit_key = (b, g, idx)
-            visit = page_visits.get(visit_key, 0)
-            page_visits[visit_key] = visit + 1
             if rng.random() < self.fresh_crop_probability:
                 # Fresh view is a new location outside the stable bank.
-                slot = -1 - offset
+                slot = -1 - burst
             else:
                 page_id = f"{self.seed}/{b}/{g}/{idx}"
                 start = int.from_bytes(
                     hashlib.sha256(page_id.encode()).digest()[:4], "big"
                 ) % self.crop_bank_size
-                slot = (start + epoch + visit) % self.crop_bank_size
-            plan[offset:min(count, offset + self._source_burst)] = (b, g, idx, slot)
-        return plan
+                slot = (start + visit) % self.crop_bank_size
+            bursts.append((b, g, idx, slot))
+
+        interleave = self.batch_interleave
+        # Emission positions are strictly increasing and dense from zero, so
+        # the final (possibly partial) burst block simply loses its overflow.
+        for block_start in range(0, len(bursts), interleave):
+            block = bursts[block_start:block_start + interleave]
+            for view in range(self._source_burst):
+                for slot_index, (b, g, idx, slot) in enumerate(block):
+                    position = (block_start * self._source_burst
+                                + view * len(block) + slot_index)
+                    if position >= count:
+                        break
+                    plan[position] = (b, g, idx, slot)
+                    view_plan[position] = view
+        return plan, view_plan
 
     def _base_crop_seed(self, source: str, page: int, slot: int,
                         epoch: int) -> int:
@@ -714,7 +783,9 @@ class BlueprintSSLDataset(Dataset):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
-        self._source_plan = self._build_source_plan(
+        if self._shared_epoch is not None:
+            self._shared_epoch.value = self.epoch
+        self._source_plan, self._view_plan = self._build_source_plan(
             0 if self.deterministic_eval else self.epoch
         )
 
@@ -746,7 +817,16 @@ class BlueprintSSLDataset(Dataset):
             if not (isinstance(entry, dict) and "pdf_page_index" in entry):
                 return entry, skipped
             try:
-                duplicate = self._page_hashes.is_duplicate(entry["source_pdf"], entry["pdf_page_index"])
+                # A labelled page keeps its place even when an unlabelled copy
+                # of the sheet was drawn first; only evaluation copies go.
+                duplicate = (
+                    self._page_hashes.is_evaluation_copy(
+                        entry["source_pdf"], entry["pdf_page_index"])
+                    if "boxes_pt" in entry else
+                    self._page_hashes.is_duplicate(
+                        entry["source_pdf"], entry["pdf_page_index"],
+                        claim=self._claim_page_ownership)
+                )
             except Exception:           # unreadable page or busy cache: never block training
                 duplicate = False
             if not duplicate:
@@ -754,6 +834,11 @@ class BlueprintSSLDataset(Dataset):
         return None, len(group)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._shared_epoch is not None and not self.deterministic_eval:
+            shared_ep = int(self._shared_epoch.value)
+            if shared_ep != self.epoch:
+                self.epoch = shared_ep
+                self._source_plan, self._view_plan = self._build_source_plan(self.epoch)
         ep = 0 if self.deterministic_eval else self.epoch
         rng = np.random.default_rng(np.random.SeedSequence([self.seed, ep, index]))
 
@@ -763,6 +848,9 @@ class BlueprintSSLDataset(Dataset):
         path = ""
         b_idx = 0
         crop_slot = -1 - index
+        view = index % self.crop_reuse_views
+        if self._view_plan is not None:
+            view = int(self._view_plan[index])
         duplicates_skipped = 0
         for attempt in range(8):
             if attempt == 0 and self._source_plan is not None:
@@ -800,14 +888,20 @@ class BlueprintSSLDataset(Dataset):
                     self._pdf_sampler = PdfCropSampler(
                         thumbnail_cache_dir=self.pdf_thumbnail_cache_dir)
                 try:
-                    clean, pdf_crop_meta = self._pdf_sampler.sample(
-                        entry, self.size, crop_rng, crop_seed=crop_seed,
-                        crop_slot=crop_slot if crop_slot >= 0 else None,
-                        bank_size=self.crop_bank_size if crop_slot >= 0 else None,
-                        dpi_variant=index % self.crop_reuse_views,
-                        dpi_variants=self.crop_reuse_views,
-                        dpi_epoch=ep,
-                    )
+                    if entry.get("boxes_pt") and rng.random() < self.labeled_focus_probability:
+                        # Drawn from the view's own RNG, not the replayed crop
+                        # bank: the device moves in every view and epoch.
+                        clean, pdf_crop_meta = self._pdf_sampler.sample_device(
+                            entry, self.size, rng)
+                    else:
+                        clean, pdf_crop_meta = self._pdf_sampler.sample(
+                            entry, self.size, crop_rng, crop_seed=crop_seed,
+                            crop_slot=crop_slot if crop_slot >= 0 else None,
+                            bank_size=self.crop_bank_size if crop_slot >= 0 else None,
+                            dpi_variant=view,
+                            dpi_variants=self.crop_reuse_views,
+                            dpi_epoch=ep,
+                        )
                 except (OSError, ValueError, IndexError, RuntimeError):
                     continue
                 break
@@ -1095,11 +1189,37 @@ class BlueprintSSLLoss(nn.Module):
     """
 
     def __init__(self, mask_weight: float = 2.5, ink_weight: float = 2.0, edge_weight: float = 0.5,
-                 *, tensor_stats: bool = False) -> None:
+                 *, min_ink_fraction: float = 5e-4, tensor_stats: bool = False,
+                 ink_margin: float = 0.05, min_ink_lum: float = 0.45,
+                 max_ink_lum: float = 0.92) -> None:
         super().__init__()
         if mask_weight < 0 or ink_weight <= 0 or edge_weight < 0:
             raise ValueError("SSL loss weights must be nonnegative (ink_weight > 0)")
+        if not 0.0 <= min_ink_fraction <= 0.25:
+            raise ValueError("min_ink_fraction must be in [0, 0.25]")
         self.mask_weight = float(mask_weight)
+        # Ink threshold, relative to each crop's own paper level rather than an
+        # absolute luminance. An absolute 0.80 both misses faint cyan/gray CAD
+        # strokes (which sit at 0.80-0.85) and calls a whole tinted sheet (paper
+        # darkened to ~0.70 by mutate_linework) "ink", collapsing the balance to
+        # a plain L1. Paper level is the crop's 90th-percentile luminance, so it
+        # follows the scan and the tint; the margin then keeps only pixels
+        # clearly darker than paper. The clamps bound the pathological cases
+        # (a nearly all-dark crop).
+        self.ink_margin = float(ink_margin)
+        self.min_ink_lum = float(min_ink_lum)
+        self.max_ink_lum = float(max_ink_lum)
+        if not 0.0 < self.ink_margin < 1.0:
+            raise ValueError("ink_margin must be in (0, 1)")
+        if not 0.0 < self.min_ink_lum <= self.max_ink_lum < 1.0:
+            raise ValueError("require 0 < min_ink_lum <= max_ink_lum < 1")
+        # A handful of stray dark pixels (specks, sensor noise, a dust fleck on
+        # a scanned blank margin) must not be able to claim the ink_weight
+        # share of an entire crop. Below this fraction of the crop the ink
+        # denominator is floored, so such a crop is reconstructed as paper.
+        # Real blueprint crops carry >= 1.5% ink (see sample_random_crop), so
+        # this floor never touches a drawing, only near-empty margins.
+        self.min_ink_fraction = float(min_ink_fraction)
         # Ratio between mean ink error and mean paper error (2 = 2:1).
         self.ink_weight = float(ink_weight)
         self.edge_weight = float(edge_weight)
@@ -1115,40 +1235,76 @@ class BlueprintSSLLoss(nn.Module):
         gy = F.conv2d(gray, self.ky, padding=1)
         return gx, gy
 
+    def _ink_mask(self, lum: torch.Tensor) -> torch.Tensor:
+        """Paper-relative ink mask: pixels clearly darker than this crop's own
+        paper level (its 90th-percentile luminance).
+
+        An absolute luminance threshold both misses faint cyan/gray CAD strokes
+        and calls a whole tinted sheet ink; the per-crop paper level follows the
+        scan and the tint instead. The clamps bound a nearly all-dark crop.
+        """
+        paper = torch.quantile(lum.flatten(1), 0.90, dim=1).view(-1, 1, 1, 1).detach()
+        threshold = (paper - self.ink_margin).clamp(self.min_ink_lum, self.max_ink_lum)
+        return (lum < threshold).to(dtype=lum.dtype)
+
     def forward(
         self,
         pred: torch.Tensor,
         target: torch.Tensor,
         mask: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
-        # Weight masked regions without allowing empty paper to drown out
-        # the few real symbol strokes. Keep channel-sum error to preserve the
-        # previous L1 scale relative to the Sobel edge term.
-        lum = target.mean(dim=1, keepdim=True)
-        ink = (lum < 0.80).float()
-        weights = 1.0 + self.mask_weight * mask
+        # Always compute SSL loss in FP32 outside AMP autocast so Sobel edges do
+        # not quantize faint CAD strokes and paper_mass.sum() (~9e5 at 512px)
+        # cannot overflow FP16 max (65,504).
+        with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+            pred = pred.float()
+            target = target.float()
+            mask = mask.float()
+            # Weight masked regions without allowing empty paper to drown out
+            # the few real symbol strokes. Keep channel-sum error to preserve the
+            # previous L1 scale relative to the Sobel edge term.
+            lum = target.mean(dim=1, keepdim=True)
+            ink = self._ink_mask(lum)
+            weights = 1.0 + self.mask_weight * mask
 
-        pixel_l1 = (pred - target).abs().sum(dim=1, keepdim=True)
-        ink_mass = weights * ink
-        paper_mass = weights * (1.0 - ink)
-        axes = (1, 2, 3)
-        ink_den = ink_mass.sum(dim=axes)
-        paper_den = paper_mass.sum(dim=axes)
-        ink_l1 = (pixel_l1 * ink_mass).sum(dim=axes) / ink_den.clamp_min(1.0)
-        paper_l1 = (pixel_l1 * paper_mass).sum(dim=axes) / paper_den.clamp_min(1.0)
-        ink_share = self.ink_weight / (1.0 + self.ink_weight)
-        balanced_l1 = ink_share * ink_l1 + (1.0 - ink_share) * paper_l1
-        # A genuinely all-white or all-ink crop must not lose loss scale.
-        balanced_l1 = torch.where(ink_den == 0, paper_l1, balanced_l1)
-        balanced_l1 = torch.where(paper_den == 0, ink_l1, balanced_l1)
-        weighted_l1 = balanced_l1.mean()
+            pixel_l1 = (pred - target).abs().sum(dim=1, keepdim=True)
+            ink_mass = weights * ink
+            paper_mass = weights * (1.0 - ink)
+            axes = (1, 2, 3)
+            ink_den = ink_mass.sum(dim=axes)
+            paper_den = paper_mass.sum(dim=axes)
+            # Floor the ink denominator so ultra-sparse ink (a few stray pixels)
+            # cannot capture the whole ink share of the crop loss.
+            ink_floor = max(1.0, self.min_ink_fraction * float(np.prod(ink.shape[2:])))
+            ink_l1 = (pixel_l1 * ink_mass).sum(dim=axes) / ink_den.clamp_min(ink_floor)
+            paper_l1 = (pixel_l1 * paper_mass).sum(dim=axes) / paper_den.clamp_min(1.0)
+            ink_share = self.ink_weight / (1.0 + self.ink_weight)
+            balanced_l1 = ink_share * ink_l1 + (1.0 - ink_share) * paper_l1
+            # A genuinely all-white or all-ink crop must not lose loss scale.
+            balanced_l1 = torch.where(ink_den == 0, paper_l1, balanced_l1)
+            balanced_l1 = torch.where(paper_den == 0, ink_l1, balanced_l1)
+            # Per-sample (not per-batch) normalisation above keeps each crop's
+            # ink/paper balance intact, but it also cancels mask_weight ACROSS
+            # samples: a fully masked MIM crop and a clean one then contribute the
+            # same weight to the batch average, so the task's whole premise (restore
+            # the masked region) is diluted by whatever clean view shares the batch.
+            # Weight each sample's contribution by how much of it is masked.
+            contribution = 1.0 + self.mask_weight * mask.mean(dim=axes)
+            weighted_l1 = (balanced_l1 * contribution).sum() / contribution.sum().clamp_min(1e-6)
 
-        px, py = self._edges(pred)
-        tx, ty = self._edges(target)
-        edge_l1 = ((px - tx).abs() + (py - ty).abs()).mean()
+            px, py = self._edges(pred)
+            tx, ty = self._edges(target)
+            # The edge term used to be a plain mean over every pixel, i.e. ~95%
+            # flat paper, so neither the MIM mask nor the ink weighting touched it.
+            # Weight it by the same mask and ink emphasis and normalise over that
+            # support, which keeps it a mean (same scale) concentrated on strokes.
+            edge_err = (px - tx).abs() + (py - ty).abs()
+            edge_mass = weights * (1.0 + ink)
+            edge_l1 = (edge_err * edge_mass).sum(dim=axes) / edge_mass.sum(dim=axes).clamp_min(1.0)
+            edge_l1 = edge_l1.mean()
 
-        loss = weighted_l1 + self.edge_weight * edge_l1
-        metrics = (loss.detach(), weighted_l1.detach(), edge_l1.detach())
+            loss = weighted_l1 + self.edge_weight * edge_l1
+            metrics = (loss.detach(), weighted_l1.detach(), edge_l1.detach())
         # The training loop aggregates on device until the optimizer update.
         # Keep the original float reporting API for callers outside training.
         values = metrics if self.tensor_stats else torch.stack(metrics).cpu().tolist()

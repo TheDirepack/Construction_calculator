@@ -14,7 +14,8 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
-import torch
+torch = pytest.importorskip("torch")
+pytest.importorskip("PIL")
 from PIL import Image
 
 from transformers import Sam3Config, Sam3Model

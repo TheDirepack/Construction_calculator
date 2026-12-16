@@ -44,6 +44,8 @@ jobs:
           # The complete suite also tests native YOLO26 MuSGD and imports
           # ultralytics.optim, which the optional core requirements omit.
           python -m pip install 'ultralytics==8.4.216'
+          # Required by ONNX export, dynamic-batch, and parity tests.
+          python -m pip install onnx onnxruntime
       - name: Validate installed SAM 3.1 / torchvision API
         run: |
           python - <<'PY'

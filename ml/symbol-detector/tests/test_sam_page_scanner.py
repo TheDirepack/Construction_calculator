@@ -14,7 +14,9 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _load_scanner_with_fake_transformers(monkeypatch):

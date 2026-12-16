@@ -100,8 +100,14 @@ def audit_verified_eval(paths: list[Path], families: set[str] | None = None) -> 
     }
 
 
-def audit_prepared_evaluation(path: Path) -> dict:
-    """Check the ACTUAL held-out assignment, not only candidate source counts."""
+def audit_prepared_evaluation(path: Path, *, holdout_eval: bool = False) -> dict:
+    """Check the ACTUAL held-out assignment, not only candidate source counts.
+
+    ``holdout_eval``: the model is scored on the manifest's ``real_holdout``
+    pages (untrained pages of training drawings) instead of on evaluation
+    drawings, so those pages must pass the same checks, in both their selection
+    and test sets, and val/test may be synthetic. This says nothing about
+    drawings the model has never seen."""
     manifest = json.loads(path.read_text(encoding="utf-8"))
     class_ids = manifest.get("class_ids")
     if not isinstance(class_ids, dict) or not class_ids:
@@ -112,8 +118,16 @@ def audit_prepared_evaluation(path: Path) -> dict:
     project_sets = {}
     if manifest.get("val_test_independent") is False:
         problems.append("validation and test projects are not independent")
-    for split in ("train", "val", "test"):
-        sources = manifest.get("splits", {}).get(split, [])
+    splits = {name: manifest.get("splits", {}).get(name, []) for name in ("train", "val", "test")}
+    scored = {name: splits[name] for name in ("val", "test")}
+    if holdout_eval:
+        scored = {f"holdout_{name}": [row["annotation"] for row in manifest.get("real_holdout") or []
+                                      if row.get("eval_set") == name]
+                  for name in ("selection", "test")}
+        trained = set(map(str, splits["train"]))
+        problems += [f"{name}: held-out page is also trained on: {source}"
+                     for name, sources in scored.items() for source in sources if str(source) in trained]
+    for split, sources in {**splits, **scored}.items():
         real_positive_count = 0
         projects: set[str] = set()
         for source in sources:
@@ -121,7 +135,7 @@ def audit_prepared_evaluation(path: Path) -> dict:
             group = doc.get("project_family_id")
             if isinstance(group, str) and group.strip():
                 projects.add(group)
-            if split == "train":
+            if split not in scored:
                 continue
             if not isinstance(group, str) or not group.strip() or doc.get("source_group_verified") is not True:
                 problems.append(f"{split}: missing verified project group: {source}")
@@ -156,7 +170,7 @@ def audit_prepared_evaluation(path: Path) -> dict:
                 if view_cls in families or inst.get("symbol_family") in families:
                     real_positive_count += 1
         project_sets[split] = projects
-        if split == "train":
+        if split not in scored:
             continue
         counts[split] = {"real_verified_positives": real_positive_count,
                          "projects": len(projects), "pages": len(sources)}
@@ -197,9 +211,14 @@ def main() -> None:
     choices.add_argument("--annotations", nargs="+", help="glob(s) of human-verified full-page annotation JSONs or *_labels.json files")
     choices.add_argument("--prepared-manifest", type=Path, help="check assigned real val/test annotations after dataset export")
     choices.add_argument("--training-yaml", type=Path, help="check exported real-negative supervision")
+    parser.add_argument("--holdout-eval", action="store_true",
+                        help="with --prepared-manifest: check the held-out pages of training drawings "
+                             "as the real-page test instead of evaluation drawings")
     args = parser.parse_args()
+    if args.holdout_eval and args.prepared_manifest is None:
+        parser.error("--holdout-eval needs --prepared-manifest")
     if args.prepared_manifest is not None:
-        report = audit_prepared_evaluation(args.prepared_manifest)
+        report = audit_prepared_evaluation(args.prepared_manifest, holdout_eval=args.holdout_eval)
     elif args.training_yaml is not None:
         report = audit_training_negatives(args.training_yaml)
     else:

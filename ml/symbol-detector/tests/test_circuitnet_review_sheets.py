@@ -229,7 +229,7 @@ def test_sam3_visual_group_to_review_sheet_and_approved_pdf_roundtrip(tmp_path):
     """The actual SAM3 output filename must reach human/VLM review intact."""
     import argparse
     import json
-    import pymupdf
+    pymupdf = pytest.importorskip("pymupdf")
 
     from scripts_circuitnet_review_sheets import cmd_render, cmd_apply
     from blueprint_symbols.sam_resume import file_sha256

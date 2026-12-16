@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 fitz = pytest.importorskip("fitz")
+pytest.importorskip("torch")
 
 from blueprint_symbols.ssl_pretrain import BlueprintSSLDataset
 
