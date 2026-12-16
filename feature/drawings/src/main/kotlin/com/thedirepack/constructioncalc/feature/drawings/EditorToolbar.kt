@@ -57,6 +57,7 @@ import com.thedirepack.constructioncalc.core.ui.R as CoreR
 internal fun DrawingMode.iconRes(): Int = when (this) {
     DrawingMode.Navigate -> R.drawable.ic_plan_tool_pan
     DrawingMode.Measure -> R.drawable.ic_plan_tool_measure
+    DrawingMode.Area -> R.drawable.ic_plan_tool_area
     DrawingMode.Route -> R.drawable.ic_plan_tool_route
     DrawingMode.Adjust -> R.drawable.ic_plan_tool_select
     DrawingMode.Reference -> R.drawable.ic_plan_tool_calibrate
@@ -193,6 +194,7 @@ internal fun EditorCompactTopBar(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSettings: () -> Unit,
+    onSearch: (() -> Unit)? = null,
     status: @Composable () -> Unit,
     overflow: @Composable () -> Unit,
 ) {
@@ -219,6 +221,17 @@ internal fun EditorCompactTopBar(
             )
         }
         status()
+        if (onSearch != null) {
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+                tooltip = { PlainTooltip { Text("Find in sheet") } },
+                state = rememberTooltipState(),
+            ) {
+                IconButton(onClick = onSearch) {
+                    Icon(painterResource(R.drawable.ic_plan_search), "Find in sheet")
+                }
+            }
+        }
         TooltipBox(
             positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
             tooltip = { PlainTooltip { Text("Undo") } },
@@ -261,6 +274,7 @@ internal fun EditorHeader(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSettings: () -> Unit,
+    onSearch: (() -> Unit)? = null,
     overflow: @Composable () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -273,6 +287,17 @@ internal fun EditorHeader(
             )
             Text(" · $pageCounter", maxLines = 1)
             Icon(painterResource(R.drawable.ic_plan_expand), "Browse sheets", Modifier.size(18.dp))
+        }
+        if (onSearch != null) {
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+                tooltip = { PlainTooltip { Text("Find in sheet") } },
+                state = rememberTooltipState(),
+            ) {
+                IconButton(onClick = onSearch) {
+                    Icon(painterResource(R.drawable.ic_plan_search), "Find in sheet")
+                }
+            }
         }
         TooltipBox(
             positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
@@ -870,6 +895,9 @@ internal fun EditorOptions(
     onRecognize: (() -> Unit)? = null,
     pendingSymbols: Int = 0,
     onReview: (() -> Unit)? = null,
+    onSearch: (() -> Unit)? = null,
+    fullScreen: Boolean = false,
+    onToggleFullScreen: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -878,6 +906,20 @@ internal fun EditorOptions(
         }
         DropdownMenu(open, onDismissRequest = { open = false }) {
             val close = { open = false }
+            if (onSearch != null) {
+                MenuItem("Find in sheet", close, R.drawable.ic_plan_search, action = onSearch)
+            }
+            if (onToggleFullScreen != null) {
+                MenuItem(
+                    label = if (fullScreen) "Exit full screen" else "Full screen",
+                    close = close,
+                    iconRes = if (fullScreen) R.drawable.ic_plan_fullscreen_exit else R.drawable.ic_plan_fullscreen,
+                    action = onToggleFullScreen,
+                )
+            }
+            if (onSearch != null || onToggleFullScreen != null) {
+                HorizontalDivider()
+            }
             MenuItem("Scale · ${scale.label}", close, R.drawable.ic_plan_tool_calibrate, action = onScale)
             if (editable) {
                 // Offered with the lock badge, exactly like the pinned tools and the More menu:

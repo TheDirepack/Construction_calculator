@@ -4,6 +4,7 @@ plugins {
 
 android {
     namespace = "com.thedirepack.constructioncalc.feature.drawings"
+    testOptions.unitTests.isReturnDefaultValues = true
 }
 
 dependencies {
@@ -20,4 +21,13 @@ dependencies {
     implementation(libs.litert.gpu)
     implementation(libs.litert.npu.qualcomm)
     implementation(libs.onnxruntime.android.qnn)
+}
+
+afterEvaluate {
+    tasks.withType<Test>().configureEach {
+        // Expose pdfbox-android's merged AAR assets (glyphlist, AFM, cmaps) on the JVM unit test classpath.
+        val variant = if (name.contains("Release", ignoreCase = true)) "releaseUnitTest" else "debugUnitTest"
+        val mergedAssetsDir = if (variant == "releaseUnitTest") "mergeReleaseUnitTestAssets" else "mergeDebugUnitTestAssets"
+        classpath += files(layout.buildDirectory.dir("intermediates/assets/$variant/$mergedAssetsDir"))
+    }
 }

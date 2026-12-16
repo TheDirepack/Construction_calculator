@@ -67,6 +67,16 @@ class SessionSaverTest {
         assertEquals(session, restore(save(session)))
     }
 
+    @Test fun areaModeAndTracingRoundTripThroughSessionSaver() {
+        val session = EditorSession(
+            page = 2,
+            mode = DrawingMode.Area,
+            op = EditOp.Tracing(listOf(PlanPoint(0.0, 0.0), PlanPoint(10.0, 0.0), PlanPoint(10.0, 20.0))),
+            selectedZoneId = "zone-area",
+        )
+        assertEquals(session, restore(save(session)))
+    }
+
     @Test fun anOverlongRouteDropsItsOpAndKeepsItsDialog() {
         // Far more route points than the saveable cap: the op is dropped, the dialog is kept.
         val points = List(5000) { PlanPoint(it * 1.5, it * 0.25) }

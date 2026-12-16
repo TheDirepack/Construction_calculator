@@ -21,7 +21,9 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import com.thedirepack.constructioncalc.core.ui.R as CoreR
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -66,6 +68,7 @@ internal fun MarkupsListDialog(
     editable: Boolean,
     onJump: (MarkupListEntry) -> Unit,
     onStatusChange: (drawingId: String, markId: String, PlanMarkStatus, now: Long) -> Unit,
+    onStatusNoteChange: (drawingId: String, markId: String, PlanMarkStatus, note: String, now: Long) -> Unit = { _, _, _, _, _ -> },
     onSetFilteredStatus: (status: PlanMarkStatus, entries: List<MarkupListEntry>) -> Unit,
     onExportCsv: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -77,6 +80,7 @@ internal fun MarkupsListDialog(
     var sort by rememberSaveable { mutableStateOf(MarkupListSort.PAGE_ASC) }
     var bulkStatusOpen by rememberSaveable { mutableStateOf(false) }
     var kindMenuOpen by remember { mutableStateOf(false) }
+    var editingNoteEntry by remember { mutableStateOf<MarkupListEntry?>(null) }
 
     val filter = MarkupListFilter(search = search, kind = kind, status = status, currentPageOnly = currentPageOnly)
     val entries = remember(project.drawings, filter, sort, currentPage, currentDrawingId, formatMeasure) {
@@ -173,6 +177,7 @@ internal fun MarkupsListDialog(
                     pageBadge = pageBadge(entry.drawingId == currentDrawingId, entry.mark.page, currentLabels),
                     editable = editable,
                     onStatusChange = { onStatusChange(entry.drawingId, entry.mark.id, it, System.currentTimeMillis()) },
+                    onEditStatusNote = { editingNoteEntry = entry },
                     onJump = { onJump(entry) },
                 )
                 HorizontalDivider()
@@ -190,6 +195,17 @@ internal fun MarkupsListDialog(
             },
         )
     }
+    editingNoteEntry?.let { entry ->
+        StatusNoteDialog(
+            initialStatus = entry.mark.status,
+            initialNote = entry.mark.statusNote,
+            onDismiss = { editingNoteEntry = null },
+            onSave = { nextStatus, nextNote ->
+                editingNoteEntry = null
+                onStatusNoteChange(entry.drawingId, entry.mark.id, nextStatus, nextNote, System.currentTimeMillis())
+            },
+        )
+    }
 }
 
 /** One markup row: kind, text, page badge, tags, an inline status chip and Jump. */
@@ -199,6 +215,7 @@ private fun MarkupListRow(
     pageBadge: String,
     editable: Boolean,
     onStatusChange: (PlanMarkStatus) -> Unit,
+    onEditStatusNote: () -> Unit,
     onJump: () -> Unit,
 ) {
     val mark = entry.mark
@@ -258,9 +275,65 @@ private fun MarkupListRow(
             enabled = editable,
             label = { Text(mark.status.label, maxLines = 1) },
         )
-        TextButton(onClick = onJump, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+        if (editable) {
+            IconButton(onClick = onEditStatusNote) {
+                Icon(
+                    painterResource(CoreR.drawable.ic_edit),
+                    contentDescription = if (mark.statusNote.isBlank()) "Add status note" else "Edit status note",
+                    tint = if (mark.statusNote.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        TextButton(onClick = onJump, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
             Text("Jump")
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun StatusNoteDialog(
+    initialStatus: PlanMarkStatus,
+    initialNote: String,
+    onDismiss: () -> Unit,
+    onSave: (PlanMarkStatus, String) -> Unit,
+) {
+    var status by rememberSaveable(initialStatus) { mutableStateOf(initialStatus) }
+    var note by rememberSaveable(initialNote) { mutableStateOf(initialNote) }
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = "Status & note",
+        confirmButton = {
+            TextButton(onClick = { onSave(status, note.trim().take(2_000)) }) { Text("Save") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (note.isNotBlank()) {
+                    TextButton(onClick = { note = "" }) { Text("Clear note") }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        },
+    ) {
+        Text("Status", style = MaterialTheme.typography.labelLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (option in PlanMarkStatus.entries) {
+                FilterChip(
+                    selected = status == option,
+                    onClick = { status = option },
+                    label = { Text(option.label) },
+                )
+            }
+        }
+        OutlinedTextField(
+            value = note,
+            onValueChange = { note = it.take(2_000) },
+            label = { Text("Status note (optional)") },
+            placeholder = { Text("e.g. Poured 10/14, verified with super") },
+            maxLines = 4,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

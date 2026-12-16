@@ -10,10 +10,12 @@ import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMeasurement
+import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanZone
 import com.thedirepack.constructioncalc.core.model.Project
+import com.thedirepack.constructioncalc.core.model.measurePath
 import com.thedirepack.constructioncalc.core.model.stored
 import com.thedirepack.constructioncalc.feature.drawings.domain.DrawingHistory
 import org.junit.Assert.assertEquals
@@ -123,6 +125,46 @@ class EditorActionsTest {
         val intoZone = EditorActions.tap(session, drawing, p(250.0, 250.0), 8.0)
         assertEquals(session, intoZone.session)
         assertEquals("Split routes at override zone boundaries.", intoZone.message)
+    }
+
+    @Test fun areaModeTracesAndSavesClosedPolygonWithAreaAndPerimeter() {
+        assertEquals(ToolGroup.TAKEOFF, DrawingMode.Area.group)
+        assertTrue(DrawingMode.Area.snaps)
+        assertTrue(DrawingMode.Area.usesLoupe)
+        assertTrue(DrawingMode.Area.supportsOrtho)
+
+        var session = EditorSession(mode = DrawingMode.Area)
+        // Less than 3 points cannot be saved as a closed area polygon.
+        session = EditorActions.tap(session, drawing, p(0.0, 0.0), 8.0).session
+        session = EditorActions.tap(session, drawing, p(10.0, 0.0), 8.0).session
+        val (tooFew, tooFewPath) = EditorActions.saveTrace(session, closed = true)
+        assertNull(tooFewPath)
+        assertNotNull(tooFew.message)
+        assertNull(tooFew.change)
+
+        // Zone boundary and missing calibration are rejected with area messages.
+        val intoZone = EditorActions.tap(session, drawing, p(250.0, 250.0), 8.0)
+        assertEquals("Split area boundaries at override zone boundaries.", intoZone.message)
+        val uncalibrated = EditorActions.tap(session, drawing.copy(calibration = PlanCalibrationLayer()), p(10.0, 20.0), 8.0)
+        assertEquals("Calibrate the sheet (or pick a preset scale) before measuring an area.", uncalibrated.message)
+
+        // Complete a 10 x 20 rectangle (1 pt = 1 in -> perimeter 60 in, area 200 sq in).
+        session = EditorActions.tap(session, drawing, p(10.0, 20.0), 8.0).session
+        session = EditorActions.tap(session, drawing, p(0.0, 20.0), 8.0).session
+        assertEquals(4, session.routePoints.size)
+
+        val (savedOutcome, path) = EditorActions.saveTrace(session, closed = true)
+        assertNotNull(path)
+        assertTrue(path!!.closed)
+        assertEquals(4, path.points.size)
+        assertEquals(DrawingMode.Adjust, savedOutcome.session.mode)
+        assertEquals(EditOp.Idle, savedOutcome.session.op)
+
+        val updated = savedOutcome.change!!(drawing)
+        assertEquals(1, updated.paths.size)
+        val measured = updated.measurePath(updated.paths.single()) as PlanPathMeasurement.Measured
+        assertEquals(Rational.of(60), measured.length.value)
+        assertEquals(Rational.of(200), measured.area!!.value)
     }
 
     @Test fun textAndSymbolTapsOpenTheirDialogs() {

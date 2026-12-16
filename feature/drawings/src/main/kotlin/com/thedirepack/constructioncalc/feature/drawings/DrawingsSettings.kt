@@ -117,6 +117,7 @@ internal object DrawingsSettings {
     internal val DEFAULT_PINNED_TOOLS: List<DrawingMode> = listOf(
         DrawingMode.Adjust,
         DrawingMode.Measure,
+        DrawingMode.Area,
         DrawingMode.Route,
         DrawingMode.Symbol,
         DrawingMode.Pen,

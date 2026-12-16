@@ -58,7 +58,7 @@ internal fun SheetBrowser(
     onFavorite: (Int) -> Unit,
     onLabel: (Int, SheetLabel?) -> Unit,
     onDismiss: () -> Unit,
-    onPage: (Int) -> Unit,
+    onPage: (Int, String?) -> Unit,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
     var includePdfText by rememberSaveable { mutableStateOf(false) }
@@ -172,7 +172,7 @@ internal fun SheetBrowser(
                     label = sheetLabels[index],
                     current = index == page,
                     favorite = index in visits.favorites,
-                    onOpen = { onPage(index) },
+                    onOpen = { onPage(index, query.takeIf { includePdfText && it.isNotEmpty() }) },
                     onFavorite = { onFavorite(index) },
                 )
             }

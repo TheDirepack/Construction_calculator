@@ -558,6 +558,14 @@ internal fun PlanCanvas(
     overlayOcclusion: OverlayOcclusionInsetsDp = OverlayOcclusionInsetsDp(),
     /** Reports when a placed point is being dragged or traced, so chrome can fade out of the way. */
     onCanvasInteraction: (Boolean) -> Unit = {},
+    /** Highlighted PDF text hits on the current page. */
+    searchHits: List<PdfTextHit> = emptyList(),
+    /** Index into [searchHits] for the currently active hit. */
+    activeSearchHitIndex: Int = -1,
+    /** Whether the bottom page-stepper and zoom HUD pills are visible (hidden in full screen). */
+    showViewportHud: Boolean = true,
+    /** Single tap on blank canvas in Pan/Navigate mode (toggles full screen). */
+    onBlankPanTap: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -637,6 +645,9 @@ internal fun PlanCanvas(
     val currentOnTapStagedRef by rememberLatest(onTapStagedRef)
     val currentOrthoLock by rememberUpdatedState(orthoLock)
     val currentOnCanvasInteraction by rememberLatest(onCanvasInteraction)
+    val currentSearchHits by rememberUpdatedState(searchHits)
+    val currentActiveSearchHitIndex by rememberUpdatedState(activeSearchHitIndex)
+    val currentOnBlankPanTap by rememberLatest(onBlankPanTap)
 
     val density = LocalDensity.current
     val snapRadiusPx = with(density) { 24.dp.toPx() }
@@ -744,6 +755,25 @@ internal fun PlanCanvas(
                     )
                 }
                 val focusedMark = currentFocusedMarkId?.let { id -> currentMarks.firstOrNull { it.id == id } }
+                val activeSearchHit = searchHits.getOrNull(activeSearchHitIndex)
+                LaunchedEffect(activeSearchHit, pageIndex, viewport.size.width > 0 && viewport.size.height > 0) {
+                    val hit = activeSearchHit ?: return@LaunchedEffect
+                    if (hit.page != pageIndex || viewport.size.width <= 0 || viewport.size.height <= 0) return@LaunchedEffect
+                    val center = PlanPoint((hit.left + hit.right) / 2.0, (hit.top + hit.bottom) / 2.0)
+                    viewport.animateTo(
+                        scope,
+                        page,
+                        computeMarkFocusTarget(
+                            current = viewport.state(),
+                            pageWidth = page.width,
+                            pageHeight = page.height,
+                            quarterTurns = quarterTurns,
+                            viewportWidth = viewport.size.width.toFloat(),
+                            viewportHeight = viewport.size.height.toFloat(),
+                            point = center,
+                        ),
+                    )
+                }
                 // The halo pulses only while a mark is focused: an always-on infinite transition
                 // would keep a frame clock running for the life of the editor.
                 val focusPulse = if (focusedMark != null) {
@@ -781,6 +811,13 @@ internal fun PlanCanvas(
                 var hoverState by remember(page) { mutableStateOf<StylusHoverState?>(null) }
                 var stylusHovering by remember(page) { mutableStateOf(false) }
                 var lastStylusActivityMs by remember(page) { mutableStateOf(0L) }
+                var pendingBlankPanTapJob by remember(page, mode) { mutableStateOf<Job?>(null) }
+                DisposableEffect(page, mode) {
+                    onDispose {
+                        pendingBlankPanTapJob?.cancel()
+                        pendingBlankPanTapJob = null
+                    }
+                }
                 var regionTile by remember(cacheKey) { mutableStateOf<RegionTile?>(null) }
                 // The tile belongs to one page of one file; a page or drawing swap retires it.
                 LaunchedEffect(cacheKey) {
@@ -847,7 +884,7 @@ internal fun PlanCanvas(
                 fun orthoLocked(point: PlanPoint): PlanPoint {
                     if (!currentOrthoLock) return point
                     val anchor = when {
-                        currentMode == DrawingMode.Route -> currentRoutePoints.lastOrNull()
+                        currentMode == DrawingMode.Route || currentMode == DrawingMode.Area -> currentRoutePoints.lastOrNull()
                         else -> currentPending
                     } ?: return point
                     return constrainOrtho(anchor, point)
@@ -954,6 +991,8 @@ internal fun PlanCanvas(
                             }
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
+                                pendingBlankPanTapJob?.cancel()
+                                pendingBlankPanTapJob = null
                                 viewport.cancelAnimations()
                                 val downType = down.type
                                 val isStylusPointer = downType == PointerType.Stylus || downType == PointerType.Eraser
@@ -1034,7 +1073,7 @@ internal fun PlanCanvas(
                                 val showLoupe = !isStylusPointer || viewport.zoom < 2.5f
                                 if (page.hit(first) && !drawing && !partialErasing && !effectiveWholeErase && !pans) {
                                     activeSnap = firstSnap
-                                    if (grabbed == null && (pointAiming || mode == DrawingMode.Route)) {
+                                    if (grabbed == null && (pointAiming || mode == DrawingMode.Route || mode == DrawingMode.Area)) {
                                         aimPoint = first
                                     }
                                     if ((effectiveUsesLoupe || grabbed != null) && showLoupe) {
@@ -1048,7 +1087,7 @@ internal fun PlanCanvas(
 
                                 // While a point is being placed, traced or dragged, the editor fades the
                                 // non-essential chrome so it never covers the canvas or the finger.
-                                if (drawing || partialErasing || pointAiming || mode == DrawingMode.Route || grabbed != null) {
+                                if (drawing || partialErasing || pointAiming || mode == DrawingMode.Route || mode == DrawingMode.Area || grabbed != null) {
                                     currentOnCanvasInteraction(true)
                                 }
 
@@ -1214,7 +1253,7 @@ internal fun PlanCanvas(
                                                             eraserPreview = eraserTrace.toList()
                                                             eraserHead = point
                                                         }
-                                                        if (grabbed == null && (pointAiming || mode == DrawingMode.Route)) {
+                                                        if (grabbed == null && (pointAiming || mode == DrawingMode.Route || mode == DrawingMode.Area)) {
                                                             aimPoint = point
                                                         }
                                                         if (!drawing && !partialErasing && (effectiveUsesLoupe || grabbed != null) && (!isStylusPointer || viewport.zoom < 2.5f)) {
@@ -1292,6 +1331,14 @@ internal fun PlanCanvas(
                                             } else {
                                                 lastEmptyTapMs = down.uptimeMillis
                                                 lastEmptyTapPos = down.position
+                                                if (currentMode == DrawingMode.Navigate && currentOnBlankPanTap != null && page.hit(rawFirst) &&
+                                                    markAt(currentMarks, rawFirst, touchRadiusPt * 0.55) == null
+                                                ) {
+                                                    pendingBlankPanTapJob = scope.launch {
+                                                        delay(DOUBLE_TAP_TIMEOUT_MS)
+                                                        currentOnBlankPanTap?.invoke()
+                                                    }
+                                                }
                                             }
                                         } else if (page.hit(first) && downIntent != PointerIntent.IGNORE) {
                                             when {
@@ -1336,7 +1383,7 @@ internal fun PlanCanvas(
                                                     }
                                                 }
                                                 drawing && inkFilter.size > 0 -> ink(inkFilter.points.toList())
-                                                downIntent == PointerIntent.ACTIVE_TOOL && (mode == DrawingMode.Route || pointAiming) && onPage -> place(last, touchRadiusPt)
+                                                downIntent == PointerIntent.ACTIVE_TOOL && (mode == DrawingMode.Route || mode == DrawingMode.Area || pointAiming) && onPage -> place(last, touchRadiusPt)
                                                 downIntent == PointerIntent.ACTIVE_TOOL && currentPending != null && mode.usesSpan && onPage -> place(last, touchRadiusPt)
                                                 downIntent == PointerIntent.ACTIVE_TOOL && !moved && onPage -> place(last, touchRadiusPt)
                                                 downIntent == PointerIntent.ACTIVE_TOOL && moved && onPage && mode.usesSpan -> line(first, last)
@@ -1375,6 +1422,26 @@ internal fun PlanCanvas(
                             }
                         }
                         val outline = outlinePx / transform.scale
+                        for ((idx, hit) in currentSearchHits.withIndex()) {
+                            if (hit.page != pageIndex) continue
+                            val pad = 1.5f / transform.scale
+                            val left = hit.left.toFloat() - pad
+                            val top = hit.top.toFloat() - pad
+                            val width = (hit.right - hit.left).toFloat().coerceAtLeast(2f) + pad * 2f
+                            val height = (hit.bottom - hit.top).toFloat().coerceAtLeast(2f) + pad * 2f
+                            val isActive = idx == currentActiveSearchHitIndex
+                            drawRect(
+                                color = if (isActive) Color(0x77FFEB3B) else Color(0x55FFE43C),
+                                topLeft = Offset(left, top),
+                                size = Size(width, height),
+                            )
+                            drawRect(
+                                color = if (isActive) Color(0xFF7B1FA2) else Color(0xAAE65100),
+                                topLeft = Offset(left, top),
+                                size = Size(width, height),
+                                style = Stroke(width = if (isActive) outline * 2.2f else outline * 0.8f),
+                            )
+                        }
                         for (zone in zones) {
                             drawZone(
                                 zone.first.offset(),
@@ -1428,9 +1495,20 @@ internal fun PlanCanvas(
                             drawPlanText(label, path.points.first().offset() + Offset(4f / transform.scale, 0f),
                                 routeTextPx / transform.scale, color, textPaint)
                         }
-                        // Draw active polyline route
+                        // Draw active polyline route or area polygon
                         if (routePoints.isNotEmpty()) {
-                            val routeColor = Color(0xFF7B1FA2)
+                            val isAreaMode = mode == DrawingMode.Area
+                            val routeColor = if (isAreaMode) Color(0xFF007A73) else Color(0xFF7B1FA2)
+                            if (isAreaMode && (routePoints.size >= 3 || (routePoints.size >= 2 && aimPoint != null))) {
+                                inkPath.reset()
+                                inkPath.moveTo(routePoints[0].x.toFloat(), routePoints[0].y.toFloat())
+                                for (i in 1 until routePoints.size) {
+                                    inkPath.lineTo(routePoints[i].x.toFloat(), routePoints[i].y.toFloat())
+                                }
+                                aimPoint?.let { inkPath.lineTo(it.x.toFloat(), it.y.toFloat()) }
+                                inkPath.close()
+                                drawPath(inkPath, routeColor.copy(alpha = 0.14f))
+                            }
                             for (i in 0 until routePoints.lastIndex) {
                                 val a = routePoints[i].offset()
                                 val b = routePoints[i + 1].offset()
@@ -1439,17 +1517,37 @@ internal fun PlanCanvas(
                                     drawPlanText(legLabel, (a + b) / 2f, routeTextPx / transform.scale, routeColor, textPaint, centered = true)
                                 }
                             }
-                            if (mode == DrawingMode.Route && aimPoint != null) {
+                            if (isAreaMode && routePoints.size >= 3 && aimPoint == null) {
+                                drawLine(
+                                    routeColor.copy(alpha = 0.75f),
+                                    routePoints.last().offset(),
+                                    routePoints.first().offset(),
+                                    outline * 1.2f,
+                                    cap = StrokeCap.Round,
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(outline * 3f, outline * 2f), 0f),
+                                )
+                            }
+                            if ((mode == DrawingMode.Route || isAreaMode) && aimPoint != null) {
                                 val a = routePoints.last()
                                 val b = aimPoint!!
                                 drawLine(routeColor.copy(alpha = 0.7f), a.offset(), b.offset(), outline * 1.15f, cap = StrokeCap.Round)
                                 currentLiveMeasureLabel?.invoke(a, b)?.let { legText ->
                                     drawPlanText(legText, (a.offset() + b.offset()) / 2f, routeTextPx / transform.scale, routeColor, textPaint, centered = true)
                                 }
+                                if (isAreaMode && routePoints.size >= 2) {
+                                    drawLine(
+                                        routeColor.copy(alpha = 0.55f),
+                                        b.offset(),
+                                        routePoints.first().offset(),
+                                        outline * 1.0f,
+                                        cap = StrokeCap.Round,
+                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(outline * 3f, outline * 2f), 0f),
+                                    )
+                                }
                             }
                             for ((cornerPt, angleLabel) in routeCornerLabels) {
                                 val pos = cornerPt.offset() + Offset(4f / transform.scale, -4f / transform.scale)
-                                drawPlanText(angleLabel, pos, smallTextPx / transform.scale, Color(0xFF4A148C), textPaint)
+                                drawPlanText(angleLabel, pos, smallTextPx / transform.scale, if (isAreaMode) Color(0xFF004D40) else Color(0xFF4A148C), textPaint)
                             }
                             for (pt in routePoints) {
                                 val pos = pt.offset()
@@ -1522,7 +1620,7 @@ internal fun PlanCanvas(
                         val snapToDraw = activeSnap ?: hoverState?.takeIf {
                             currentStylusHoverPreview && mode.snaps && !it.isEraser && preview.isEmpty() && eraserPreview.isEmpty()
                         }?.snapped
-                        if (aimPoint != null && snapToDraw == null && (mode == DrawingMode.Route || (mode.usesSpan && currentSpanInputMode == SpanInputMode.POINTS_ON_RELEASE))) {
+                        if (aimPoint != null && snapToDraw == null && (mode == DrawingMode.Route || mode == DrawingMode.Area || (mode.usesSpan && currentSpanInputMode == SpanInputMode.POINTS_ON_RELEASE))) {
                             val p = aimPoint!!.offset()
                             val arm = (handlePx * 1.6f) / transform.scale
                             val aimColor = if (mode == DrawingMode.Reference) Color(0xFFB45309) else Color(0xFF126FB4)
@@ -1698,7 +1796,7 @@ internal fun PlanCanvas(
                         }
                     }
                 }
-                if (pageCount > 1 && onPageStep != null) {
+                if (showViewportHud && pageCount > 1 && onPageStep != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
                         shape = MaterialTheme.shapes.medium,
@@ -1727,38 +1825,40 @@ internal fun PlanCanvas(
                         }
                     }
                 }
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.medium,
-                    shadowElevation = 2.dp,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = hudBottomPadding),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            onClick = { viewport.zoomFromCenter(scope, page, 1f / 1.5f) },
-                            enabled = viewport.zoom > MIN_CANVAS_ZOOM + 0.01f,
-                        ) {
-                            Icon(painterResource(R.drawable.ic_plan_zoom_out), contentDescription = "Zoom out")
-                        }
-                        val offFit = abs(viewport.zoom - FIT_CANVAS_ZOOM) > 0.04f || viewport.scroll != Offset.Zero
-                        // Fit is its own control, never a mode of the percentage read-out: the percentage
-                        // is a display, the button is the only way back to page fit.
-                        IconButton(
-                            onClick = { viewport.animateTo(scope, page, ViewportState(FIT_CANVAS_ZOOM, Offset.Zero)) },
-                            enabled = offFit,
-                        ) {
-                            Icon(painterResource(R.drawable.ic_plan_fit), contentDescription = "Fit to page")
-                        }
-                        Text(
-                            "${(viewport.zoom * 100).roundToInt()}%",
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.padding(horizontal = 6.dp),
-                        )
-                        IconButton(
-                            onClick = { viewport.zoomFromCenter(scope, page, 1.5f) },
-                            enabled = viewport.zoom < MAX_CANVAS_ZOOM - 0.01f,
-                        ) {
-                            Icon(painterResource(R.drawable.ic_plan_zoom_in), contentDescription = "Zoom in")
+                if (showViewportHud) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = MaterialTheme.shapes.medium,
+                        shadowElevation = 2.dp,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = hudBottomPadding),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { viewport.zoomFromCenter(scope, page, 1f / 1.5f) },
+                                enabled = viewport.zoom > MIN_CANVAS_ZOOM + 0.01f,
+                            ) {
+                                Icon(painterResource(R.drawable.ic_plan_zoom_out), contentDescription = "Zoom out")
+                            }
+                            val offFit = abs(viewport.zoom - FIT_CANVAS_ZOOM) > 0.04f || viewport.scroll != Offset.Zero
+                            // Fit is its own control, never a mode of the percentage read-out: the percentage
+                            // is a display, the button is the only way back to page fit.
+                            IconButton(
+                                onClick = { viewport.animateTo(scope, page, ViewportState(FIT_CANVAS_ZOOM, Offset.Zero)) },
+                                enabled = offFit,
+                            ) {
+                                Icon(painterResource(R.drawable.ic_plan_fit), contentDescription = "Fit to page")
+                            }
+                            Text(
+                                "${(viewport.zoom * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 6.dp),
+                            )
+                            IconButton(
+                                onClick = { viewport.zoomFromCenter(scope, page, 1.5f) },
+                                enabled = viewport.zoom < MAX_CANVAS_ZOOM - 0.01f,
+                            ) {
+                                Icon(painterResource(R.drawable.ic_plan_zoom_in), contentDescription = "Zoom in")
+                            }
                         }
                     }
                 }

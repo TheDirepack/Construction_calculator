@@ -32,7 +32,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
+import com.thedirepack.constructioncalc.core.ui.R as CoreR
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -115,9 +120,15 @@ internal fun MarkupStyleDialog(
     /** When given, the style being built can be named and kept as a reusable preset. */
     presetStore: MarkupPresetStore? = null,
     onPresetSaved: (String) -> Unit = {},
+    onPresetDeleted: (String) -> Unit = {},
 ) {
     var style by remember(initial) { mutableStateOf(initial) }
     var presetNameOpen by remember(initial) { mutableStateOf(false) }
+    var presetRefresh by remember(presetStore) { mutableStateOf(0) }
+    val defaultPresetIds = remember { MarkupPresetStore.defaults().mapTo(HashSet()) { it.id } }
+    val customPresets = remember(presetStore, presetRefresh) {
+        presetStore?.list()?.filter { it.id !in defaultPresetIds }.orEmpty()
+    }
     val widthPresets = kind.widthPresets()
     val widthRange = kind.widthRange()
 
@@ -278,6 +289,45 @@ internal fun MarkupStyleDialog(
                         }
                     }
                 }
+
+                if (presetStore != null && customPresets.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text("Saved custom presets", style = MaterialTheme.typography.labelLarge)
+                    for (preset in customPresets) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(preset.style.color.toInt())),
+                            )
+                            Text(
+                                "${preset.name} · ${preset.mode.title}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = {
+                                    presetStore.delete(preset.id)
+                                    presetRefresh++
+                                    onPresetDeleted("Deleted preset “${preset.name}”")
+                                },
+                            ) {
+                                Icon(
+                                    painterResource(CoreR.drawable.ic_close),
+                                    contentDescription = "Delete preset ${preset.name}",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -325,6 +375,7 @@ internal fun MarkupStyleDialog(
                                 style = style,
                             ),
                         )
+                        presetRefresh++
                         onPresetSaved("Saved preset “${name.trim()}”")
                     },
                 ) { Text("Save") }

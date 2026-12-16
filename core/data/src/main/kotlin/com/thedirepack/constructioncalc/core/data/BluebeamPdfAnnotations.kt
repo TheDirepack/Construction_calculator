@@ -1,15 +1,20 @@
 package com.thedirepack.constructioncalc.core.data
 
 import com.thedirepack.constructioncalc.core.measure.Quantity
+import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
 import com.thedirepack.constructioncalc.core.model.PlanCustomSymbol
+import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
+import com.thedirepack.constructioncalc.core.model.PlanPath
+import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReviewState
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
 import com.thedirepack.constructioncalc.core.model.PlanSymbolSource
+import com.thedirepack.constructioncalc.core.model.measurePath
 import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
@@ -96,6 +101,11 @@ data class ImportedBluebeamResult(
     val customSymbols: List<PlanCustomSymbol> = emptyList(),
     /** Non-fatal problems found while reading (stale counts, missing reply targets, ...). */
     val warnings: List<String> = emptyList(),
+    val inks: List<PlanMark> = emptyList(),
+    val highlights: List<PlanMark> = emptyList(),
+    val lines: List<PlanMark> = emptyList(),
+    val arrows: List<PlanMark> = emptyList(),
+    val cloudCallouts: List<PlanMark> = emptyList(),
 ) {
     val isEmpty: Boolean get() = marks.isEmpty()
 
@@ -322,6 +332,7 @@ private fun stripRichText(rc: String): String =
 private fun statusForState(state: String?): PlanMarkStatus = when (state?.trim()?.lowercase(Locale.US)) {
     "marked", "accepted", "completed" -> PlanMarkStatus.VERIFIED
     "rejected", "cancelled", "canceled" -> PlanMarkStatus.RESOLVED
+    "inprogress", "in progress", "in_progress" -> PlanMarkStatus.IN_PROGRESS
     else -> PlanMarkStatus.OPEN
 }
 
@@ -377,6 +388,11 @@ object BluebeamPdfReader {
         val clouds = mutableListOf<PlanMark>()
         val textBoxes = mutableListOf<PlanMark>()
         val rectangles = mutableListOf<PlanMark>()
+        val inks = mutableListOf<PlanMark>()
+        val highlights = mutableListOf<PlanMark>()
+        val lines = mutableListOf<PlanMark>()
+        val arrows = mutableListOf<PlanMark>()
+        val cloudCallouts = mutableListOf<PlanMark>()
         val customSymbols = linkedMapOf<String, PlanCustomSymbol>()
         val warnings = mutableListOf<String>()
 
@@ -394,6 +410,11 @@ object BluebeamPdfReader {
             rectangles = rectangles.toList(),
             customSymbols = customSymbols.values.toList(),
             warnings = warnings.toList(),
+            inks = inks.toList(),
+            highlights = highlights.toList(),
+            lines = lines.toList(),
+            arrows = arrows.toList(),
+            cloudCallouts = cloudCallouts.toList(),
         )
     }
 
@@ -489,7 +510,10 @@ object BluebeamPdfReader {
             val subtype = ctx.subtypeOf(i)
             try {
                 when (subtype) {
-                    "Line" -> readMeasureLine(ctx, acc, i)
+                    "Line" -> when (ctx.intentOf(i)) {
+                        "LineDimension" -> readMeasureLine(ctx, acc, i)
+                        else -> readNonDimensionLine(ctx, acc, i)
+                    }
                     "PolyLine" -> readMeasurePolyline(ctx, acc, i)
                     "Polygon" -> when (ctx.intentOf(i)) {
                         "PolygonDimension" -> readMeasurePolygon(ctx, acc, i)
@@ -501,6 +525,7 @@ object BluebeamPdfReader {
                         else -> readTextBox(ctx, acc, i)
                     }
                     "Square" -> readSquare(ctx, acc, i)
+                    "Ink" -> readInk(ctx, acc, i)
                     "Text" -> readStickyNote(ctx, acc, i)
                     else -> Unit // Unsupported annotation types are ignored.
                 }
@@ -684,12 +709,10 @@ object BluebeamPdfReader {
             return
         }
         val userPoints = listOf(floatArrayOf(l[0], l[1]), floatArrayOf(l[2], l[3]))
-        val pdfLength = hypot((l[2] - l[0]).toDouble(), (l[3] - l[1]).toDouble())
         emitDimensionMeasure(
             ctx, acc, index,
             userPoints = userPoints,
             markPoints = userPoints,
-            pdfLength = pdfLength,
         )
     }
 
@@ -700,18 +723,10 @@ object BluebeamPdfReader {
             acc.warn("Page ${ctx.pageIndex + 1}: /PolyLineDimension annotation without at least two vertices.")
             return
         }
-        var pdfLength = 0.0
-        for (i in 1 until vertices.size) {
-            pdfLength += hypot(
-                (vertices[i][0] - vertices[i - 1][0]).toDouble(),
-                (vertices[i][1] - vertices[i - 1][1]).toDouble(),
-            )
-        }
         emitDimensionMeasure(
             ctx, acc, index,
             userPoints = vertices,
             markPoints = listOf(vertices.first(), vertices.last()),
-            pdfLength = pdfLength,
         )
     }
 
@@ -751,14 +766,24 @@ object BluebeamPdfReader {
         index: Int,
         userPoints: List<FloatArray>,
         markPoints: List<FloatArray>,
-        pdfLength: Double,
     ) {
         val d = ctx.dicts[index]
         val measure = resolveMeasure(ctx, d, userPoints)
         val cx = measureX(measure, "X")
+        val cy = measureY(measure, "X")
         val unit = measureUnit(measure)
         val userUnit = ctx.geometry.userUnit.toDouble()
-        val measured = if (cx != null) pdfLength * userUnit * cx else null
+        val measured = if (cx != null) {
+            var total = 0.0
+            for (i in 1 until userPoints.size) {
+                val dx = (userPoints[i][0] - userPoints[i - 1][0]).toDouble() * userUnit * cx
+                val dy = (userPoints[i][1] - userPoints[i - 1][1]).toDouble() * userUnit * cy
+                total += hypot(dx, dy)
+            }
+            total
+        } else {
+            null
+        }
         val (status, statusTime) = ctx.statusOf(index)
         val display = measurementDisplay(d)
         val color = cosColorToLong(dictFloatArray(d, "C"))
@@ -769,7 +794,7 @@ object BluebeamPdfReader {
             points = pair,
             text = display,
             color = color,
-            arrowStyle = com.thedirepack.constructioncalc.core.model.PlanArrowStyle.BOTH,
+            arrowStyle = PlanArrowStyle.BOTH,
             status = status,
             statusUpdatedAtEpochMs = statusTime,
         )
@@ -778,6 +803,147 @@ object BluebeamPdfReader {
         if (measured == null) {
             acc.warn("Page ${ctx.pageIndex + 1}: a calibrated measurement carried no usable /Measure scale.")
         }
+    }
+
+    private fun readNonDimensionLine(ctx: PageContext, acc: Accumulator, index: Int) {
+        val d = ctx.dicts[index]
+        val l = dictFloatArray(d, "L")
+        if (l == null || l.size < 4) {
+            acc.warn("Page ${ctx.pageIndex + 1}: /Line annotation without a usable /L.")
+            return
+        }
+        val leArray = d.getCOSArray(name("LE"))
+        fun leName(pos: Int): String {
+            if (leArray == null || pos >= leArray.size()) return "None"
+            return when (val item = leArray.get(pos)) {
+                is COSName -> item.name
+                is COSString -> item.string
+                else -> "None"
+            }
+        }
+        val startLe = leName(0)
+        val endLe = leName(1)
+        val arrowNames = setOf("OpenArrow", "ClosedArrow", "ROpenArrow", "RClosedArrow")
+        val filledNames = setOf("ClosedArrow", "RClosedArrow")
+        val startArrow = startLe in arrowNames
+        val endArrow = endLe in arrowNames
+        val isFilled = startLe in filledNames || endLe in filledNames
+        val flipPoints = startArrow && !endArrow
+        val arrowStyle = when {
+            !startArrow && !endArrow -> PlanArrowStyle.NONE
+            startArrow && endArrow -> if (isFilled) PlanArrowStyle.FILLED_BOTH else PlanArrowStyle.BOTH
+            else -> if (isFilled) PlanArrowStyle.FILLED_END else PlanArrowStyle.END
+        }
+        val kind = if (arrowStyle == PlanArrowStyle.NONE) PlanMarkKind.LINE else PlanMarkKind.ARROW
+        val p0 = ctx.geometry.toDisplay(l[0], l[1])
+        val p1 = ctx.geometry.toDisplay(l[2], l[3])
+        val points = if (flipPoints) listOf(p1, p0) else listOf(p0, p1)
+        val (width, dash) = readBorderStyle(d)
+        val opacity = (dictFloat(d, "CA") ?: 1f).coerceIn(0.05f, 1f)
+        val (status, statusTime) = ctx.statusOf(index)
+        val mark = PlanMark(
+            page = ctx.pageIndex,
+            kind = kind,
+            points = points,
+            text = annotationText(d),
+            width = width,
+            color = cosColorToLong(dictFloatArray(d, "C")),
+            opacity = opacity,
+            dash = dash,
+            arrowStyle = arrowStyle,
+            status = status,
+            statusUpdatedAtEpochMs = statusTime,
+        )
+        acc.marks += mark
+        if (kind == PlanMarkKind.ARROW) acc.arrows += mark else acc.lines += mark
+    }
+
+    private fun readInk(ctx: PageContext, acc: Accumulator, index: Int) {
+        val d = ctx.dicts[index]
+        val inkList = d.getCOSArray(name("InkList"))
+        if (inkList == null || inkList.size() == 0) {
+            acc.warn("Page ${ctx.pageIndex + 1}: /Ink annotation without a usable /InkList.")
+            return
+        }
+        val strokes = mutableListOf<List<PlanPoint>>()
+        for (sIdx in 0 until inkList.size()) {
+            val arr = (inkList.getObject(sIdx) as? COSArray)?.toFloatArray() ?: continue
+            if (arr.size < 2 || arr.size % 2 != 0) continue
+            strokes += (0 until arr.size / 2).map { k ->
+                ctx.geometry.toDisplay(arr[k * 2], arr[k * 2 + 1])
+            }
+        }
+        if (strokes.isEmpty()) {
+            acc.warn("Page ${ctx.pageIndex + 1}: /Ink annotation had no valid stroke paths.")
+            return
+        }
+        val (apAlpha, apBlendMode) = readAppearanceExtGState(d)
+        val ca = dictFloat(d, "CA") ?: apAlpha ?: 1f
+        val subj = dictString(d, "Subj")?.trim()
+        val isHighlight = subj.equals("Highlight", ignoreCase = true) ||
+            (apBlendMode.equals("Multiply", ignoreCase = true) && ca < 1f)
+        val kind = if (isHighlight) PlanMarkKind.HIGHLIGHT else PlanMarkKind.INK
+        val (width, dash) = readBorderStyle(d)
+        val color = cosColorToLong(dictFloatArray(d, "C"))
+        val opacity = ca.coerceIn(0.05f, 1f)
+        val text = annotationText(d)
+        val (status, statusTime) = ctx.statusOf(index)
+        for (points in strokes) {
+            val mark = PlanMark(
+                page = ctx.pageIndex,
+                kind = kind,
+                points = points,
+                text = text,
+                width = width,
+                color = color,
+                opacity = opacity,
+                dash = dash,
+                status = status,
+                statusUpdatedAtEpochMs = statusTime,
+            )
+            acc.marks += mark
+            if (kind == PlanMarkKind.HIGHLIGHT) acc.highlights += mark else acc.inks += mark
+        }
+    }
+
+    private fun readBorderStyle(d: COSDictionary): Pair<Double, PlanDashStyle> {
+        val bs = asDict(d.getDictionaryObject(name("BS")))
+        val width = (bs?.let { dictFloat(it, "W") } ?: 2f).toDouble().coerceIn(0.5, 1000.0)
+        val style = bs?.getNameAsString(name("S"))
+        val dashArr = bs?.let { dictFloatArray(it, "D") }
+        val dash = when {
+            style == "D" || (dashArr != null && dashArr.isNotEmpty()) -> {
+                val on = dashArr?.getOrNull(0) ?: 4f
+                val off = dashArr?.getOrNull(1) ?: on
+                if (on <= maxOf(1.5f, width.toFloat() * 1.2f) && on < off) PlanDashStyle.DOTTED
+                else PlanDashStyle.DASHED
+            }
+            else -> PlanDashStyle.SOLID
+        }
+        return width to dash
+    }
+
+    private fun readAppearanceExtGState(d: COSDictionary): Pair<Float?, String?> {
+        val ap = asDict(d.getDictionaryObject(name("AP"))) ?: return null to null
+        val n = asDict(ap.getDictionaryObject(name("N"))) ?: return null to null
+        val res = asDict(n.getDictionaryObject(COSName.RESOURCES)) ?: return null to null
+        val extGs = asDict(res.getDictionaryObject(COSName.EXT_G_STATE)) ?: return null to null
+        var alpha: Float? = null
+        var blendMode: String? = null
+        for (key in extGs.keySet()) {
+            val gs = asDict(extGs.getDictionaryObject(key)) ?: continue
+            if (alpha == null) {
+                alpha = dictFloat(gs, "CA") ?: dictFloat(gs, "ca")
+            }
+            if (blendMode == null) {
+                blendMode = when (val bm = gs.getDictionaryObject(name("BM"))) {
+                    is COSName -> bm.name
+                    is COSArray -> (0 until bm.size()).firstNotNullOfOrNull { (bm.getObject(it) as? COSName)?.name }
+                    else -> null
+                }
+            }
+        }
+        return alpha to blendMode
     }
 
     private fun measurementDisplay(d: COSDictionary): String =
@@ -869,14 +1035,21 @@ object BluebeamPdfReader {
         }
         val (status, statusTime) = ctx.statusOf(index)
         val interior = cosColorToLong(dictFloatArray(d, "IC"))
+        val text = annotationText(d)
+        val subj = dictString(d, "Subj")?.trim()
+        val isCallout = text.isNotEmpty() || subj.equals("Cloud+", ignoreCase = true)
+        val kind = if (isCallout) PlanMarkKind.CLOUD_CALLOUT else PlanMarkKind.CLOUD
+        val (borderWidth, _) = readBorderStyle(d)
+        val width = parseDaFontSize(d.getString(name("DA")))?.toDouble() ?: borderWidth
         val mark = PlanMark(
             page = ctx.pageIndex,
-            kind = PlanMarkKind.CLOUD,
+            kind = kind,
             points = listOf(
                 PlanPoint(bounds[0].toDouble(), bounds[1].toDouble()),
                 PlanPoint(bounds[2].toDouble(), bounds[3].toDouble()),
             ),
-            text = annotationText(d),
+            text = text,
+            width = width,
             color = cosColorToLong(dictFloatArray(d, "C")) ?: interior,
             fillColor = interior,
             fillOpacity = if (interior != null) 0.18f else 0f,
@@ -885,6 +1058,7 @@ object BluebeamPdfReader {
         )
         acc.marks += mark
         acc.clouds += mark
+        if (isCallout) acc.cloudCallouts += mark
     }
 
     private fun readSquare(ctx: PageContext, acc: Accumulator, index: Int) {
@@ -1003,11 +1177,28 @@ internal object BluebeamPdfWriter {
     private const val LENGTH_MEASUREMENT_SUBJECT = "Length Measurement"
     private const val DEFAULT_COUNT_COLOR = 0xFF008000L // Bluebeam-style green
 
-    fun annotate(document: PDDocument, drawing: PlanDrawing, formatLength: (Quantity) -> String) {
+    fun annotate(
+        document: PDDocument,
+        drawing: PlanDrawing,
+        formatLength: (Quantity) -> String,
+        pageIndex: Int? = null,
+    ) {
         val pageCount = document.numberOfPages
-        val byPage = drawing.marks.groupBy { it.page }
-        val outOfRange = byPage.keys.firstOrNull { it !in 0 until pageCount }
-        if (outOfRange != null) throw IOException("A markup refers to a missing PDF page.")
+        val pagesToProcess = if (pageIndex != null) {
+            if (pageIndex !in 0 until pageCount) {
+                throw IOException("Page ${pageIndex + 1} is outside this PDF ($pageCount pages).")
+            }
+            listOf(pageIndex)
+        } else {
+            val referenced = (
+                drawing.marks.map { it.page } +
+                    drawing.paths.map { it.page } +
+                    drawing.zones.map { it.page }
+                ).distinct().sorted()
+            val outOfRange = referenced.firstOrNull { it !in 0 until pageCount }
+            if (outOfRange != null) throw IOException("A markup refers to a missing PDF page.")
+            referenced
+        }
 
         val now = formatPdfDate(System.currentTimeMillis())
         val usedNames = HashSet<String>()
@@ -1018,12 +1209,15 @@ internal object BluebeamPdfWriter {
             }
         }
 
-        for ((pageIndex, pageMarks) in byPage) {
-            val page = document.getPage(pageIndex)
+        val marksByPage = drawing.marks.groupBy { it.page }
+        val pathsByPage = drawing.paths.groupBy { it.page }
+
+        for (p in pagesToProcess) {
+            val page = document.getPage(p)
             val geo = PageGeometry.of(page)
             val annots = mutableListOf<PDAnnotation>()
             val replyTargets = mutableListOf<Pair<COSDictionary, PlanMarkStatus>>()
-            val ordered = pageMarks // keep markup order stable
+            val ordered = marksByPage[p].orEmpty()
 
             // Count groups: one /Polygon per pin, rooted at the first pin of each page+label group.
             val symbols = ordered.filter { it.kind == PlanMarkKind.SYMBOL && it.symbol != null }
@@ -1040,20 +1234,29 @@ internal object BluebeamPdfWriter {
             for (mark in ordered) {
                 when (mark.kind) {
                     PlanMarkKind.SYMBOL -> Unit // written above as count pins
-                    PlanMarkKind.DIMENSION -> writeDimension(document, drawing, geo, pageIndex, mark, now, ::newName, annots, replyTargets, formatLength)
+                    PlanMarkKind.INK -> writeInk(document, geo, mark, isHighlight = false, now, ::newName, annots, replyTargets)
+                    PlanMarkKind.HIGHLIGHT -> writeInk(document, geo, mark, isHighlight = true, now, ::newName, annots, replyTargets)
+                    PlanMarkKind.LINE -> writeLineOrArrow(document, geo, mark, isArrow = false, now, ::newName, annots, replyTargets)
+                    PlanMarkKind.ARROW -> writeLineOrArrow(document, geo, mark, isArrow = true, now, ::newName, annots, replyTargets)
+                    PlanMarkKind.DIMENSION -> writeDimension(document, drawing, geo, p, mark, now, ::newName, annots, replyTargets, formatLength)
                     PlanMarkKind.CALLOUT -> writeCallout(document, geo, mark, now, ::newName, annots, replyTargets)
-                    PlanMarkKind.CLOUD -> writeCloud(document, geo, mark, now, ::newName, annots, replyTargets)
+                    PlanMarkKind.CLOUD -> writeCloud(document, geo, mark, isCallout = false, now, ::newName, annots, replyTargets)
+                    PlanMarkKind.CLOUD_CALLOUT -> writeCloud(document, geo, mark, isCallout = true, now, ::newName, annots, replyTargets)
                     PlanMarkKind.RECTANGLE -> writeRectangle(document, geo, mark, now, ::newName, annots, replyTargets)
                     PlanMarkKind.TEXT -> writeTextBox(document, geo, mark, now, ::newName, annots, replyTargets)
-                    else -> Unit // Other kinds have no Bluebeam equivalent; skipped by design.
+                    PlanMarkKind.PHOTO, PlanMarkKind.DETAIL_LINK -> Unit // App-only links/photos have no ISO 32000 markup equivalent.
                 }
+            }
+
+            for (savedPath in pathsByPage[p].orEmpty()) {
+                writePath(document, drawing, geo, p, savedPath, now, ::newName, annots, formatLength)
             }
 
             for ((target, status) in replyTargets) {
                 stateReply(geo, target, status, now, ::newName)?.let { annots += PDAnnotationUnknown(it) }
             }
 
-            writeCalibratedZones(document, page, drawing, pageIndex, geo)
+            writeCalibratedZones(page, drawing, p, geo)
 
             if (annots.isNotEmpty()) {
                 page.annotations = page.annotations + annots
@@ -1092,15 +1295,33 @@ internal object BluebeamPdfWriter {
         dict.setItem(name("Vertices"), floatArray(points.flatMap { listOf(it[0], it[1]) }))
     }
 
-    private fun borderStyle(dict: COSDictionary, width: Float) {
+    private fun borderStyle(dict: COSDictionary, width: Float, dashArray: FloatArray? = null) {
         val bs = COSDictionary()
         bs.setName(name("Type"), "Border")
-        bs.setName(name("S"), "S")
+        if (dashArray != null && dashArray.isNotEmpty()) {
+            bs.setName(name("S"), "D")
+            bs.setItem(name("D"), floatArray(dashArray))
+        } else {
+            bs.setName(name("S"), "S")
+        }
         bs.setFloat(name("W"), width)
         dict.setItem(name("BS"), bs)
     }
 
-    private fun attachAppearance(document: PDDocument, dict: COSDictionary, rect: FloatArray, withFont: Boolean, draw: (PdfCanvas) -> Unit) {
+    private fun dashArrayFor(dash: PlanDashStyle, width: Float): FloatArray? = when (dash) {
+        PlanDashStyle.SOLID -> null
+        PlanDashStyle.DASHED -> floatArrayOf(maxOf(4f, width * 4f), maxOf(3f, width * 2.5f))
+        PlanDashStyle.DOTTED -> floatArrayOf(maxOf(1f, width * 0.6f), maxOf(3f, width * 2.5f))
+    }
+
+    private fun attachAppearance(
+        document: PDDocument,
+        dict: COSDictionary,
+        rect: FloatArray,
+        withFont: Boolean,
+        extGStates: Map<String, Pair<Float, String?>> = emptyMap(),
+        draw: (PdfCanvas) -> Unit,
+    ) {
         val canvas = PdfCanvas()
         draw(canvas)
         val width = (rect[2] - rect[0]).coerceAtLeast(1f)
@@ -1119,6 +1340,20 @@ internal object BluebeamPdfWriter {
             val fonts = COSDictionary()
             fonts.setItem(name("F1"), font)
             resources.cosObject.setItem(COSName.FONT, fonts)
+        }
+        if (extGStates.isNotEmpty()) {
+            val gsDict = COSDictionary()
+            for ((gsName, spec) in extGStates) {
+                val (alpha, blendMode) = spec
+                val gs = COSDictionary().apply {
+                    setName(name("Type"), "ExtGState")
+                    setFloat(name("CA"), alpha.coerceIn(0.01f, 1f))
+                    setFloat(name("ca"), alpha.coerceIn(0.01f, 1f))
+                    if (blendMode != null) setName(name("BM"), blendMode)
+                }
+                gsDict.setItem(name(gsName), gs)
+            }
+            resources.cosObject.setItem(COSName.EXT_G_STATE, gsDict)
         }
         form.resources = resources
         val ap = COSDictionary()
@@ -1206,6 +1441,7 @@ internal object BluebeamPdfWriter {
         val groupStatus = when {
             pins.any { it.status == PlanMarkStatus.VERIFIED } -> PlanMarkStatus.VERIFIED
             pins.any { it.status == PlanMarkStatus.RESOLVED } -> PlanMarkStatus.RESOLVED
+            pins.any { it.status == PlanMarkStatus.IN_PROGRESS } -> PlanMarkStatus.IN_PROGRESS
             else -> PlanMarkStatus.OPEN
         }
         val names = List(n) { newName() }
@@ -1260,7 +1496,7 @@ internal object BluebeamPdfWriter {
                 canvas.polygon(local, close = true, fill = true, stroke = false)
             }
         }
-        if (groupStatus == PlanMarkStatus.VERIFIED || groupStatus == PlanMarkStatus.RESOLVED) {
+        if (groupStatus != PlanMarkStatus.OPEN) {
             replyTargets += dicts[0] to groupStatus
         }
         for (i in dicts.indices) {
@@ -1369,13 +1605,282 @@ internal object BluebeamPdfWriter {
             }
         }
         out += PDAnnotationUnknown(d)
-        if (mark.status == PlanMarkStatus.VERIFIED || mark.status == PlanMarkStatus.RESOLVED) {
+        if (mark.status != PlanMarkStatus.OPEN) {
             replyTargets += d to mark.status
         }
     }
 
+    // --- Ink & Highlights ───────────────────────────────────────────────────
+
+    private const val DEFAULT_HIGHLIGHT_COLOR = 0x66FFE43CL
+
+    private fun writeInk(
+        document: PDDocument,
+        geo: PageGeometry,
+        mark: PlanMark,
+        isHighlight: Boolean,
+        now: String,
+        newName: () -> String,
+        out: MutableList<PDAnnotation>,
+        replyTargets: MutableList<Pair<COSDictionary, PlanMarkStatus>>,
+    ) {
+        if (mark.points.isEmpty()) return
+        val userPoints = mark.points.map { geo.pointToUserSpace(it) }
+        val lineWidth = mark.width.toFloat().coerceIn(0.5f, 100f)
+        val color = mark.color ?: if (isHighlight) DEFAULT_HIGHLIGHT_COLOR else 0xFF155CBDL
+        val (r, g, b) = longToRgbFloats(color)
+        val colorAlpha = ((color ushr 24) and 0xFF).toFloat() / 255f
+        val rawOpacity = colorAlpha * mark.opacity
+        val opacity = if (isHighlight && rawOpacity >= 0.95f) 0.35f else rawOpacity.coerceIn(0.05f, 1f)
+        val rect = inflate(unionPoints(userPoints), maxOf(2f, lineWidth / 2f + 1f))
+
+        val d = baseDictionary("Ink", if (isHighlight) "Highlight" else "Ink", rect, now, newName())
+        val strokeArr = floatArray(userPoints.flatMap { listOf(it[0], it[1]) })
+        d.setItem(name("InkList"), COSArray().apply { add(strokeArr) })
+        setColor(d, "C", color)
+        d.setFloat(name("CA"), opacity)
+        borderStyle(d, lineWidth)
+        if (mark.text.isNotBlank()) {
+            d.setString(name("Contents"), normalizeNewlines(mark.text).replace("\n", "\r"))
+        }
+
+        val local = userPoints.map { floatArrayOf(it[0] - rect[0], it[1] - rect[1]) }
+        val extGStates = if (isHighlight || opacity < 0.999f) {
+            mapOf("GS1" to (opacity to if (isHighlight) "Multiply" else null))
+        } else {
+            emptyMap()
+        }
+        attachAppearance(document, d, rect, withFont = false, extGStates = extGStates) { canvas ->
+            if (extGStates.isNotEmpty()) canvas.setExtGState("GS1")
+            canvas.setStrokeColor(r, g, b)
+            canvas.setFillColor(r, g, b)
+            canvas.setLineWidth(lineWidth)
+            canvas.setLineJoinRound()
+            if (local.size == 1) {
+                canvas.circle(local[0][0], local[0][1], lineWidth / 2f, fill = true)
+            } else {
+                canvas.polygon(local, close = false, fill = false, stroke = true)
+            }
+        }
+        out += PDAnnotationUnknown(d)
+        if (mark.status != PlanMarkStatus.OPEN) {
+            replyTargets += d to mark.status
+        }
+    }
+
+    // --- Lines & Arrows ─────────────────────────────────────────────────────
+
+    private fun writeLineOrArrow(
+        document: PDDocument,
+        geo: PageGeometry,
+        mark: PlanMark,
+        isArrow: Boolean,
+        now: String,
+        newName: () -> String,
+        out: MutableList<PDAnnotation>,
+        replyTargets: MutableList<Pair<COSDictionary, PlanMarkStatus>>,
+    ) {
+        if (mark.points.size < 2) return
+        val p0 = geo.pointToUserSpace(mark.points.first())
+        val p1 = geo.pointToUserSpace(mark.points.last())
+        val lineWidth = mark.width.toFloat().coerceIn(0.5f, 20f)
+        val arrowStyle = mark.arrowStyle ?: if (isArrow) PlanArrowStyle.END else PlanArrowStyle.NONE
+        val (startLe, endLe) = when (arrowStyle) {
+            PlanArrowStyle.NONE -> "None" to "None"
+            PlanArrowStyle.END -> "None" to "OpenArrow"
+            PlanArrowStyle.BOTH -> "OpenArrow" to "OpenArrow"
+            PlanArrowStyle.FILLED_END -> "None" to "ClosedArrow"
+            PlanArrowStyle.FILLED_BOTH -> "ClosedArrow" to "ClosedArrow"
+        }
+        val color = mark.color ?: 0xFF155CBDL
+        val (r, g, b) = longToRgbFloats(color)
+        val opacity = mark.opacity.coerceIn(0.05f, 1f)
+        val dashArray = dashArrayFor(mark.dash, lineWidth)
+        val pad = maxOf(12f, lineWidth * 5.5f + 4f)
+        val rect = inflate(unionPoints(listOf(p0, p1)), pad)
+
+        val subject = if (arrowStyle == PlanArrowStyle.NONE) "Line" else "Arrow"
+        val d = baseDictionary("Line", subject, rect, now, newName())
+        d.setItem(name("L"), floatArray(floatArrayOf(p0[0], p0[1], p1[0], p1[1])))
+        d.setItem(name("LE"), COSArray().apply {
+            add(name(startLe))
+            add(name(endLe))
+        })
+        setColor(d, "C", color)
+        if (opacity < 0.999f) d.setFloat(name("CA"), opacity)
+        borderStyle(d, lineWidth, dashArray)
+        if (mark.text.isNotBlank()) {
+            d.setString(name("Contents"), normalizeNewlines(mark.text).replace("\n", "\r"))
+        }
+
+        val local = floatArrayOf(p0[0] - rect[0], p0[1] - rect[1], p1[0] - rect[0], p1[1] - rect[1])
+        val extGStates = if (opacity < 0.999f) mapOf("GS1" to (opacity to null)) else emptyMap()
+        attachAppearance(document, d, rect, withFont = false, extGStates = extGStates) { canvas ->
+            if (extGStates.isNotEmpty()) canvas.setExtGState("GS1")
+            canvas.setStrokeColor(r, g, b)
+            canvas.setFillColor(r, g, b)
+            canvas.setLineWidth(lineWidth)
+            canvas.setLineJoinRound()
+            if (dashArray != null) canvas.setDash(dashArray)
+            canvas.line(local[0], local[1], local[2], local[3])
+            if (dashArray != null) canvas.setDash(null)
+
+            val dx = local[2] - local[0]
+            val dy = local[3] - local[1]
+            val len = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1e-3f)
+            when (arrowStyle) {
+                PlanArrowStyle.NONE -> Unit
+                PlanArrowStyle.END -> drawOpenArrow(canvas, local[2], local[3], local[0], local[1])
+                PlanArrowStyle.BOTH -> {
+                    drawOpenArrow(canvas, local[2], local[3], local[0], local[1])
+                    drawOpenArrow(canvas, local[0], local[1], local[2], local[3])
+                }
+                PlanArrowStyle.FILLED_END -> drawFilledArrow(canvas, local[2], local[3], dx / len, dy / len)
+                PlanArrowStyle.FILLED_BOTH -> {
+                    drawFilledArrow(canvas, local[2], local[3], dx / len, dy / len)
+                    drawFilledArrow(canvas, local[0], local[1], -dx / len, -dy / len)
+                }
+            }
+        }
+        out += PDAnnotationUnknown(d)
+        if (mark.status != PlanMarkStatus.OPEN) {
+            replyTargets += d to mark.status
+        }
+    }
+
+    // --- Saved PlanPath measurements (/PolyLineDimension & /PolygonDimension)
+
+    private const val DEFAULT_PATH_COLOR = 0xFF007A73L
+
+    private fun writePath(
+        document: PDDocument,
+        drawing: PlanDrawing,
+        geo: PageGeometry,
+        pageIndex: Int,
+        savedPath: PlanPath,
+        now: String,
+        newName: () -> String,
+        out: MutableList<PDAnnotation>,
+        formatLength: (Quantity) -> String,
+    ) {
+        val minPts = if (savedPath.closed) 3 else 2
+        if (savedPath.points.size < minPts) return
+        val userPoints = savedPath.points.map { geo.pointToUserSpace(it) }
+        val measurement = drawing.measurePath(savedPath)
+        val contents = when (measurement) {
+            PlanPathMeasurement.CrossesZones -> "Spans multiple scales"
+            PlanPathMeasurement.Uncalibrated -> "Uncalibrated"
+            is PlanPathMeasurement.Measured ->
+                measurement.area?.let { "Perimeter \u2248 ${formatLength(measurement.length)} \u00b7 Area \u2248 ${formatLength(it)}" }
+                    ?: formatLength(measurement.length)
+        }
+        val safeCaption = pdfSafeText(contents)
+        val fit = when (measurement) {
+            is PlanPathMeasurement.Measured ->
+                measurement.zoneId?.let { zid -> drawing.zones.firstOrNull { it.id == zid }?.fit() }
+                    ?: drawing.calibration.fit(pageIndex)
+            else -> null
+        }
+        val (cxFtPerPt, cyFtPerPt) = if (fit != null) {
+            val cxDisp = savedPath.points.sumOf { it.x } / savedPath.points.size
+            val cyDisp = savedPath.points.sumOf { it.y } / savedPath.points.size
+            val centerDisplay = PlanPoint(cxDisp, cyDisp)
+            val centerUser = geo.pointToUserSpace(centerDisplay)
+            val stepX = geo.toDisplay(centerUser[0] + 100f, centerUser[1])
+            val stepY = geo.toDisplay(centerUser[0], centerUser[1] + 100f)
+            val cx = (fit.distance(centerDisplay, stepX).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            val cy = (fit.distance(centerDisplay, stepY).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            val validX = if (cx.isFinite() && cx > 0.0) cx else 1.0 / 864.0
+            val validY = if (cy.isFinite() && cy > 0.0) cy else validX
+            validX to validY
+        } else {
+            (1.0 / 864.0) to (1.0 / 864.0)
+        }
+
+        val (right, down) = geo.displayAxes()
+        val up = floatArrayOf(-down[0], -down[1])
+        val fontSize = 10f
+        val captionWidth = PlanExports.measureHelveticaBoldPoints(safeCaption, fontSize)
+        val anchorUser = if (savedPath.closed) {
+            floatArrayOf(
+                userPoints.sumOf { it[0].toDouble() }.toFloat() / userPoints.size,
+                userPoints.sumOf { it[1].toDouble() }.toFloat() / userPoints.size,
+            )
+        } else {
+            floatArrayOf(
+                (userPoints[0][0] + userPoints[1][0]) / 2f + up[0] * 7f,
+                (userPoints[0][1] + userPoints[1][1]) / 2f + up[1] * 7f,
+            )
+        }
+        val captionStart = floatArrayOf(
+            anchorUser[0] - right[0] * (captionWidth / 2f),
+            anchorUser[1] - right[1] * (captionWidth / 2f),
+        )
+        val captionEnd = floatArrayOf(
+            captionStart[0] + right[0] * captionWidth,
+            captionStart[1] + right[1] * captionWidth,
+        )
+        val captionTopStart = floatArrayOf(captionStart[0] + up[0] * fontSize, captionStart[1] + up[1] * fontSize)
+        val captionTopEnd = floatArrayOf(captionEnd[0] + up[0] * fontSize, captionEnd[1] + up[1] * fontSize)
+        val rect = inflate(unionPoints(userPoints + listOf(captionStart, captionEnd, captionTopStart, captionTopEnd)), 8f)
+
+        val (r, g, b) = longToRgbFloats(DEFAULT_PATH_COLOR)
+        val d = if (savedPath.closed) {
+            baseDictionary("Polygon", "Area Measurement", rect, now, newName()).apply {
+                setName(name("IT"), "PolygonDimension")
+                setColor(this, "IC", DEFAULT_PATH_COLOR)
+            }
+        } else {
+            baseDictionary("PolyLine", LENGTH_MEASUREMENT_SUBJECT, rect, now, newName()).apply {
+                setName(name("IT"), "PolyLineDimension")
+            }
+        }
+        setVertices(d, userPoints)
+        setColor(d, "C", DEFAULT_PATH_COLOR)
+        borderStyle(d, 2f)
+        d.setString(name("Contents"), contents.replace("\n", "\r"))
+        d.setItem(name("Measure"), rectilinearMeasure(cxFtPerPt, cyFtPerPt))
+
+        val local = userPoints.map { floatArrayOf(it[0] - rect[0], it[1] - rect[1]) }
+        val extGStates = if (savedPath.closed) {
+            mapOf("GSFill" to (0.15f to null), "GSOpaque" to (1.0f to null))
+        } else {
+            emptyMap()
+        }
+        attachAppearance(document, d, rect, withFont = safeCaption.isNotEmpty(), extGStates = extGStates) { canvas ->
+            canvas.setStrokeColor(r, g, b)
+            canvas.setFillColor(r, g, b)
+            canvas.setLineWidth(2f)
+            canvas.setLineJoinRound()
+            if (savedPath.closed) {
+                canvas.save()
+                canvas.setExtGState("GSFill")
+                canvas.polygon(local, close = true, fill = true, stroke = false)
+                canvas.restore()
+                canvas.setExtGState("GSOpaque")
+                canvas.polygon(local, close = true, fill = false, stroke = true)
+            } else {
+                canvas.polygon(local, close = false, fill = false, stroke = true)
+            }
+            if (safeCaption.isNotEmpty()) {
+                canvas.text(
+                    captionStart[0] - rect[0],
+                    captionStart[1] - rect[1],
+                    right,
+                    up,
+                    safeCaption,
+                    fontSize,
+                    r,
+                    g,
+                    b,
+                )
+            }
+        }
+        out += PDAnnotationUnknown(d)
+    }
+
     /** Standard ISO 32000 rectilinear measurement dictionary, Bluebeam-flavored. */
-    private fun rectilinearMeasure(cFeetPerPoint: Double): COSDictionary {
+    private fun rectilinearMeasure(cxFeetPerPoint: Double, cyFeetPerPoint: Double? = null): COSDictionary {
         fun numberFormat(u: String, c: Float, ss: String? = null, ps: String? = null, denominator: Int? = null): COSDictionary {
             val d = COSDictionary()
             d.setName(name("Type"), "NumberFormat")
@@ -1395,8 +1900,12 @@ internal object BluebeamPdfWriter {
         measure.setName(name("Subtype"), "RL")
         measure.setString(name("R"), "Construction Calc calibration")
         measure.setFloat(name("TargetUnitConversion"), (1.0 / 864.0).toFloat())
-        val c = cFeetPerPoint.toFloat()
-        measure.setItem(name("X"), COSArray().also { it.add(numberFormat("'", c, ss = "", denominator = 16)) })
+        val cx = cxFeetPerPoint.toFloat()
+        measure.setItem(name("X"), COSArray().also { it.add(numberFormat("'", cx, ss = "", denominator = 16)) })
+        if (cyFeetPerPoint != null && cyFeetPerPoint > 0.0 && abs(cyFeetPerPoint - cxFeetPerPoint) / cxFeetPerPoint > 1e-4) {
+            val cy = cyFeetPerPoint.toFloat()
+            measure.setItem(name("Y"), COSArray().also { it.add(numberFormat("'", cy, ss = "", denominator = 16)) })
+        }
         measure.setItem(name("D"), COSArray().also {
             it.add(numberFormat("'", 1f, ss = "-", ps = "", denominator = 16))
             it.add(numberFormat("\"", 12f, ss = "", ps = "", denominator = 16))
@@ -1406,9 +1915,8 @@ internal object BluebeamPdfWriter {
         return measure
     }
 
-    /** /VP dictionaries for calibrated zones on [pageIndex]. */
+    /** /VP dictionaries for calibrated zones on [pageIndex], deduplicated by /Name + /BBox. */
     private fun writeCalibratedZones(
-        document: PDDocument,
         page: PDPage,
         drawing: PlanDrawing,
         pageIndex: Int,
@@ -1417,46 +1925,66 @@ internal object BluebeamPdfWriter {
         val zones = drawing.zones.filter { it.page == pageIndex }
         if (zones.isEmpty()) return
         val cosPage = page.cosObject
-        val array = cosPage.getCOSArray(name("VP")) ?: COSArray()
+        val existing = cosPage.getCOSArray(name("VP"))
+        val kept = mutableListOf<COSBase>()
+        if (existing != null) {
+            for (i in 0 until existing.size()) {
+                kept += existing.get(i)
+            }
+        }
         for (zone in zones) {
             val fit = zone.fit() ?: continue
-            val cx = (zone.first.x + zone.second.x) / 2.0
-            val cy = (zone.first.y + zone.second.y) / 2.0
-            val inches = fit.distance(
-                com.thedirepack.constructioncalc.core.model.PlanPoint(cx - 50.0, cy),
-                com.thedirepack.constructioncalc.core.model.PlanPoint(cx + 50.0, cy),
-            ).value.toDouble()
-            val c = ((inches / 12.0) / (100.0 * geo.userUnit)).toFloat()
-            if (!c.isFinite() || c <= 0f) continue
+            val cxDisp = (zone.first.x + zone.second.x) / 2.0
+            val cyDisp = (zone.first.y + zone.second.y) / 2.0
+            val centerDisplay = PlanPoint(cxDisp, cyDisp)
+            val centerUser = geo.pointToUserSpace(centerDisplay)
+            val cx = ((fit.distance(centerDisplay, geo.toDisplay(centerUser[0] + 100f, centerUser[1])).value.toDouble() / 12.0) / (100.0 * geo.userUnit)).toFloat()
+            val cy = ((fit.distance(centerDisplay, geo.toDisplay(centerUser[0], centerUser[1] + 100f)).value.toDouble() / 12.0) / (100.0 * geo.userUnit)).toFloat()
+            if (!cx.isFinite() || cx <= 0f) continue
+            val zoneName = zone.name.take(200)
             val bbox = geo.rectToUserSpace(
                 minOf(zone.first.x, zone.second.x).toFloat(),
                 minOf(zone.first.y, zone.second.y).toFloat(),
                 maxOf(zone.first.x, zone.second.x).toFloat(),
                 maxOf(zone.first.y, zone.second.y).toFloat(),
             )
+            // Remove any existing viewport with the same /Name and /BBox so repeated exports stay idempotent.
+            kept.removeAll { item ->
+                val dict = asDict(item) ?: return@removeAll false
+                val n = dictString(dict, "Name")
+                val b = dictFloatArray(dict, "BBox")
+                n == zoneName && b != null && b.size >= 4 &&
+                    (0..3).all { k -> abs(b[k] - bbox[k]) < 0.05f }
+            }
             val viewport = COSDictionary()
             viewport.setName(name("Type"), "Viewport")
             viewport.setItem(name("BBox"), floatArray(bbox))
-            viewport.setString(name("Name"), zone.name.take(200))
+            viewport.setString(name("Name"), zoneName)
             val measure = COSDictionary()
             measure.setName(name("Type"), "Measure")
             measure.setName(name("Subtype"), "RL")
             measure.setString(name("R"), zone.name.take(100))
             measure.setFloat(name("TargetUnitConversion"), (1.0 / 864.0).toFloat())
-            measure.setItem(name("X"), COSArray().also {
-                val x = COSDictionary()
-                x.setName(name("Type"), "NumberFormat")
-                x.setString(name("U"), "'")
-                x.setFloat(name("C"), c)
-                x.setName(name("F"), "F")
-                x.setInt(name("D"), 16)
-                x.setBoolean(name("FD"), true)
-                it.add(x)
-            })
+            fun axisFormat(cVal: Float): COSArray = COSArray().also {
+                val f = COSDictionary()
+                f.setName(name("Type"), "NumberFormat")
+                f.setString(name("U"), "'")
+                f.setFloat(name("C"), cVal)
+                f.setName(name("F"), "F")
+                f.setInt(name("D"), 16)
+                f.setBoolean(name("FD"), true)
+                it.add(f)
+            }
+            measure.setItem(name("X"), axisFormat(cx))
+            if (cy.isFinite() && cy > 0f && abs(cy - cx) / cx > 1e-4f) {
+                measure.setItem(name("Y"), axisFormat(cy))
+            }
             viewport.setItem(name("Measure"), measure)
-            array.add(viewport)
+            kept += viewport
         }
-        cosPage.setItem(name("VP"), array)
+        val result = COSArray()
+        kept.forEach { result.add(it) }
+        cosPage.setItem(name("VP"), result)
     }
 
     private fun drawFilledArrow(canvas: PdfCanvas, tipX: Float, tipY: Float, dirX: Float, dirY: Float) {
@@ -1516,7 +2044,8 @@ internal object BluebeamPdfWriter {
 
         val color = mark.color ?: DEFAULT_STROKE
         val (r, g, b) = longToRgbFloats(color)
-        val fill = mark.fillColor?.let { longToRgbFloats(it) }
+        val fillColorLong = mark.fillColor
+        val fill = fillColorLong?.let { longToRgbFloats(it) }
         val d = baseDictionary("FreeText", "Callout", rect, now, newName())
         d.setName(name("IT"), "FreeTextCallout")
         d.setItem(name("CL"), floatArray(cl))
@@ -1563,7 +2092,7 @@ internal object BluebeamPdfWriter {
             }
         }
         out += PDAnnotationUnknown(d)
-        if (mark.status == PlanMarkStatus.VERIFIED || mark.status == PlanMarkStatus.RESOLVED) {
+        if (mark.status != PlanMarkStatus.OPEN) {
             replyTargets += d to mark.status
         }
     }
@@ -1610,6 +2139,7 @@ internal object BluebeamPdfWriter {
         document: PDDocument,
         geo: PageGeometry,
         mark: PlanMark,
+        isCallout: Boolean,
         now: String,
         newName: () -> String,
         out: MutableList<PDAnnotation>,
@@ -1627,8 +2157,10 @@ internal object BluebeamPdfWriter {
         val rect = unionPoints(corners).let { inflate(it, 4f) }
         val color = mark.color ?: DEFAULT_COUNT_COLOR
         val (r, g, b) = longToRgbFloats(color)
-        val fill = mark.fillColor?.let { longToRgbFloats(it) }
-        val d = baseDictionary("Polygon", "Cloud", rect, now, newName())
+        val fillColorLong = mark.fillColor
+        val fill = fillColorLong?.let { longToRgbFloats(it) }
+        val subject = if (isCallout) "Cloud+" else "Cloud"
+        val d = baseDictionary("Polygon", subject, rect, now, newName())
         d.setName(name("IT"), "PolygonCloud")
         d.setItem(name("Vertices"), floatArray(corners.flatMap { listOf(it[0], it[1]) }))
         val be = COSDictionary()
@@ -1637,23 +2169,47 @@ internal object BluebeamPdfWriter {
         d.setItem(name("BE"), be)
         setColor(d, "C", color)
         if (mark.fillColor != null) setColor(d, "IC", mark.fillColor)
-        val content = mark.text.trim()
-        if (content.isNotEmpty()) {
+        val content = normalizeNewlines(mark.text).trim()
+        val fontSize = if (isCallout) fontSizeOf(mark, default = 11f) else 11f
+        val lineWidth = if (isCallout) maxOf(1.6f, fontSize / 7.0f) else mark.width.toFloat().coerceIn(0.5f, 10f)
+        if (isCallout || content.isNotEmpty()) {
+            val lines = content.split('\n')
             d.setString(name("Contents"), content.replace("\n", "\r"))
+            d.setString(name("RC"), rcDocument(lines, r, g, b))
+            if (isCallout) {
+                d.setString(name("DA"), "${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} rg /Helv ${fmtNum(fontSize)} Tf")
+            }
         }
-        borderStyle(d, mark.width.toFloat().coerceIn(0.5f, 10f))
-        val lineWidth = mark.width.toFloat().coerceIn(0.5f, 10f)
+        borderStyle(d, lineWidth)
         val local = corners.map { floatArrayOf(it[0] - rect[0], it[1] - rect[1]) }
-        attachAppearance(document, d, rect, withFont = content.isNotEmpty()) { canvas ->
+        val fillAlpha = when {
+            fillColorLong == null -> 1f
+            mark.fillOpacity > 0f -> mark.fillOpacity.coerceIn(0.05f, 1f)
+            else -> ((fillColorLong ushr 24) and 0xFF).toFloat().div(255f).let { if (it in 0.05f..0.99f) it else 0.2f }
+        }
+        val extGStates = if (fill != null && fillAlpha < 0.999f) {
+            mapOf("GSFill" to (fillAlpha to null), "GSOpaque" to (1f to null))
+        } else {
+            emptyMap()
+        }
+        attachAppearance(document, d, rect, withFont = content.isNotEmpty(), extGStates = extGStates) { canvas ->
             canvas.setStrokeColor(r, g, b)
             canvas.setLineWidth(lineWidth)
             canvas.setLineJoinRound()
             if (fill != null) canvas.setFillColor(fill[0], fill[1], fill[2]) else canvas.setFillColor(r, g, b)
-            canvas.cloud(local, fill = fill != null)
+            if (fill != null && fillAlpha < 0.999f) {
+                canvas.save()
+                canvas.setExtGState("GSFill")
+                canvas.cloud(local, fill = true, stroke = false)
+                canvas.restore()
+                canvas.setExtGState("GSOpaque")
+                canvas.cloud(local, fill = false, stroke = true)
+            } else {
+                canvas.cloud(local, fill = fill != null, stroke = true)
+            }
             if (content.isNotEmpty()) {
                 // Caption centered in the cloud.
                 val lines = content.split('\n')
-                val fontSize = 11f
                 val lineHeight = fontSize * 1.25f
                 val (right, down) = geo.displayAxes()
                 val up = floatArrayOf(-down[0], -down[1])
@@ -1673,7 +2229,7 @@ internal object BluebeamPdfWriter {
             }
         }
         out += PDAnnotationUnknown(d)
-        if (mark.status == PlanMarkStatus.VERIFIED || mark.status == PlanMarkStatus.RESOLVED) {
+        if (mark.status != PlanMarkStatus.OPEN) {
             replyTargets += d to mark.status
         }
     }
@@ -1699,7 +2255,8 @@ internal object BluebeamPdfWriter {
         )
         val color = mark.color ?: DEFAULT_STROKE
         val (r, g, b2) = longToRgbFloats(color)
-        val fill = mark.fillColor?.let { longToRgbFloats(it) }
+        val fillColorLong = mark.fillColor
+        val fill = fillColorLong?.let { longToRgbFloats(it) }
         val d = baseDictionary("Square", "Rectangle", rect, now, newName())
         d.setItem(name("RD"), floatArray(floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f)))
         setColor(d, "C", color)
@@ -1714,7 +2271,7 @@ internal object BluebeamPdfWriter {
             canvas.rect(local[0], local[1], local[2], local[3], fill = fill != null)
         }
         out += PDAnnotationUnknown(d)
-        if (mark.status == PlanMarkStatus.VERIFIED || mark.status == PlanMarkStatus.RESOLVED) {
+        if (mark.status != PlanMarkStatus.OPEN) {
             replyTargets += d to mark.status
         }
     }
@@ -1752,7 +2309,8 @@ internal object BluebeamPdfWriter {
         val rect = unionPoints(corners)
         val color = mark.color ?: DEFAULT_STROKE
         val (r, g, b) = longToRgbFloats(color)
-        val fill = mark.fillColor?.let { longToRgbFloats(it) }
+        val fillColorLong = mark.fillColor
+        val fill = fillColorLong?.let { longToRgbFloats(it) }
         val d = baseDictionary("FreeText", "Text Box", rect, now, newName())
         d.setString(name("Contents"), text.replace("\n", "\r"))
         d.setString(name("DA"), "${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} rg /Helv ${fmtNum(fontSize)} Tf")
@@ -1777,7 +2335,7 @@ internal object BluebeamPdfWriter {
             }
         }
         out += PDAnnotationUnknown(d)
-        if (mark.status == PlanMarkStatus.VERIFIED || mark.status == PlanMarkStatus.RESOLVED) {
+        if (mark.status != PlanMarkStatus.OPEN) {
             replyTargets += d to mark.status
         }
     }
@@ -1802,8 +2360,8 @@ internal object BluebeamPdfWriter {
 
     /**
      * Emits the hidden `/Text` state-change annotation ISO 32000 requires for review state.
-     * VERIFIED → `Marked` model/`Marked`; RESOLVED → `Review` model/`Completed`. OPEN and
-     * IN_PROGRESS produce nothing.
+     * VERIFIED → `Marked` model/`Marked`; RESOLVED → `Review` model/`Cancelled`;
+     * IN_PROGRESS → `Review` model/`InProgress`. OPEN produces nothing.
      */
     private fun stateReply(
         geo: PageGeometry,
@@ -1814,8 +2372,9 @@ internal object BluebeamPdfWriter {
     ): COSDictionary? {
         val (model, state, contents) = when (status) {
             PlanMarkStatus.VERIFIED -> Triple("Marked", "Marked", "Marked set by Construction Calc")
-            PlanMarkStatus.RESOLVED -> Triple("Review", "Completed", "Completed set by Construction Calc")
-            else -> return null
+            PlanMarkStatus.RESOLVED -> Triple("Review", "Cancelled", "Cancelled set by Construction Calc")
+            PlanMarkStatus.IN_PROGRESS -> Triple("Review", "InProgress", "In progress set by Construction Calc")
+            PlanMarkStatus.OPEN -> return null
         }
         val targetRect = dictFloatArray(target, "Rect")
         val rect = if (targetRect != null && targetRect.size >= 4) {
@@ -1843,6 +2402,26 @@ internal class PdfCanvas {
 
     private fun num(v: Float): String = fmtNum(v)
 
+    fun save() {
+        sb.append("q\n")
+    }
+
+    fun restore() {
+        sb.append("Q\n")
+    }
+
+    fun setExtGState(name: String) {
+        sb.append("/$name gs\n")
+    }
+
+    fun setDash(onOff: FloatArray?) {
+        if (onOff == null || onOff.isEmpty()) {
+            sb.append("[] 0 d\n")
+        } else {
+            sb.append("[${onOff.joinToString(" ") { num(it) }}] 0 d\n")
+        }
+    }
+
     fun setStrokeColor(r: Float, g: Float, b: Float) {
         sb.append("${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} RG\n")
     }
@@ -1856,6 +2435,17 @@ internal class PdfCanvas {
 
     fun line(x0: Float, y0: Float, x1: Float, y1: Float) {
         sb.append("${num(x0)} ${num(y0)} m ${num(x1)} ${num(y1)} l S\n")
+    }
+
+    fun circle(cx: Float, cy: Float, r: Float, fill: Boolean) {
+        val k = 0.5522848f * r
+        sb.append("${num(cx + r)} ${num(cy)} m\n")
+        sb.append("${num(cx + r)} ${num(cy + k)} ${num(cx + k)} ${num(cy + r)} ${num(cx)} ${num(cy + r)} c\n")
+        sb.append("${num(cx - k)} ${num(cy + r)} ${num(cx - r)} ${num(cy + k)} ${num(cx - r)} ${num(cy)} c\n")
+        sb.append("${num(cx - r)} ${num(cy - k)} ${num(cx - k)} ${num(cy - r)} ${num(cx)} ${num(cy - r)} c\n")
+        sb.append("${num(cx + k)} ${num(cy - r)} ${num(cx + r)} ${num(cy - k)} ${num(cx + r)} ${num(cy)} c\n")
+        sb.append("h\n")
+        sb.append(if (fill) "f\n" else "S\n")
     }
 
     fun rect(x: Float, y: Float, width: Float, height: Float, fill: Boolean) {
@@ -1878,7 +2468,7 @@ internal class PdfCanvas {
     }
 
     /** A revision-cloud scalloped rectangle: arc-like bumps on every edge. */
-    fun cloud(box: List<FloatArray>, fill: Boolean) {
+    fun cloud(box: List<FloatArray>, fill: Boolean, stroke: Boolean = true) {
         if (box.size != 4) return
         // Walk the four corners in order, adding a bump every ~12 points along each edge.
         sb.append("${num(box[0][0])} ${num(box[0][1])} m\n")
@@ -1910,8 +2500,6 @@ internal class PdfCanvas {
                 val sy = a[1] + dy * t0
                 val ex = a[0] + dx * t1
                 val ey = a[1] + dy * t1
-                val mx = a[0] + dx * tm
-                val my = a[1] + dy * tm
                 val c1x = sx + ux * segLen * 0.25f + nx * outward * lift * 0.9f
                 val c1y = sy + uy * segLen * 0.25f + ny * outward * lift * 0.9f
                 val c2x = ex - ux * segLen * 0.25f + nx * outward * lift * 0.9f
@@ -1920,7 +2508,11 @@ internal class PdfCanvas {
             }
         }
         sb.append("h\n")
-        sb.append(if (fill) "B\n" else "S\n")
+        when {
+            fill && stroke -> sb.append("B\n")
+            fill -> sb.append("f\n")
+            else -> sb.append("S\n")
+        }
     }
 
     /** Draws text with a rotation matrix from glyph-x to [right] and glyph-y to [up]. */

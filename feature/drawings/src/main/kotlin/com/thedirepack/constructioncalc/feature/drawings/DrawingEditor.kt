@@ -15,11 +15,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.ImeAction
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -102,6 +111,7 @@ import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
 import com.thedirepack.constructioncalc.core.model.PlanCalibrationLayer
 import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPath
+import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanZone
@@ -303,6 +313,17 @@ internal fun DrawingEditor(
     var publishedMeasurements by rememberSaveable(drawing.id) { mutableStateOf(emptyList<String>()) }
     // Fades the contextual chrome while a point is being placed, traced or dragged on the canvas.
     var canvasInteraction by remember { mutableStateOf(false) }
+    var fullScreen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var sheetSearchOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var sheetSearchQuery by rememberSaveable(drawing.id) { mutableStateOf("") }
+    var sheetSearchIndex by rememberSaveable(drawing.id) { mutableStateOf(0) }
+    var sheetSearchHits by remember(file, session.page, sheetSearchQuery, sheetSearchOpen) {
+        mutableStateOf<List<PdfTextHit>>(emptyList())
+    }
+    var sheetSearching by remember(file, session.page, sheetSearchQuery, sheetSearchOpen) {
+        mutableStateOf(false)
+    }
+    var editStatusNote by rememberSaveable(drawing.id) { mutableStateOf(false) }
 
     fun publish(measurement: PlanMeasurement, quantity: Quantity) {
         val source = drawing.sheetSource(measurement.page, labels[measurement.page]?.number ?: "Page ${measurement.page + 1}")
@@ -333,8 +354,36 @@ internal fun DrawingEditor(
         selectedEdge = null
         selectedMeasurementId = null
         editText = false
+        editStatusNote = false
         // The jump halo belongs to the mark that was jumped to; any new selection retires it.
         session = session.copy(focusedMarkId = null)
+    }
+
+    LaunchedEffect(file, page, sheetSearchQuery, sheetSearchOpen) {
+        if (!sheetSearchOpen || sheetSearchQuery.isBlank()) {
+            sheetSearchHits = emptyList()
+            sheetSearching = false
+            return@LaunchedEffect
+        }
+        sheetSearching = true
+        delay(200)
+        val hits = try {
+            withContext(Dispatchers.IO) {
+                PDFBoxResourceLoader.init(context.applicationContext)
+                findPageTextHits(file, page, sheetSearchQuery, context.cacheDir)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutOfMemoryError) {
+            trimDrawingsMemory(aggressive = true)
+            host.showMessage("Not enough memory to search text on this sheet.")
+            emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        sheetSearchHits = hits
+        sheetSearchIndex = if (hits.isEmpty()) 0 else sheetSearchIndex.coerceIn(0, hits.lastIndex)
+        sheetSearching = false
     }
 
     var handledJumpSerial by rememberSaveable(drawing.id) { mutableStateOf(0) }
@@ -406,9 +455,11 @@ internal fun DrawingEditor(
     }
 
     BackHandler(enabled = session.dialog == null && !settingsOpen && !customizeToolbarOpen && !sheetsOpen &&
-        (selectedMarkId != null || selectedPathId != null || selectedMeasurementId != null || session.op != EditOp.Idle || mode != DrawingMode.Adjust && editable)
+        (sheetSearchOpen || fullScreen || selectedMarkId != null || selectedPathId != null || selectedMeasurementId != null || session.op != EditOp.Idle || mode != DrawingMode.Adjust && editable)
     ) {
         when {
+            sheetSearchOpen -> sheetSearchOpen = false
+            fullScreen -> fullScreen = false
             selectedMarkId != null || selectedPathId != null || selectedMeasurementId != null -> clearSelection()
             session.op != EditOp.Idle -> {
                 session = session.copy(op = EditOp.Idle)
@@ -457,7 +508,7 @@ internal fun DrawingEditor(
     }
     val snapTarget = when (mode) {
         DrawingMode.Reference -> prefs.calibrationTarget
-        DrawingMode.Measure, DrawingMode.Route, DrawingMode.Adjust, DrawingMode.Dimension -> prefs.measurementTarget
+        DrawingMode.Measure, DrawingMode.Route, DrawingMode.Area, DrawingMode.Adjust, DrawingMode.Dimension -> prefs.measurementTarget
         else -> SnapTarget.CENTER
     }
     val formatDimension: (PlanMark) -> String? = remember(drawing, settings) {
@@ -607,6 +658,7 @@ internal fun DrawingEditor(
         val nudge = if (copied.page == page) 12.0 else 0.0
         val pasted = copied.copy(id = newId(), page = page).move(nudge, nudge)
         addMark(pasted)
+        if (mode != DrawingMode.Adjust) session = session.withMode(DrawingMode.Adjust)
         selectedMarkId = pasted.id
     }
 
@@ -670,6 +722,16 @@ internal fun DrawingEditor(
         if (drawingId == drawing.id) editDrawing(change) else onChangeDrawing(drawingId, change)
     }
 
+    /** Changes one markup's status and note wherever it lives (the current drawing, or another one). */
+    fun setMarkStatusNote(drawingId: String, markId: String, status: PlanMarkStatus, note: String, now: Long) {
+        val change: (PlanDrawing) -> PlanDrawing = { d ->
+            d.copy(marks = d.marks.map { mark ->
+                if (mark.id == markId) mark.copy(status = status, statusNote = note, statusUpdatedAtEpochMs = now) else mark
+            })
+        }
+        if (drawingId == drawing.id) editDrawing(change) else onChangeDrawing(drawingId, change)
+    }
+
     /** The quick "hide highlights" layer and the Layers dialog write the same filter. */
     fun toggleHighlights() {
         editorViewModel.setVisibilityFilter(visibilityFilter.toggleKind(PlanMarkKind.HIGHLIGHT))
@@ -709,15 +771,13 @@ internal fun DrawingEditor(
     }
 
     fun saveTrace(closed: Boolean) {
-        val path = PlanPath.fromTrace(page, routePoints, closed)
-        if (path == null) {
-            host.showMessage(if (closed) "Trace a simple polygon with 3 to ${PlanPath.MAX_VERTICES} vertices."
-                else "Trace a path with 2 to ${PlanPath.MAX_VERTICES} vertices.")
-            return
+        val (outcome, path) = EditorActions.saveTrace(session, closed)
+        apply(outcome)
+        if (path != null) {
+            clearSelection()
+            routeFinished = false
+            selectedPathId = path.id
         }
-        editDrawing { it.copy(paths = it.paths + path) }
-        switchMode(DrawingMode.Adjust)
-        selectedPathId = path.id
     }
 
     fun replacePath(path: PlanPath, replacement: PlanPath?) {
@@ -733,7 +793,7 @@ internal fun DrawingEditor(
      * point while tracing. Null when there is nothing to measure an angle from.
      */
     fun orthoAnchor(): PlanPoint? = when (mode) {
-        DrawingMode.Route -> routePoints.lastOrNull()
+        DrawingMode.Route, DrawingMode.Area -> routePoints.lastOrNull()
         else -> session.firstPoint
     }
 
@@ -810,7 +870,7 @@ internal fun DrawingEditor(
                 if (current == null) session = session.open(EditorDialog.PickSymbol)
                 else editDrawing { d -> placeSymbol(d, current, page, target, symbolSize, symbolRotation, circuitTag, areaTag).first }
             }
-            DrawingMode.Route -> if (!routeFinished) apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
+            DrawingMode.Route, DrawingMode.Area -> if (!routeFinished) apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
             else -> apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
         }
     }
@@ -1161,6 +1221,9 @@ internal fun DrawingEditor(
                 onReview = { reviewOpen = true },
                 highlightsVisible = highlightsVisible,
                 onToggleHighlights = ::toggleHighlights,
+                onSearch = { sheetSearchOpen = true },
+                fullScreen = fullScreen,
+                onToggleFullScreen = { fullScreen = !fullScreen },
             )
         }
         val statusZone = zone?.takeIf { session.selectedZoneId == it.id }
@@ -1222,33 +1285,37 @@ internal fun DrawingEditor(
                 compact = compactLandscape,
             )
         }
-        if (compactLandscape) {
-            // Short landscape: header and status bar are one row, so the canvas keeps ~40dp of height.
-            EditorCompactTopBar(
-                sheetTitle = source.sheetId,
-                pageCounter = "${page + 1}/$count",
-                onSheets = { sheetsOpen = true },
-                canUndo = editable && history.canUndo,
-                canRedo = editable && history.canRedo,
-                onUndo = { clearSelection(); undo() },
-                onRedo = { clearSelection(); redo() },
-                onSettings = { settingsOpen = true },
-                overflow = overflow,
-                status = statusBar,
-            )
-        } else {
-            EditorHeader(
-                sheetTitle = source.sheetId,
-                pageCounter = "${page + 1}/$count",
-                onSheets = { sheetsOpen = true },
-                canUndo = editable && history.canUndo,
-                canRedo = editable && history.canRedo,
-                onUndo = { clearSelection(); undo() },
-                onRedo = { clearSelection(); redo() },
-                onSettings = { settingsOpen = true },
-                overflow = overflow,
-            )
-            statusBar()
+        if (!fullScreen) {
+            if (compactLandscape) {
+                // Short landscape: header and status bar are one row, so the canvas keeps ~40dp of height.
+                EditorCompactTopBar(
+                    sheetTitle = source.sheetId,
+                    pageCounter = "${page + 1}/$count",
+                    onSheets = { sheetsOpen = true },
+                    canUndo = editable && history.canUndo,
+                    canRedo = editable && history.canRedo,
+                    onUndo = { clearSelection(); undo() },
+                    onRedo = { clearSelection(); redo() },
+                    onSettings = { settingsOpen = true },
+                    onSearch = { sheetSearchOpen = true },
+                    overflow = overflow,
+                    status = statusBar,
+                )
+            } else {
+                EditorHeader(
+                    sheetTitle = source.sheetId,
+                    pageCounter = "${page + 1}/$count",
+                    onSheets = { sheetsOpen = true },
+                    canUndo = editable && history.canUndo,
+                    canRedo = editable && history.canRedo,
+                    onUndo = { clearSelection(); undo() },
+                    onRedo = { clearSelection(); redo() },
+                    onSettings = { settingsOpen = true },
+                    onSearch = { sheetSearchOpen = true },
+                    overflow = overflow,
+                )
+                statusBar()
+            }
         }
         if (revisionOpen) {
             SheetRevisionDialog(
@@ -1358,14 +1425,23 @@ internal fun DrawingEditor(
                         sheetStore.saveLabel(target, label)
                     },
                     onDismiss = { sheetsOpen = false },
-                    onPage = { goToPage(it) },
+                    onPage = { target, pdfQuery ->
+                        goToPage(target)
+                        if (!pdfQuery.isNullOrBlank()) {
+                            sheetSearchQuery = pdfQuery
+                            sheetSearchIndex = 0
+                            sheetSearchOpen = true
+                        }
+                    },
                 )
             }
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val verticalToolbar = maxWidth >= 600.dp || (maxWidth > maxHeight && maxWidth >= 560.dp)
             val landscape = maxWidth > maxHeight
-            val hudBottomPadding = if (editable && !verticalToolbar) {
+            val hudBottomPadding = if (fullScreen) {
+                6.dp
+            } else if (editable && !verticalToolbar) {
                 if (toolbarCollapsed) 52.dp else 64.dp
             } else {
                 6.dp
@@ -1390,20 +1466,22 @@ internal fun DrawingEditor(
                     val selectedMeasurement = fittedMeasurements.firstOrNull { it.first.id == selectedMeasurementId }
                     val latest = fittedMeasurements.lastOrNull().takeIf { mode == DrawingMode.Measure }
                     val result = selectedMeasurement ?: latest
+                    val hasPasteAction = selectedMark == null && copiedMark != null && editable
                     val hasActions = selectedMark != null || selectedPath != null || result != null ||
                         routePoints.isNotEmpty() || session.firstPoint != null ||
-                        mode == DrawingMode.Reference || mode == DrawingMode.Zone || mode == DrawingMode.Measure
-                    val contextualVisible = hasActions || mode == DrawingMode.Route || mode == DrawingMode.Eraser ||
-                        (mode == DrawingMode.Symbol && symbol != null) || activeToolStyle != null
+                        mode == DrawingMode.Reference || mode == DrawingMode.Zone || mode == DrawingMode.Measure ||
+                        hasPasteAction
+                    val contextualVisible = !fullScreen && (hasActions || mode == DrawingMode.Route || mode == DrawingMode.Area ||
+                        mode == DrawingMode.Eraser || (mode == DrawingMode.Symbol && symbol != null) || activeToolStyle != null)
                     // Chrome drawn over this canvas box, so the precision loupe can pick a free corner:
                     // the tool dock and page stepper below, the contextual card above them, the
                     // vertical tool rail on the end side.
                     val chromeBottom = (if (verticalToolbar) 6.dp else hudBottomPadding) +
                         STEPPER_ROW_HEIGHT + if (contextualVisible) CONTEXTUAL_CARD_HEIGHT else 0.dp
                     val overlayOcclusion = OverlayOcclusionInsetsDp(
-                        top = 8.dp,
-                        end = if (verticalToolbar) 72.dp else 8.dp,
-                        bottom = chromeBottom,
+                        top = if (sheetSearchOpen) 68.dp else 8.dp,
+                        end = if (!fullScreen && verticalToolbar) 72.dp else 8.dp,
+                        bottom = if (fullScreen) 8.dp else chromeBottom,
                         start = 8.dp,
                     )
                     PlanCanvas(
@@ -1539,8 +1617,78 @@ internal fun DrawingEditor(
                         orthoLock = orthoLock,
                         overlayOcclusion = overlayOcclusion,
                         onCanvasInteraction = { canvasInteraction = it },
+                        searchHits = if (sheetSearchOpen) sheetSearchHits else emptyList(),
+                        activeSearchHitIndex = if (sheetSearchOpen) sheetSearchIndex else -1,
+                        showViewportHud = !fullScreen,
+                        onBlankPanTap = { fullScreen = !fullScreen },
                         modifier = Modifier.fillMaxSize(),
                     )
+                    if (sheetSearchOpen) {
+                        SheetSearchBar(
+                            query = sheetSearchQuery,
+                            onQueryChange = {
+                                sheetSearchQuery = it
+                                sheetSearchIndex = 0
+                            },
+                            activeIndex = sheetSearchIndex,
+                            total = sheetSearchHits.size,
+                            searching = sheetSearching,
+                            onPrev = {
+                                if (sheetSearchHits.isNotEmpty()) {
+                                    sheetSearchIndex = (sheetSearchIndex - 1 + sheetSearchHits.size) % sheetSearchHits.size
+                                }
+                            },
+                            onNext = {
+                                if (sheetSearchHits.isNotEmpty()) {
+                                    sheetSearchIndex = (sheetSearchIndex + 1) % sheetSearchHits.size
+                                }
+                            },
+                            onClose = { sheetSearchOpen = false },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(
+                                    start = 8.dp,
+                                    end = if (!fullScreen && verticalToolbar) 72.dp else 8.dp,
+                                    top = 6.dp,
+                                )
+                                .widthIn(max = 520.dp),
+                        )
+                    }
+                    if (fullScreen) {
+                        Surface(
+                            tonalElevation = 6.dp,
+                            shadowElevation = 4.dp,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    onClick = { fullScreen = false },
+                                    modifier = Modifier.heightIn(min = MIN_TOUCH_TARGET),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_plan_fullscreen_exit),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Exit full screen", maxLines = 1)
+                                }
+                                if (editable && history.canUndo) {
+                                    IconButton(onClick = { clearSelection(); undo() }) {
+                                        Icon(painterResource(R.drawable.ic_plan_undo), contentDescription = "Undo")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // (selectedMeasurement / latest / result are computed above, before the canvas.)
                     if (contextualVisible) {
                         Surface(
@@ -1622,6 +1770,14 @@ internal fun DrawingEditor(
                                             enabled = editable,
                                             onClick = { cycleMarkStatus(selectedMark) },
                                         )
+                                        if (editable) {
+                                            TextButton(
+                                                onClick = { editStatusNote = true },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            ) {
+                                                Text(if (selectedMark.statusNote.isBlank()) "Note" else "Note ✓", maxLines = 1)
+                                            }
+                                        }
                                         if (selectedMark.kind.supportsStyle()) {
                                             QuickColorSwatches(
                                                 color = selectedMark.color,
@@ -1855,6 +2011,34 @@ internal fun DrawingEditor(
                                         )
                                         TextButton(onClick = { switchMode(DrawingMode.Adjust) }) { Text("Cancel") }
                                     }
+                                    mode == DrawingMode.Area && routePoints.isEmpty() -> {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                "Tap corners of an area",
+                                                Modifier.padding(8.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                            OrthoToggleChip(locked = orthoLock, onLockedChange = { orthoLock = it })
+                                        }
+                                    }
+                                    mode == DrawingMode.Area && routePoints.isNotEmpty() -> {
+                                        val areaPath = remember(page, routePoints) {
+                                            if (routePoints.size >= 3) PlanPath.fromTrace(page, routePoints, closed = true) else null
+                                        }
+                                        val areaMeasured = remember(drawing, areaPath) {
+                                            areaPath?.let { drawing.measurePath(it) as? PlanPathMeasurement.Measured }
+                                        }
+                                        AreaControls(
+                                            vertexCount = routePoints.size,
+                                            areaPathValid = areaPath != null,
+                                            areaMeasured = areaMeasured,
+                                            routeSummary = routeSummary,
+                                            scale = routePoints.getOrNull(1)?.let { scaleFor(routePoints.first(), it) },
+                                            onUndoPoint = { session = session.withRoute(routePoints.dropLast(1)) },
+                                            onSaveArea = { saveTrace(closed = true) },
+                                            onClear = { session = session.withRoute(emptyList()) },
+                                        )
+                                    }
                                     mode == DrawingMode.Route && routePoints.isEmpty() -> {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             TextButton(onClick = { editCircuit = true }) { Text(circuitTag.ifBlank { "Circuit" }) }
@@ -2014,6 +2198,25 @@ internal fun DrawingEditor(
                                         PresetChipsRow(presets = presets, activeMode = mode, onApply = ::applyPreset)
                                     }
                                 }
+                                if (hasPasteAction) {
+                                    Row(
+                                        Modifier.padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        FilledTonalButton(
+                                            onClick = ::pasteCopiedMark,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        ) {
+                                            Icon(painterResource(R.drawable.ic_plan_duplicate), contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Paste here")
+                                        }
+                                        IconButton(onClick = { editorViewModel.clearMarkClipboard() }) {
+                                            Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Clear copied markup", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2042,7 +2245,27 @@ internal fun DrawingEditor(
                             }
                         }
                     }
-                    if (editable) {
+                    if (selectedMark != null && editStatusNote) {
+                        key(selectedMark.id) {
+                            StatusNoteDialog(
+                                initialStatus = selectedMark.status,
+                                initialNote = selectedMark.statusNote,
+                                onDismiss = { editStatusNote = false },
+                                onSave = { nextStatus, nextNote ->
+                                    val changed = nextStatus != selectedMark.status || nextNote != selectedMark.statusNote
+                                    replaceMark(
+                                        selectedMark.copy(
+                                            status = nextStatus,
+                                            statusNote = nextNote,
+                                            statusUpdatedAtEpochMs = if (changed) System.currentTimeMillis() else selectedMark.statusUpdatedAtEpochMs,
+                                        ),
+                                    )
+                                    editStatusNote = false
+                                },
+                            )
+                        }
+                    }
+                    if (editable && !fullScreen) {
                         EditorTools(
                             mode = mode,
                             vertical = verticalToolbar,
@@ -2261,12 +2484,134 @@ internal fun DrawingEditor(
         visibilityFilter = visibilityFilter,
         formatMeasure = formatDimension,
         onMarkStatusChange = { drawingId, markId, status, now -> setMarkStatus(drawingId, markId, status, now) },
+        onMarkStatusNoteChange = { drawingId, markId, status, note, now -> setMarkStatusNote(drawingId, markId, status, note, now) },
         onSetFilteredStatus = { status, entries -> setFilteredStatus(entries, status) },
         onShareCsv = { name, subject, csv -> shareCsv(name, subject, csv) },
         onChangeVisibilityFilter = { editorViewModel.setVisibilityFilter(it) },
         presetStore = presetStore,
-        onPresetSaved = { message -> host.showMessage(message); styleVersion++ },
+        onPresetSaved = { message -> host.showMessage(message); presetVersion++; styleVersion++ },
+        onPresetDeleted = { message -> host.showMessage(message); presetVersion++; styleVersion++ },
     )
+}
+
+@Composable
+private fun SheetSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    activeIndex: Int,
+    total: Int,
+    searching: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        tonalElevation = 6.dp,
+        shadowElevation = 4.dp,
+        shape = MaterialTheme.shapes.medium,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.padding(start = 10.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_plan_search),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+            Box(
+                Modifier
+                    .weight(1f)
+                    .heightIn(min = MIN_TOUCH_TARGET)
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (query.isEmpty()) {
+                    Text(
+                        "Find in sheet…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { onQueryChange(it.take(120)) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { onNext() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            val countText = when {
+                searching -> "…"
+                query.isBlank() -> ""
+                total == 0 -> "0 / 0"
+                else -> "${activeIndex + 1} / $total"
+            }
+            if (countText.isNotEmpty()) {
+                Text(
+                    countText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (total == 0 && !searching) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+            IconButton(onClick = onPrev, enabled = total > 0) {
+                Icon(painterResource(R.drawable.ic_plan_prev), contentDescription = "Previous match")
+            }
+            IconButton(onClick = onNext, enabled = total > 0) {
+                Icon(painterResource(R.drawable.ic_plan_next), contentDescription = "Next match")
+            }
+            IconButton(onClick = onClose) {
+                Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Close search")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AreaControls(
+    vertexCount: Int,
+    areaPathValid: Boolean,
+    areaMeasured: PlanPathMeasurement.Measured?,
+    routeSummary: RouteSummary?,
+    scale: String?,
+    onUndoPoint: () -> Unit,
+    onSaveArea: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val settings = rememberAppSettings()
+    val readout = when {
+        areaMeasured?.area != null ->
+            "Area ≈ ${settings.format(areaMeasured.area!!)} · Perim ≈ ${settings.format(areaMeasured.length)}"
+        vertexCount >= 3 && !areaPathValid -> "Polygon edges cross · undo point"
+        routeSummary != null ->
+            "Length ≈ ${settings.format(routeSummary.totalHorizontalQuantity)} · ${3 - vertexCount} more corner(s)"
+        else -> "Tap corners of an area"
+    }
+    Text(
+        readout,
+        style = MaterialTheme.typography.labelLarge,
+        modifier = Modifier.padding(start = 8.dp, top = 6.dp, end = 8.dp),
+    )
+    if (scale != null) Text(scale, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelSmall)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        TextButton(onClick = onUndoPoint) { Text("Undo point") }
+        FilledTonalButton(
+            onClick = onSaveArea,
+            enabled = areaPathValid,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        ) { Text("Save area") }
+        TextButton(onClick = onClear) { Text("Clear") }
+    }
 }
 
 @Composable
@@ -2336,12 +2681,14 @@ private fun EditorDialogs(
     formatMeasure: (PlanMark) -> String?,
     onJumpToMark: (MarkupListEntry) -> Unit,
     onMarkStatusChange: (drawingId: String, markId: String, status: PlanMarkStatus, now: Long) -> Unit,
+    onMarkStatusNoteChange: (drawingId: String, markId: String, status: PlanMarkStatus, note: String, now: Long) -> Unit,
     onSetFilteredStatus: (status: PlanMarkStatus, entries: List<MarkupListEntry>) -> Unit,
     onShareCsv: (fileName: String, subject: String, csv: String) -> Unit,
     onChangeVisibilityFilter: (MarkupVisibilityFilter) -> Unit,
     /** Named presets, saved from the style dialog and applied from the tool dock. */
     presetStore: MarkupPresetStore,
     onPresetSaved: (String) -> Unit,
+    onPresetDeleted: (String) -> Unit,
     onSession: (EditorSession) -> Unit,
     onCalibrationDraftChange: (List<StagedCalibrationRef>) -> Unit,
     onStartCalibrating: () -> Unit,
@@ -2530,6 +2877,7 @@ private fun EditorDialogs(
                     onDismiss = close,
                     presetStore = presetStore,
                     onPresetSaved = { message -> onPresetSaved(message) },
+                    onPresetDeleted = { message -> onPresetDeleted(message) },
                     onConfirm = { updated ->
                         if (targetMark != null) {
                             replaceMark(updated.applyTo(targetMark))
@@ -2620,6 +2968,7 @@ private fun EditorDialogs(
             editable = editable,
             onJump = onJumpToMark,
             onStatusChange = onMarkStatusChange,
+            onStatusNoteChange = onMarkStatusNoteChange,
             onSetFilteredStatus = { status, entries -> onSetFilteredStatus(status, entries) },
             onExportCsv = { csv -> onShareCsv("$baseName markups.csv", "Markups", csv) },
             onDismiss = close,

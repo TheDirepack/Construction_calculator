@@ -123,9 +123,11 @@ object PlanExports {
 
     /**
      * Exports the drawing's markups as Bluebeam-compatible ISO 32000 annotations embedded in a copy
-     * of [source] (the original file is never modified; the copy is written to [out]). The result
-     * opens in Bluebeam Revu with live count groups, calibrated measurements, review statuses, and
-     * renders correctly everywhere because every annotation carries an appearance stream.
+     * of [source] (the original file is never modified; the copy is written to [out]). When
+     * [pageIndex] is non-null, only that 0-based sheet is exported as a standalone 1-page PDF. The
+     * result opens in Bluebeam Revu with live count groups, calibrated measurements, review
+     * statuses, and renders correctly everywhere because every annotation carries an appearance
+     * stream.
      */
     fun writeBluebeamPdf(
         source: File,
@@ -134,12 +136,18 @@ object PlanExports {
         formatLength: (Quantity) -> String,
         cacheDir: File = File(System.getProperty("java.io.tmpdir") ?: "."),
         initPdfBox: () -> Unit = {},
+        pageIndex: Int? = null,
     ) {
         validateSourcePdf(source)
         initPdfBox()
         PDDocument.load(source, pdfBoxMemory(cacheDir, source.length())).use { original ->
             original.isAllSecurityToBeRemoved = true
-            BluebeamPdfWriter.annotate(original, drawing, formatLength)
+            BluebeamPdfWriter.annotate(original, drawing, formatLength, pageIndex = pageIndex)
+            if (pageIndex != null) {
+                for (i in original.numberOfPages - 1 downTo 0) {
+                    if (i != pageIndex) original.removePage(i)
+                }
+            }
             original.save(out)
         }
     }

@@ -5,11 +5,13 @@ import com.thedirepack.constructioncalc.core.measure.Dimension
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
 import com.thedirepack.constructioncalc.core.model.PlanCalibrationLayer
+import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind as Kind
+import com.thedirepack.constructioncalc.core.model.PlanPath
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReviewState
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
@@ -18,11 +20,16 @@ import com.thedirepack.constructioncalc.core.model.PlanZone
 import com.thedirepack.constructioncalc.core.model.StoredQuantity
 import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSFloat
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSNumber
+import com.tom_roush.pdfbox.cos.COSObject
+import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationUnknown
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -85,18 +92,25 @@ class BluebeamPdfAnnotationsTest {
         status = status,
     )
 
-    private fun export(drawing: PlanDrawing, source: File): File {
+    private fun export(drawing: PlanDrawing, source: File, pageIndex: Int? = null): File {
         val out = ByteArrayOutputStream()
         PlanExports.writeBluebeamPdf(
             source = source,
             drawing = drawing,
             out = out,
-            formatLength = { q -> String.format("%.2f in", q.value.toDouble()) },
+            formatLength = { q -> String.format(java.util.Locale.US, "%.2f in", q.value.toDouble()) },
             cacheDir = temp.root,
+            pageIndex = pageIndex,
         )
-        val exported = temp.newFile("exported-${source.name}")
+        val exported = temp.newFile("exported-${java.util.UUID.randomUUID()}-${source.name}")
         exported.writeBytes(out.toByteArray())
         return exported
+    }
+
+    private fun resolveDict(base: com.tom_roush.pdfbox.cos.COSBase?): COSDictionary? = when (base) {
+        is COSDictionary -> base
+        is COSObject -> base.getObject() as? COSDictionary
+        else -> null
     }
 
     // --- Round trips ---------------------------------------------------------
@@ -111,21 +125,29 @@ class BluebeamPdfAnnotationsTest {
                 symbolMark(0, 120.0, 140.0, "Duplex", PlanMarkStatus.VERIFIED),
                 symbolMark(0, 200.0, 160.0, "Duplex", PlanMarkStatus.VERIFIED),
                 symbolMark(0, 260.0, 105.0, "Duplex", PlanMarkStatus.VERIFIED),
-                symbolMark(0, 320.0, 400.0, "8AT"),
+                symbolMark(0, 320.0, 400.0, "8AT", PlanMarkStatus.OPEN),
                 PlanMark(
                     page = 0, kind = PlanMarkKind.DIMENSION,
                     points = listOf(PlanPoint(100.0, 500.0), PlanPoint(532.0, 500.0)),
                     text = "12'-1/8\"", arrowStyle = PlanArrowStyle.BOTH, color = 0xFF08765D,
+                    status = PlanMarkStatus.IN_PROGRESS,
                 ),
                 PlanMark(
                     page = 0, kind = PlanMarkKind.CALLOUT,
                     points = listOf(PlanPoint(90.0, 320.0), PlanPoint(200.0, 380.0)),
                     text = "L4B-2,4,6,8\nPanel", color = 0xFFB00020,
+                    status = PlanMarkStatus.RESOLVED,
                 ),
                 PlanMark(
                     page = 0, kind = PlanMarkKind.CLOUD,
                     points = listOf(PlanPoint(400.0, 200.0), PlanPoint(560.0, 320.0)),
+                    text = "", color = 0xFFCC3300, fillColor = 0x33CC3300, fillOpacity = 0.2f,
+                ),
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.CLOUD_CALLOUT,
+                    points = listOf(PlanPoint(420.0, 340.0), PlanPoint(580.0, 440.0)),
                     text = "Revision 2", color = 0xFFCC3300, fillColor = 0x33CC3300, fillOpacity = 0.2f,
+                    width = 12.0, status = PlanMarkStatus.IN_PROGRESS,
                 ),
                 PlanMark(
                     page = 0, kind = PlanMarkKind.RECTANGLE,
@@ -137,12 +159,36 @@ class BluebeamPdfAnnotationsTest {
                     points = listOf(PlanPoint(620.0, 520.0)),
                     text = "Verify torque on all breakers", width = 14.0, color = 0xFF333333,
                 ),
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.INK,
+                    points = listOf(PlanPoint(50.0, 50.0), PlanPoint(90.0, 80.0), PlanPoint(140.0, 65.0)),
+                    width = 3.0, color = 0xFF155CBD, opacity = 0.9f,
+                    status = PlanMarkStatus.RESOLVED,
+                ),
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.HIGHLIGHT,
+                    points = listOf(PlanPoint(70.0, 220.0), PlanPoint(210.0, 220.0)),
+                    width = 14.0, color = 0xFFFFE43C, opacity = 0.35f,
+                    status = PlanMarkStatus.VERIFIED,
+                ),
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.LINE,
+                    points = listOf(PlanPoint(300.0, 40.0), PlanPoint(450.0, 80.0)),
+                    width = 2.5, color = 0xFF222222, dash = PlanDashStyle.DASHED,
+                    arrowStyle = PlanArrowStyle.NONE,
+                ),
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.ARROW,
+                    points = listOf(PlanPoint(300.0, 120.0), PlanPoint(450.0, 160.0)),
+                    width = 3.0, color = 0xFFD32F2F, dash = PlanDashStyle.DOTTED,
+                    arrowStyle = PlanArrowStyle.FILLED_END, status = PlanMarkStatus.IN_PROGRESS,
+                ),
             ),
         )
         val exported = export(drawing, pdf)
         val result = BluebeamPdfReader.read(exported)
 
-        assertEquals(9, result.marks.size)
+        assertEquals(14, result.marks.size)
         // Count groups
         val duplex = result.countGroups.single { it.label == "Duplex" }
         assertEquals(3, duplex.pinMarkIds.size)
@@ -172,6 +218,7 @@ class BluebeamPdfAnnotationsTest {
         assertEquals(100.0, dim.mark!!.points[0].x, 0.5)
         assertEquals(500.0, dim.mark.points[0].y, 0.5)
         assertEquals(PlanArrowStyle.BOTH, dim.mark.arrowStyle)
+        assertEquals(PlanMarkStatus.IN_PROGRESS, dim.mark.status)
 
         // Callout
         val callout = result.callouts.single()
@@ -180,14 +227,24 @@ class BluebeamPdfAnnotationsTest {
         assertEquals(320.0, callout.points[0].y, 0.75)
         assertEquals(200.0, callout.points[1].x, 0.75)
         assertEquals(380.0, callout.points[1].y, 0.75)
+        assertEquals(PlanMarkStatus.RESOLVED, callout.status)
 
-        // Cloud / rectangle / text box
-        val cloud = result.clouds.single()
-        assertEquals("Revision 2", cloud.text)
-        assertEquals(400.0, cloud.points[0].x, 0.75)
-        assertEquals(200.0, cloud.points[0].y, 0.75)
-        assertEquals(560.0, cloud.points[1].x, 0.75)
-        assertEquals(320.0, cloud.points[1].y, 0.75)
+        // Cloud (empty text) & Cloud Callout (note text)
+        val plainCloud = result.marks.single { it.kind == Kind.CLOUD }
+        assertEquals("", plainCloud.text)
+        assertEquals(400.0, plainCloud.points[0].x, 0.75)
+        assertEquals(200.0, plainCloud.points[0].y, 0.75)
+        assertEquals(560.0, plainCloud.points[1].x, 0.75)
+        assertEquals(320.0, plainCloud.points[1].y, 0.75)
+
+        val cloudCallout = result.cloudCallouts.single()
+        assertEquals(Kind.CLOUD_CALLOUT, cloudCallout.kind)
+        assertEquals("Revision 2", cloudCallout.text)
+        assertEquals(420.0, cloudCallout.points[0].x, 0.75)
+        assertEquals(340.0, cloudCallout.points[0].y, 0.75)
+        assertEquals(580.0, cloudCallout.points[1].x, 0.75)
+        assertEquals(440.0, cloudCallout.points[1].y, 0.75)
+        assertEquals(PlanMarkStatus.IN_PROGRESS, cloudCallout.status)
 
         val rect = result.rectangles.single()
         assertEquals(500.0, rect.points[0].x, 0.75)
@@ -197,7 +254,43 @@ class BluebeamPdfAnnotationsTest {
         assertEquals("Verify torque on all breakers", text.text)
         assertEquals(620.0, text.points[0].x, 1.0)
 
-        // Text boxes and pins carry VERIFIED/OPEN statuses; nothing crashes on the replies.
+        // Ink
+        val ink = result.inks.single()
+        assertEquals(Kind.INK, ink.kind)
+        assertEquals(3, ink.points.size)
+        assertEquals(50.0, ink.points[0].x, 0.5)
+        assertEquals(140.0, ink.points[2].x, 0.5)
+        assertEquals(3.0, ink.width, 0.1)
+        assertEquals(0.9f, ink.opacity, 0.02f)
+        assertEquals(PlanMarkStatus.RESOLVED, ink.status)
+
+        // Highlight
+        val highlight = result.highlights.single()
+        assertEquals(Kind.HIGHLIGHT, highlight.kind)
+        assertEquals(2, highlight.points.size)
+        assertEquals(70.0, highlight.points[0].x, 0.5)
+        assertEquals(210.0, highlight.points[1].x, 0.5)
+        assertEquals(14.0, highlight.width, 0.1)
+        assertEquals(0.35f, highlight.opacity, 0.02f)
+        assertEquals(PlanMarkStatus.VERIFIED, highlight.status)
+
+        // Line
+        val line = result.lines.single()
+        assertEquals(Kind.LINE, line.kind)
+        assertEquals(PlanArrowStyle.NONE, line.arrowStyle)
+        assertEquals(PlanDashStyle.DASHED, line.dash)
+        assertEquals(2.5, line.width, 0.1)
+        assertEquals(300.0, line.points[0].x, 0.5)
+        assertEquals(450.0, line.points[1].x, 0.5)
+
+        // Arrow
+        val arrow = result.arrows.single()
+        assertEquals(Kind.ARROW, arrow.kind)
+        assertEquals(PlanArrowStyle.FILLED_END, arrow.arrowStyle)
+        assertEquals(PlanDashStyle.DOTTED, arrow.dash)
+        assertEquals(3.0, arrow.width, 0.1)
+        assertEquals(PlanMarkStatus.IN_PROGRESS, arrow.status)
+
         assertTrue(result.warnings.isEmpty())
     }
 
@@ -800,5 +893,476 @@ class BluebeamPdfAnnotationsTest {
         val merged = drawing.copy(marks = drawing.marks + result.marks)
         assertEquals(2, merged.marks.size)
         assertTrue(merged.marks.all { it.kind == Kind.SYMBOL })
+    }
+
+    // --- New ISO 32000 parity coverage ───────────────────────────────────────
+
+    @Test
+    fun `highlight writes ExtGState Multiply blend mode and round-trips`() {
+        val pdf = createSourcePdf("highlight.pdf")
+        val drawing = PlanDrawing(
+            name = "Highlight.pdf",
+            sha256 = "a".repeat(64),
+            marks = listOf(
+                PlanMark(
+                    page = 0,
+                    kind = PlanMarkKind.HIGHLIGHT,
+                    points = listOf(PlanPoint(100.0, 150.0), PlanPoint(260.0, 150.0), PlanPoint(320.0, 180.0)),
+                    width = 16.0,
+                    color = 0xFFFFEB3B, // opaque yellow -> writer clamps to 0.35f translucent
+                ),
+                PlanMark(
+                    page = 0,
+                    kind = PlanMarkKind.INK,
+                    points = listOf(PlanPoint(50.0, 50.0)), // single-point dot
+                    width = 4.0,
+                    color = 0xFF155CBD,
+                ),
+            ),
+        )
+        val exported = export(drawing, pdf)
+        PDDocument.load(exported).use { doc ->
+            val annots = doc.getPage(0).annotations.map { it.cosObject }
+            assertEquals(2, annots.size)
+            val hl = annots.single { it.getString(COSName.getPDFName("Subj")) == "Highlight" }
+            assertEquals("Ink", hl.getNameAsString(COSName.SUBTYPE))
+            assertEquals(0.35f, (hl.getDictionaryObject(COSName.getPDFName("CA")) as COSNumber).floatValue(), 0.01f)
+            val ap = resolveDict(hl.getDictionaryObject(COSName.AP))!!
+            val nStream = resolveDict(ap.getDictionaryObject(COSName.N)) as COSStream
+            val res = resolveDict(nStream.getDictionaryObject(COSName.RESOURCES))!!
+            val extGs = resolveDict(res.getDictionaryObject(COSName.EXT_G_STATE))!!
+            val gs1 = resolveDict(extGs.getDictionaryObject(COSName.getPDFName("GS1")))!!
+            assertEquals("Multiply", gs1.getNameAsString(COSName.getPDFName("BM")))
+            assertEquals(0.35f, (gs1.getDictionaryObject(COSName.getPDFName("CA")) as COSNumber).floatValue(), 0.01f)
+        }
+
+        val imported = BluebeamPdfReader.read(exported)
+        assertEquals(2, imported.marks.size)
+        assertEquals(1, imported.highlights.size)
+        assertEquals(1, imported.inks.size)
+        assertEquals(0.35f, imported.highlights.single().opacity, 0.01f)
+        assertEquals(1, imported.inks.single().points.size)
+    }
+
+    @Test
+    fun `reader treats translucent Multiply Ink annotation as HIGHLIGHT even without Subj`() {
+        val pdf = createSourcePdf("ext-highlight.pdf")
+        PDDocument.load(pdf).use { doc ->
+            val page = doc.getPage(0)
+            val gs = COSDictionary().apply {
+                setName(COSName.TYPE, "ExtGState")
+                setFloat(COSName.CA, 0.4f)
+                setFloat(COSName.CA_NS, 0.4f)
+                setName(COSName.getPDFName("BM"), "Multiply")
+            }
+            val resources = COSDictionary().apply {
+                setItem(COSName.EXT_G_STATE, COSDictionary().apply { setItem(COSName.getPDFName("GS1"), gs) })
+            }
+            val stream = com.tom_roush.pdfbox.pdmodel.common.PDStream(doc).apply {
+                createOutputStream().use { it.write("/GS1 gs 0 0 m 100 0 l S".toByteArray()) }
+            }
+            val form = com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject(stream).apply {
+                bBox = PDRectangle(0f, 0f, 100f, 20f)
+                cosObject.setItem(COSName.RESOURCES, resources)
+            }
+            val ink = COSDictionary().apply {
+                setItem(COSName.TYPE, COSName.ANNOT)
+                setName(COSName.SUBTYPE, "Ink")
+                setString(COSName.getPDFName("NM"), "EXTHIGHLIGHTAAAA")
+                setInt(COSName.F, 4)
+                setFloat(COSName.CA, 0.4f)
+                setItem(COSName.RECT, COSArray().apply { listOf(90f, 90f, 210f, 120f).forEach { add(COSFloat(it)) } })
+                setItem(COSName.getPDFName("InkList"), COSArray().apply {
+                    add(COSArray().apply { listOf(100f, 100f, 200f, 100f).forEach { add(COSFloat(it)) } })
+                })
+                setItem(COSName.AP, COSDictionary().apply { setItem(COSName.N, form) })
+            }
+            page.annotations = listOf(PDAnnotationUnknown(ink))
+            doc.save(pdf)
+        }
+        val result = BluebeamPdfReader.read(pdf)
+        val mark = result.highlights.single()
+        assertEquals(Kind.HIGHLIGHT, mark.kind)
+        assertEquals(0.4f, mark.opacity, 0.01f)
+    }
+
+    @Test
+    fun `line and arrow round-trip all arrow styles and dash patterns`() {
+        val pdf = createSourcePdf("lines-arrows.pdf")
+        val marks = listOf(
+            PlanMark(
+                page = 0, kind = Kind.LINE,
+                points = listOf(PlanPoint(40.0, 40.0), PlanPoint(200.0, 40.0)),
+                dash = PlanDashStyle.SOLID, arrowStyle = PlanArrowStyle.NONE,
+            ),
+            PlanMark(
+                page = 0, kind = Kind.ARROW,
+                points = listOf(PlanPoint(40.0, 80.0), PlanPoint(200.0, 80.0)),
+                dash = PlanDashStyle.DASHED, arrowStyle = PlanArrowStyle.END,
+            ),
+            PlanMark(
+                page = 0, kind = Kind.ARROW,
+                points = listOf(PlanPoint(40.0, 120.0), PlanPoint(200.0, 120.0)),
+                dash = PlanDashStyle.DOTTED, arrowStyle = PlanArrowStyle.BOTH,
+            ),
+            PlanMark(
+                page = 0, kind = Kind.ARROW,
+                points = listOf(PlanPoint(40.0, 160.0), PlanPoint(200.0, 160.0)),
+                dash = PlanDashStyle.SOLID, arrowStyle = PlanArrowStyle.FILLED_END,
+            ),
+            PlanMark(
+                page = 0, kind = Kind.ARROW,
+                points = listOf(PlanPoint(40.0, 200.0), PlanPoint(200.0, 200.0)),
+                dash = PlanDashStyle.DASHED, arrowStyle = PlanArrowStyle.FILLED_BOTH,
+            ),
+        )
+        val exported = export(PlanDrawing(name = "Lines.pdf", sha256 = "b".repeat(64), marks = marks), pdf)
+        PDDocument.load(exported).use { doc ->
+            val dicts = doc.getPage(0).annotations.map { it.cosObject }
+            assertEquals(5, dicts.size)
+            assertTrue(dicts.all { it.getNameAsString(COSName.SUBTYPE) == "Line" })
+            assertTrue(dicts.all { it.getNameAsString(COSName.getPDFName("IT")) == null })
+            assertTrue(dicts.all { it.containsKey(COSName.AP) })
+            val dashedBs = resolveDict(dicts[1].getDictionaryObject(COSName.getPDFName("BS")))!!
+            assertEquals("D", dashedBs.getNameAsString(COSName.getPDFName("S")))
+            assertTrue((dashedBs.getCOSArray(COSName.D)?.size() ?: 0) == 2)
+        }
+        val result = BluebeamPdfReader.read(exported)
+        assertEquals(1, result.lines.size)
+        assertEquals(4, result.arrows.size)
+        assertEquals(PlanArrowStyle.NONE, result.lines.single().arrowStyle)
+        assertEquals(PlanDashStyle.SOLID, result.lines.single().dash)
+        assertEquals(
+            listOf(PlanArrowStyle.END, PlanArrowStyle.BOTH, PlanArrowStyle.FILLED_END, PlanArrowStyle.FILLED_BOTH),
+            result.arrows.map { it.arrowStyle },
+        )
+        assertEquals(
+            listOf(PlanDashStyle.DASHED, PlanDashStyle.DOTTED, PlanDashStyle.SOLID, PlanDashStyle.DASHED),
+            result.arrows.map { it.dash },
+        )
+    }
+
+    @Test
+    fun `all four PlanMarkStatus values round-trip including IN_PROGRESS`() {
+        val pdf = createSourcePdf("statuses.pdf")
+        val drawing = PlanDrawing(
+            name = "Statuses.pdf",
+            sha256 = "c".repeat(64),
+            marks = listOf(
+                symbolMark(0, 80.0, 80.0, "GroupOpen", PlanMarkStatus.OPEN),
+                symbolMark(0, 140.0, 80.0, "GroupInProg", PlanMarkStatus.IN_PROGRESS),
+                symbolMark(0, 200.0, 80.0, "GroupResolved", PlanMarkStatus.RESOLVED),
+                symbolMark(0, 260.0, 80.0, "GroupVerified", PlanMarkStatus.VERIFIED),
+                PlanMark(
+                    page = 0, kind = Kind.TEXT,
+                    points = listOf(PlanPoint(100.0, 200.0)),
+                    text = "InProgNote", status = PlanMarkStatus.IN_PROGRESS,
+                ),
+            ),
+        )
+        val exported = export(drawing, pdf)
+        PDDocument.load(exported).use { doc ->
+            val dicts = doc.getPage(0).annotations.map { it.cosObject }
+            val inProgressReplies = dicts.filter {
+                it.getNameAsString(COSName.SUBTYPE) == "Text" &&
+                    it.getInt(COSName.F) == 30 &&
+                    it.getString(COSName.getPDFName("State")) == "InProgress"
+            }
+            assertEquals(2, inProgressReplies.size)
+            for (reply in inProgressReplies) {
+                assertEquals("Review", reply.getString(COSName.getPDFName("StateModel")))
+                assertEquals("In progress set by Construction Calc", reply.getString(COSName.CONTENTS))
+            }
+        }
+        val result = BluebeamPdfReader.read(exported)
+        assertEquals(PlanMarkStatus.OPEN, result.countGroups.single { it.label == "GroupOpen" }.status)
+        assertEquals(PlanMarkStatus.IN_PROGRESS, result.countGroups.single { it.label == "GroupInProg" }.status)
+        assertEquals(PlanMarkStatus.RESOLVED, result.countGroups.single { it.label == "GroupResolved" }.status)
+        assertEquals(PlanMarkStatus.VERIFIED, result.countGroups.single { it.label == "GroupVerified" }.status)
+        assertEquals(PlanMarkStatus.IN_PROGRESS, result.textBoxes.single().status)
+    }
+
+    @Test
+    fun `saved PlanPath polylines and polygons export as PolyLineDimension and PolygonDimension`() {
+        val pdf = createSourcePdf("paths.pdf")
+        // 1/720 in per pt -> 720 pt = 1 in (or let's use 1/6 in/pt -> 6 pt = 1 in, i.e. 72 pt = 12 in = 1 ft -> 1/864 ft/pt)
+        val calibration = PlanCalibrationLayer(preset = StoredQuantity.of(Quantity.inches(Rational.of(1, 6))))
+        val polyLine = PlanPath(
+            page = 0,
+            points = listOf(PlanPoint(100.0, 100.0), PlanPoint(220.0, 100.0), PlanPoint(220.0, 190.0)),
+            closed = false,
+        )
+        val polygon = PlanPath(
+            page = 0,
+            points = listOf(
+                PlanPoint(300.0, 100.0),
+                PlanPoint(420.0, 100.0),
+                PlanPoint(420.0, 220.0),
+                PlanPoint(300.0, 220.0),
+            ),
+            closed = true,
+        )
+        val drawing = PlanDrawing(
+            name = "Paths.pdf",
+            sha256 = "d".repeat(64),
+            calibration = calibration,
+            paths = listOf(polyLine, polygon),
+        )
+        val exported = export(drawing, pdf)
+        PDDocument.load(exported).use { doc ->
+            val dicts = doc.getPage(0).annotations.map { it.cosObject }
+            assertEquals(2, dicts.size)
+            val pl = dicts.single { it.getNameAsString(COSName.SUBTYPE) == "PolyLine" }
+            assertEquals("PolyLineDimension", pl.getNameAsString(COSName.getPDFName("IT")))
+            assertTrue(pl.containsKey(COSName.AP))
+            assertEquals("RL", resolveDict(pl.getDictionaryObject(COSName.getPDFName("Measure")))?.getNameAsString(COSName.SUBTYPE))
+            assertEquals(6, pl.getCOSArray(COSName.getPDFName("Vertices"))?.size())
+
+            val pg = dicts.single { it.getNameAsString(COSName.SUBTYPE) == "Polygon" }
+            assertEquals("PolygonDimension", pg.getNameAsString(COSName.getPDFName("IT")))
+            assertTrue(pg.containsKey(COSName.AP))
+            assertEquals("RL", resolveDict(pg.getDictionaryObject(COSName.getPDFName("Measure")))?.getNameAsString(COSName.SUBTYPE))
+            assertEquals(8, pg.getCOSArray(COSName.getPDFName("Vertices"))?.size())
+            assertTrue(pg.getString(COSName.CONTENTS).contains("Area"))
+            assertTrue(pg.getString(COSName.CONTENTS).contains("Perimeter"))
+        }
+
+        val result = BluebeamPdfReader.read(exported)
+        assertEquals(2, result.dimensions.size)
+        val lineDim = result.dimensions.single { !it.area }
+        // (120 + 90) pt * (1/6 in/pt) = 35 in = 35/12 ft
+        assertEquals(35.0 / 12.0, lineDim.measured!!, 1e-4)
+        assertEquals("'", lineDim.unit)
+
+        val areaDim = result.dimensions.single { it.area }
+        // (120 * 1/6 in) * (120 * 1/6 in) = 20 in * 20 in = 400 sq in = 400/144 sq ft
+        assertEquals(400.0 / 144.0, areaDim.measured!!, 1e-4)
+        assertEquals("'²", areaDim.unit)
+    }
+
+    @Test
+    fun `anisotropic Measure X and Y scales compute accurate lengths and areas`() {
+        val pdf = createSourcePdf("anisotropic.pdf")
+        PDDocument.load(pdf).use { doc ->
+            val page = doc.getPage(0)
+            fun nf(c: Float) = COSDictionary().apply {
+                setName(COSName.TYPE, "NumberFormat")
+                setString(COSName.U, "'")
+                setFloat(COSName.C, c)
+            }
+            val measure = COSDictionary().apply {
+                setName(COSName.TYPE, "Measure")
+                setName(COSName.SUBTYPE, "RL")
+                setItem(COSName.getPDFName("X"), COSArray().apply { add(nf(0.1f)) })
+                setItem(COSName.getPDFName("Y"), COSArray().apply { add(nf(0.2f)) })
+            }
+            // Vertical LineDimension of 100 pt -> should use Y = 0.2 -> 20 ft (NOT X = 0.1 -> 10 ft)
+            val vLine = COSDictionary().apply {
+                setItem(COSName.TYPE, COSName.ANNOT)
+                setName(COSName.SUBTYPE, "Line")
+                setName(COSName.getPDFName("IT"), "LineDimension")
+                setString(COSName.getPDFName("NM"), "ANISOLINEAAAAAAA")
+                setInt(COSName.F, 4)
+                setItem(COSName.L, COSArray().apply { listOf(100f, 100f, 100f, 200f).forEach { add(COSFloat(it)) } })
+                setItem(COSName.RECT, COSArray().apply { listOf(95f, 95f, 105f, 205f).forEach { add(COSFloat(it)) } })
+                setString(COSName.CONTENTS, "20'-0\"")
+                setItem(COSName.getPDFName("Measure"), measure)
+            }
+            // Diagonal PolyLineDimension: (0,0)->(30,0)->(30,40): 30*0.1 + 40*0.2 = 3 + 8 = 11 ft
+            val polyLine = COSDictionary().apply {
+                setItem(COSName.TYPE, COSName.ANNOT)
+                setName(COSName.SUBTYPE, "PolyLine")
+                setName(COSName.getPDFName("IT"), "PolyLineDimension")
+                setString(COSName.getPDFName("NM"), "ANISOPLINEAAAAAA")
+                setInt(COSName.F, 4)
+                setItem(COSName.getPDFName("Vertices"), COSArray().apply {
+                    listOf(200f, 100f, 230f, 100f, 230f, 140f).forEach { add(COSFloat(it)) }
+                })
+                setItem(COSName.RECT, COSArray().apply { listOf(195f, 95f, 235f, 145f).forEach { add(COSFloat(it)) } })
+                setString(COSName.CONTENTS, "11'-0\"")
+                setItem(COSName.getPDFName("Measure"), measure)
+            }
+            // 100x50 PolygonDimension: 100*50 * 0.1 * 0.2 = 100 sq ft
+            val polygon = COSDictionary().apply {
+                setItem(COSName.TYPE, COSName.ANNOT)
+                setName(COSName.SUBTYPE, "Polygon")
+                setName(COSName.getPDFName("IT"), "PolygonDimension")
+                setString(COSName.getPDFName("NM"), "ANISOPOLYAAAAAAA")
+                setInt(COSName.F, 4)
+                setItem(COSName.getPDFName("Vertices"), COSArray().apply {
+                    listOf(300f, 100f, 400f, 100f, 400f, 150f, 300f, 150f).forEach { add(COSFloat(it)) }
+                })
+                setItem(COSName.RECT, COSArray().apply { listOf(295f, 95f, 405f, 155f).forEach { add(COSFloat(it)) } })
+                setString(COSName.CONTENTS, "100 sf")
+                setItem(COSName.getPDFName("Measure"), measure)
+            }
+            page.annotations = listOf(
+                PDAnnotationUnknown(vLine),
+                PDAnnotationUnknown(polyLine),
+                PDAnnotationUnknown(polygon),
+            )
+            doc.save(pdf)
+        }
+        val result = BluebeamPdfReader.read(pdf)
+        assertEquals(3, result.dimensions.size)
+        assertEquals(20.0, result.dimensions[0].measured!!, 1e-4)
+        assertEquals(11.0, result.dimensions[1].measured!!, 1e-4)
+        assertEquals(100.0, result.dimensions[2].measured!!, 1e-3)
+    }
+
+    @Test
+    fun `repeated Bluebeam exports deduplicate VP entries by Name and BBox`() {
+        val pdf = createSourcePdf("vp-dedupe.pdf")
+        // Pre-seed an unrelated AutoCAD viewport so we verify it is preserved.
+        PDDocument.load(pdf).use { doc ->
+            val externalVp = COSDictionary().apply {
+                setName(COSName.TYPE, "Viewport")
+                setString(COSName.NAME, "ExternalCAD")
+                setItem(COSName.getPDFName("BBox"), COSArray().apply { listOf(0f, 0f, 800f, 600f).forEach { add(COSFloat(it)) } })
+            }
+            doc.getPage(0).cosObject.setItem(COSName.getPDFName("VP"), COSArray().apply { add(externalVp) })
+            doc.save(pdf)
+        }
+        val zone = PlanZone(
+            name = "Detail A",
+            page = 0,
+            first = PlanPoint(50.0, 60.0),
+            second = PlanPoint(350.0, 260.0),
+            preset = StoredQuantity.of(Quantity.inches(Rational.of(1, 720))),
+        )
+        val drawing = PlanDrawing(
+            name = "Dedupe.pdf",
+            sha256 = "e".repeat(64),
+            zones = listOf(zone),
+        )
+        val firstExport = export(drawing, pdf)
+        val secondExport = export(drawing, firstExport)
+
+        PDDocument.load(secondExport).use { doc ->
+            val vp = doc.getPage(0).cosObject.getCOSArray(COSName.getPDFName("VP"))
+            assertNotNull(vp)
+            assertEquals("ExternalCAD + Detail A should not accumulate duplicates", 2, vp.size())
+            val names = (0 until vp.size()).map { resolveDict(vp.get(it))?.getString(COSName.NAME) }
+            assertEquals(listOf("ExternalCAD", "Detail A"), names)
+        }
+    }
+
+    @Test
+    fun `single-page writeBluebeamPdf exports only that page as a 1-page PDF`() {
+        val pdf = createSourcePdf("multipage.pdf", pageCount = 3)
+        val drawing = PlanDrawing(
+            name = "Multi.pdf",
+            sha256 = "f".repeat(64),
+            zones = listOf(
+                PlanZone(
+                    name = "Sheet2Zone",
+                    page = 1,
+                    first = PlanPoint(20.0, 20.0),
+                    second = PlanPoint(220.0, 220.0),
+                    preset = StoredQuantity.of(Quantity.inches(Rational.of(1, 720))),
+                ),
+            ),
+            marks = listOf(
+                symbolMark(0, 100.0, 100.0, "Sheet1Only"),
+                symbolMark(1, 150.0, 150.0, "Sheet2Pin"),
+                PlanMark(
+                    page = 1, kind = Kind.CALLOUT,
+                    points = listOf(PlanPoint(80.0, 200.0), PlanPoint(200.0, 250.0)),
+                    text = "Sheet 2 Note", status = PlanMarkStatus.IN_PROGRESS,
+                ),
+                symbolMark(2, 200.0, 200.0, "Sheet3Only"),
+            ),
+            paths = listOf(
+                PlanPath(page = 1, points = listOf(PlanPoint(40.0, 40.0), PlanPoint(140.0, 40.0)), closed = false),
+            ),
+        )
+        val singlePage = export(drawing, pdf, pageIndex = 1)
+        PDDocument.load(singlePage).use { doc ->
+            assertEquals(1, doc.numberOfPages)
+            assertNotNull(doc.getPage(0).cosObject.getCOSArray(COSName.getPDFName("VP")))
+        }
+        val result = BluebeamPdfReader.read(singlePage)
+        assertEquals(3, result.marks.size)
+        assertTrue(result.marks.all { it.page == 0 })
+        assertEquals("Sheet2Pin", result.countGroups.single().label)
+        assertEquals("Sheet 2 Note", result.callouts.single().text)
+        assertEquals(PlanMarkStatus.IN_PROGRESS, result.callouts.single().status)
+        assertEquals(1, result.dimensions.size)
+        assertTrue(result.warnings.isEmpty())
+
+        assertThrows(IOException::class.java) {
+            export(drawing, pdf, pageIndex = 5)
+        }
+    }
+
+    @Test
+    fun `new annotation kinds and paths round-trip across rotations and crop box`() {
+        val rotations = listOf(0, 90, 180, 270)
+        val crop = PDRectangle(40f, 50f, 660f, 470f)
+        val calibration = PlanCalibrationLayer(preset = StoredQuantity.of(Quantity.inches(Rational.of(1, 12))))
+        for (rotation in rotations) {
+            val pdf = createSourcePdf(
+                "rot-new-$rotation.pdf",
+                pageCount = 1,
+                mediaBox = PDRectangle(0f, 0f, 720f, 540f),
+                cropBox = crop,
+                rotations = listOf(rotation),
+            )
+            val dispW = if (rotation == 90 || rotation == 270) crop.height else crop.width
+            val dispH = if (rotation == 90 || rotation == 270) crop.width else crop.height
+            val inkPts = listOf(PlanPoint(dispW * 0.1, dispH * 0.2), PlanPoint(dispW * 0.3, dispH * 0.25))
+            val hlPts = listOf(PlanPoint(dispW * 0.2, dispH * 0.4), PlanPoint(dispW * 0.5, dispH * 0.4))
+            val arrowPts = listOf(PlanPoint(dispW * 0.15, dispH * 0.6), PlanPoint(dispW * 0.45, dispH * 0.7))
+            val ccA = PlanPoint(dispW * 0.55, dispH * 0.2)
+            val ccB = PlanPoint(dispW * 0.85, dispH * 0.45)
+            val pathPts = listOf(
+                PlanPoint(dispW * 0.6, dispH * 0.6),
+                PlanPoint(dispW * 0.8, dispH * 0.6),
+                PlanPoint(dispW * 0.8, dispH * 0.8),
+            )
+            val drawing = PlanDrawing(
+                name = "rot-new.pdf",
+                sha256 = "0".repeat(64),
+                calibration = calibration,
+                marks = listOf(
+                    PlanMark(page = 0, kind = Kind.INK, points = inkPts, width = 2.0, color = 0xFF155CBD),
+                    PlanMark(page = 0, kind = Kind.HIGHLIGHT, points = hlPts, width = 10.0, color = 0xFFFFE43C, opacity = 0.35f),
+                    PlanMark(page = 0, kind = Kind.ARROW, points = arrowPts, arrowStyle = PlanArrowStyle.BOTH, dash = PlanDashStyle.DASHED),
+                    PlanMark(page = 0, kind = Kind.CLOUD_CALLOUT, points = listOf(ccA, ccB), text = "RFI 7"),
+                ),
+                paths = listOf(PlanPath(page = 0, points = pathPts, closed = true)),
+            )
+            val exported = export(drawing, pdf)
+            val result = BluebeamPdfReader.read(exported)
+
+            val ink = result.inks.single()
+            assertEquals("rot=$rotation ink x0", inkPts[0].x, ink.points[0].x, 0.75)
+            assertEquals("rot=$rotation ink y0", inkPts[0].y, ink.points[0].y, 0.75)
+            assertEquals("rot=$rotation ink x1", inkPts[1].x, ink.points[1].x, 0.75)
+            assertEquals("rot=$rotation ink y1", inkPts[1].y, ink.points[1].y, 0.75)
+
+            val hl = result.highlights.single()
+            assertEquals("rot=$rotation hl x0", hlPts[0].x, hl.points[0].x, 0.75)
+            assertEquals("rot=$rotation hl y0", hlPts[0].y, hl.points[0].y, 0.75)
+
+            val arrow = result.arrows.single()
+            assertEquals("rot=$rotation arrow x0", arrowPts[0].x, arrow.points[0].x, 0.75)
+            assertEquals("rot=$rotation arrow y0", arrowPts[0].y, arrow.points[0].y, 0.75)
+            assertEquals("rot=$rotation arrow x1", arrowPts[1].x, arrow.points[1].x, 0.75)
+            assertEquals("rot=$rotation arrow y1", arrowPts[1].y, arrow.points[1].y, 0.75)
+            assertEquals(PlanArrowStyle.BOTH, arrow.arrowStyle)
+
+            val cc = result.cloudCallouts.single()
+            assertEquals("RFI 7", cc.text)
+            assertEquals(minOf(ccA.x, ccB.x), cc.points[0].x, 0.75)
+            assertEquals(minOf(ccA.y, ccB.y), cc.points[0].y, 0.75)
+            assertEquals(maxOf(ccA.x, ccB.x), cc.points[1].x, 0.75)
+            assertEquals(maxOf(ccA.y, ccB.y), cc.points[1].y, 0.75)
+
+            val areaDim = result.dimensions.single { it.area }
+            val scaleInPerPt = 1.0 / 12.0
+            val expectedAreaSqFt = (0.5 * (dispW * 0.2 * scaleInPerPt) * (dispH * 0.2 * scaleInPerPt)) / 144.0
+            assertEquals("rot=$rotation polygon area", expectedAreaSqFt, areaDim.measured!!, 1e-3)
+        }
     }
 }

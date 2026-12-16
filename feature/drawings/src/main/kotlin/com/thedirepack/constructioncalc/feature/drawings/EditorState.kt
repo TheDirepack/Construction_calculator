@@ -7,6 +7,7 @@ import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMeasurement
+import com.thedirepack.constructioncalc.core.model.PlanPath
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanZone
@@ -32,6 +33,7 @@ internal enum class ToolGroup(val label: String) { TAKEOFF("Takeoff"), MARKUP("M
 internal enum class DrawingMode(val title: String, val hint: String, val group: ToolGroup) {
     Navigate("Pan", "Drag to pan. Pinch to zoom.", ToolGroup.TAKEOFF),
     Measure("Measure", "Place Point A then Point B (or drag if configured in settings).", ToolGroup.TAKEOFF),
+    Area("Area", "Tap corners of an area, then Finish to compute area and perimeter.", ToolGroup.TAKEOFF),
     Route("Route", "Aim and release points along a conduit route to measure legs and bends.", ToolGroup.TAKEOFF),
     Adjust("Select", "Tap a markup or measurement to select it. Drag the sheet to pan.", ToolGroup.TAKEOFF),
     Reference("Calibrate", "Place known dimensions, adjust endpoints, then Submit calibration.", ToolGroup.TAKEOFF),
@@ -59,15 +61,15 @@ internal enum class DrawingMode(val title: String, val hint: String, val group: 
             this == Dimension || this == Cloud || this == CloudCallout
 
     val usesLoupe: Boolean
-        get() = this == Reference || this == Measure || this == Route || this == Adjust || this == Dimension
+        get() = this == Reference || this == Measure || this == Route || this == Area || this == Adjust || this == Dimension
 
     /** Spans and routes lock to 45° increments when the ortho-lock switch is on. */
     val supportsOrtho: Boolean
-        get() = usesSpan || this == Route
+        get() = usesSpan || this == Route || this == Area
 
     /** Placed points snap to the line map (with the measuring or the calibrating setting). */
     val snaps: Boolean
-        get() = this == Reference || this == Measure || this == Route || this == Adjust || this == Dimension
+        get() = this == Reference || this == Measure || this == Route || this == Area || this == Adjust || this == Dimension
 
     val isFreehand: Boolean
         get() = this == Pen || this == Highlight
@@ -215,7 +217,7 @@ internal object EditorActions {
             DrawingMode.Photo -> EditorOutcome(session.open(EditorDialog.PlacePhoto(point)))
             DrawingMode.DetailLink -> EditorOutcome(session.open(EditorDialog.PlaceDetailLink(point)))
             DrawingMode.Adjust, DrawingMode.Eraser -> EditorOutcome(session)
-            DrawingMode.Route -> addRoutePoint(session, drawing, point)
+            DrawingMode.Route, DrawingMode.Area -> addRoutePoint(session, drawing, point)
             DrawingMode.Pen, DrawingMode.Highlight -> EditorOutcome(session)
             else -> {
                 val first = session.firstPoint
@@ -230,18 +232,43 @@ internal object EditorActions {
         val previous = points.lastOrNull() ?: return EditorOutcome(session.withRoute(listOf(point)))
         if (previous == point) return EditorOutcome(session)
         val page = session.page
+        val isArea = session.mode == DrawingMode.Area
         if (drawing.crossesZoneBoundary(page, previous, point)) {
-            return EditorOutcome(session, message = "Split routes at override zone boundaries.")
+            return EditorOutcome(
+                session,
+                message = if (isArea) "Split area boundaries at override zone boundaries."
+                else "Split routes at override zone boundaries.",
+            )
         }
         if (drawing.calibrationFor(page, previous, point) == null) {
             val containing = drawing.zoneContaining(page, previous, point)
             return EditorOutcome(
                 session,
-                message = if (containing != null) "Calibrate “${containing.name}” before tracing inside it."
-                else "Calibrate the sheet (or pick a preset scale) before tracing a route.",
+                message = when {
+                    containing != null -> "Calibrate “${containing.name}” before tracing inside it."
+                    isArea -> "Calibrate the sheet (or pick a preset scale) before measuring an area."
+                    else -> "Calibrate the sheet (or pick a preset scale) before tracing a route."
+                },
             )
         }
         return EditorOutcome(session.withRoute(points + point))
+    }
+
+    /** Saves the active trace as a polyline or closed area polygon and switches to Select mode. */
+    fun saveTrace(session: EditorSession, closed: Boolean): Pair<EditorOutcome, PlanPath?> {
+        val path = PlanPath.fromTrace(session.page, session.routePoints, closed)
+        if (path == null) {
+            val message = if (closed) {
+                "Trace a simple polygon with 3 to ${PlanPath.MAX_VERTICES} vertices."
+            } else {
+                "Trace a path with 2 to ${PlanPath.MAX_VERTICES} vertices."
+            }
+            return EditorOutcome(session, message = message) to null
+        }
+        return EditorOutcome(
+            session = session.withMode(DrawingMode.Adjust),
+            change = { it.copy(paths = it.paths + path) },
+        ) to path
     }
 
     /** Two points of a span tool, tapped or dragged. */

@@ -302,6 +302,205 @@ private suspend fun extractPageText(
     stripper.writeText(pdf, output)
 }
 
+internal data class PdfTextHit(
+    val page: Int,
+    val left: Double,
+    val top: Double,
+    val right: Double,
+    val bottom: Double,
+    val text: String,
+)
+
+private val NullWriter = object : Writer() {
+    override fun write(cbuf: CharArray, off: Int, len: Int) = Unit
+    override fun flush() = Unit
+    override fun close() = Unit
+}
+
+private fun isSheetWhitespace(ch: Char): Boolean =
+    ch.isWhitespace() || Character.getType(ch) == Character.SPACE_SEPARATOR.toInt() ||
+        Character.getType(ch) == Character.LINE_SEPARATOR.toInt() ||
+        Character.getType(ch) == Character.PARAGRAPH_SEPARATOR.toInt()
+
+private fun mapCropUserPointToDisplay(
+    ux: Double,
+    uy: Double,
+    cropWidth: Double,
+    cropHeight: Double,
+    rotation: Int,
+): Pair<Double, Double> = when (rotation) {
+    90 -> uy to ux
+    180 -> (cropWidth - ux) to uy
+    270 -> (cropHeight - uy) to (cropWidth - ux)
+    else -> ux to (cropHeight - uy)
+}
+
+internal fun findPageTextHits(
+    file: File,
+    pageIndex: Int,
+    query: String,
+    cacheDir: File? = null,
+): List<PdfTextHit> {
+    val normQuery = normalizeSheetText(query)
+    if (normQuery.isEmpty() || pageIndex < 0 || !file.isFile) return emptyList()
+
+    val rawChars = StringBuilder()
+    val charPositions = ArrayList<TextPosition?>()
+    var cropWidth = 0.0
+    var cropHeight = 0.0
+    var pageRotation = 0
+
+    val doc = if (cacheDir != null) {
+        PDDocument.load(file, PlanExports.pdfBoxMemory(cacheDir, file.length()))
+    } else {
+        PDDocument.load(file)
+    }
+    doc.use { pdf ->
+        if (pageIndex !in 0 until pdf.numberOfPages) return emptyList()
+        val stripper = object : PDFTextStripper() {
+            override fun processPage(page: PDPage) {
+                val box = page.cropBox ?: page.mediaBox ?: return
+                cropWidth = box.width.toDouble()
+                cropHeight = box.height.toDouble()
+                val rawRot = ((page.rotation % 360) + 360) % 360
+                pageRotation = when {
+                    rawRot in 45..134 -> 90
+                    rawRot in 135..224 -> 180
+                    rawRot in 225..314 -> 270
+                    else -> 0
+                }
+                super.processPage(page)
+            }
+
+            override fun writeString(text: String, textPositions: MutableList<TextPosition>) {
+                if (text.isEmpty()) return
+                if (textPositions.size == text.length) {
+                    for (i in text.indices) {
+                        rawChars.append(text[i])
+                        charPositions.add(textPositions[i])
+                    }
+                    return
+                }
+                var charIdx = 0
+                for (tp in textPositions) {
+                    val count = tp.unicode?.length?.coerceAtLeast(1) ?: 1
+                    repeat(count) {
+                        if (charIdx < text.length) {
+                            rawChars.append(text[charIdx])
+                            charPositions.add(tp)
+                            charIdx++
+                        }
+                    }
+                }
+                val fallback = textPositions.lastOrNull()
+                while (charIdx < text.length) {
+                    rawChars.append(text[charIdx])
+                    charPositions.add(fallback)
+                    charIdx++
+                }
+            }
+
+            override fun writeString(text: String) {
+                for (ch in text) {
+                    rawChars.append(ch)
+                    charPositions.add(null)
+                }
+            }
+
+            override fun writeWordSeparator() {
+                rawChars.append(' ')
+                charPositions.add(null)
+            }
+
+            override fun writeLineSeparator() {
+                rawChars.append('\n')
+                charPositions.add(null)
+            }
+        }.apply {
+            sortByPosition = true
+            startPage = pageIndex + 1
+            endPage = pageIndex + 1
+        }
+        stripper.writeText(pdf, NullWriter)
+    }
+
+    if (cropWidth <= 0.0 || cropHeight <= 0.0 || rawChars.isEmpty()) return emptyList()
+
+    val normChars = StringBuilder(rawChars.length)
+    val normPositions = ArrayList<TextPosition?>(rawChars.length)
+    var pendingSpace = false
+    for (i in 0 until rawChars.length) {
+        val ch = rawChars[i]
+        if (isSheetWhitespace(ch)) {
+            if (normChars.isNotEmpty()) pendingSpace = true
+        } else {
+            if (pendingSpace) {
+                normChars.append(' ')
+                normPositions.add(null)
+                pendingSpace = false
+            }
+            normChars.append(ch)
+            normPositions.add(charPositions[i])
+        }
+    }
+
+    val normText = normChars.toString()
+    if (normText.length < normQuery.length) return emptyList()
+
+    val hits = mutableListOf<PdfTextHit>()
+    var searchFrom = 0
+    while (searchFrom <= normText.length - normQuery.length) {
+        val idx = normText.indexOf(normQuery, startIndex = searchFrom, ignoreCase = true)
+        if (idx < 0) break
+        val end = idx + normQuery.length
+        val matchedTps = (idx until end).mapNotNull { normPositions[it] }
+        if (matchedTps.isNotEmpty()) {
+            var minX = Double.POSITIVE_INFINITY
+            var minY = Double.POSITIVE_INFINITY
+            var maxX = Double.NEGATIVE_INFINITY
+            var maxY = Double.NEGATIVE_INFINITY
+            for (tp in matchedTps) {
+                val tm = tp.textMatrix
+                val tx = tm.translateX.toDouble()
+                val ty = tm.translateY.toDouble()
+                val ex = tp.endX.toDouble()
+                val ey = tp.endY.toDouble()
+                val sx = tm.shearX.toDouble()
+                val sy = tm.scaleY.toDouble()
+                val len = kotlin.math.hypot(sx, sy)
+                val ux = if (len > 1e-6) sx / len else 0.0
+                val uy = if (len > 1e-6) sy / len else 1.0
+                val h = (if (tp.height > 0f) tp.height else tp.fontSize * 0.75f).toDouble().coerceAtLeast(1.0)
+                val corners = arrayOf(
+                    tx to ty,
+                    ex to ey,
+                    (tx + ux * h) to (ty + uy * h),
+                    (ex + ux * h) to (ey + uy * h),
+                )
+                for ((cx, cy) in corners) {
+                    val (dx, dy) = mapCropUserPointToDisplay(cx, cy, cropWidth, cropHeight, pageRotation)
+                    if (dx < minX) minX = dx
+                    if (dy < minY) minY = dy
+                    if (dx > maxX) maxX = dx
+                    if (dy > maxY) maxY = dy
+                }
+            }
+            if (minX.isFinite() && minY.isFinite() && maxX > minX && maxY > minY) {
+                hits += PdfTextHit(
+                    page = pageIndex,
+                    left = minX,
+                    top = minY,
+                    right = maxX,
+                    bottom = maxY,
+                    text = normText.substring(idx, end),
+                )
+            }
+        }
+        searchFrom = end
+    }
+    return hits
+}
+
 internal data class PdfTextMatches(val pages: Set<Int> = emptySet(), val status: String? = null)
 
 private const val NO_SEARCHABLE_TEXT = "This PDF has no searchable text. You can label scanned sheets manually."
