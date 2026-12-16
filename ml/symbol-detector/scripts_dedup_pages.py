@@ -820,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
                              "propagation (default: <data-root>/1_blueprints)")
     parser.add_argument("--no-label-store", action="store_true",
                         help="skip reading the label stores (no warnings, no derived-empty)")
+    parser.add_argument("--list", type=Path, default=None,
+                        help="file with one PDF path per line: index exactly those (parallel shards)")
     parser.add_argument("--pdfs", type=Path, nargs="*", default=None,
                         help="index exactly these PDFs (partial run)")
     parser.add_argument("--limit", type=int, default=None,
@@ -845,7 +847,10 @@ def main(argv: list[str] | None = None) -> int:
     if store is not None:
         store = store.resolve()
 
-    pdfs = discover_pdfs(data_root, only=args.pdfs)
+    only = args.pdfs
+    if only is None and args.list:
+        only = [line.strip() for line in args.list.read_text().splitlines() if line.strip()]
+    pdfs = discover_pdfs(data_root, only=only)
     if args.limit is not None and args.pdfs is None:
         # Every already-cached PDF is free this run (its hashes are reused);
         # only not-yet-cached PDFs count against --limit.
