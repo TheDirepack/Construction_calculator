@@ -830,6 +830,8 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
         if digest is None:
             continue                    # hashing failed in the pre-pass
         cached = cached_pdfs.get(digest)
+        if isinstance(cached, dict) and cached.get("skipped_too_large"):
+            continue                    # already recorded as un-scannable here
         if cached is not None and isinstance(cached.get("pages"), list):
             handle(pdf, rel, digest, cached["pages"], "cached")
             from_cache += 1
@@ -844,8 +846,13 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
         if too_big:
             # Memory ceiling: a >45 MiB scan OOM-kills the pass on this machine.
             # Recorded as skipped so a bigger machine can scan them later; never cached.
-            skipped_large.append({"pdf": rel, "bytes": pdf.stat().st_size})
-            print(f"[dedup] skip-large {rel} ({pdf.stat().st_size/1048576:.0f} MiB)", file=sys.stderr)
+            size = pdf.stat().st_size
+            skipped_large.append({"pdf": rel, "bytes": size})
+            # Record the skip in the cache so the run's --limit selection moves
+            # past it: an unrecorded skip would be re-picked (and re-skipped) by
+            # every later chunk, freezing the queue.
+            cached_pdfs[digest] = {"skipped_too_large": True, "bytes": size}
+            print(f"[dedup] skip-large {rel} ({size/1048576:.0f} MiB)", file=sys.stderr)
             continue
         if pool is not None:
             pending.append((index, pdf, pool.submit(_render_task, (str(pdf), long_side))))
