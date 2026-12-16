@@ -115,7 +115,8 @@ import json
 import os
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -442,6 +443,16 @@ def _text_gate(kept: dict | None, entry: dict) -> bool:
     return text_jaccard_estimate(a, b) >= TEXT_JACCARD_MIN
 
 
+def _render_task(args: tuple[str, int]) -> dict:
+    """Worker process: render one PDF's page rows (never raises)."""
+    pdf, long_side = args
+    try:
+        rows = page_rows_for_pdf(Path(pdf), long_side=long_side)
+        return {"ok": True, "rows": rows}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 class ClusterState:
     """Streaming keep-first near-duplicate state: add one PDF's page rows at a
     time and duplicates are emitted immediately. No page list is ever held for
@@ -592,7 +603,7 @@ def fully_duplicate_documents(rows: dict[str, dict], page_counts: dict[str, int]
 
 # --------------------------------------------------------------------------- pass
 
-def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold: int,
+def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold: int, jobs: int = 1,
                 cache_path: Path, label_store: Path | None,
                 progress: bool = False) -> dict:
     cache = load_cache(cache_path)
@@ -623,58 +634,99 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
     # cluster row, so a copy stays a duplicate of the original, never of itself.
     state = ClusterState(threshold=threshold)
     rendered: dict[str, list] = {}      # digest -> page rows (shared by identical files)
-    for pdf in sorted(pdfs, key=lambda p: _relative_key(p, data_root).casefold()):
+    ordered = sorted(pdfs, key=lambda p: _relative_key(p, data_root).casefold())
+    # Parallel rendering pipeline (jobs > 1): worker processes render ahead
+    # while this process clusters. Results are consumed strictly in sorted
+    # order, so the output is identical to a serial run.
+    pool = (ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None)
+    pending: deque = deque()          # (index, pdf, future), submitted in order
+
+    def handle(pdf: Path, rel: str, digest: str, pages: list, source: str) -> None:
+        """Cluster one PDF's rows now (streaming: the list is released after)."""
+        if progress:
+            print(f"[dedup] {source} {rel} ({len(pages)} pages)", file=sys.stderr)
+        if not pages:
+            return
+        for row in pages:
+            if "error" in row:
+                failures.append({"pdf": rel, "page": row["page"], "error": row["error"]})
+                continue
+            page_counts[rel] = page_counts.get(rel, 0) + 1
+        entries = [{"rel": rel, **{k: row[k] for k in (
+            "page", "render_sha256", "fingerprint", "page_width_pt", "page_height_pt",
+            "featureless", "has_text", "text_minhash")}}
+                   for row in pages if "error" not in row]
+        state.add_entries(entries)
+        del entries
+        if source == "scanned":
+            rendered[digest] = pages
+            cached_pdfs[digest] = {"page_count": len(pages), "pages": pages}
+
+    def take_future(future_pdf: Path, future) -> None:
+        """Consume one pipeline result in order (cluster or record the failure)."""
+        nonlocal scanned, failed
+        rel = _relative_key(future_pdf, data_root)
+        result = future.result()
+        digest = digest_by_rel.get(rel)
+        if result.get("ok") and digest is not None:
+            handle(future_pdf, rel, digest, result["rows"] or [], "scanned")
+            scanned += 1
+        elif not result.get("ok"):
+            failures.append({"pdf": rel, "error": result.get("error", "render failed")})
+            failed += 1
+
+    for index, pdf in enumerate(ordered):
+        handled_here = False
+        # Drain earlier-submitted futures in submission order (strict order),
+        # including this index's own future if it was submitted already.
+        while pending and pending[0][0] <= index:
+            future_index, future_pdf, future = pending.popleft()
+            take_future(future_pdf, future)
+            if future_index == index:
+                handled_here = True
+        if handled_here:
+            continue
         rel = _relative_key(pdf, data_root)
         digest = digest_by_rel.get(rel)
         if digest is None:
             continue                    # hashing failed in the pre-pass
         cached = cached_pdfs.get(digest)
         if cached is not None and isinstance(cached.get("pages"), list):
-            pages = cached["pages"]
+            handle(pdf, rel, digest, cached["pages"], "cached")
             from_cache += 1
-        elif digest in rendered:
-            pages = rendered[digest]    # identical file scanned earlier this pass
-        else:
-            try:
-                too_big = pdf.stat().st_size > MAX_SCAN_BYTES
-            except OSError:
-                too_big = False
-            if too_big:
-                # Memory ceiling: a >45 MiB scan OOM-kills the pass on this machine.
-                # Recorded as skipped so a bigger machine can scan them later; never cached.
-                skipped_large.append({"pdf": rel, "bytes": pdf.stat().st_size})
-                print(f"[dedup] skip-large {rel} ({pdf.stat().st_size/1048576:.0f} MiB)", file=sys.stderr)
-                continue
-            try:
-                pages = page_rows_for_pdf(pdf, long_side=long_side)
-            except Exception as exc:
-                failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
-                failed += 1
-                continue
-            rendered[digest] = pages
-            cached_pdfs[digest] = {"page_count": len(pages), "pages": pages}
-            scanned += 1
-        if progress:
-            print(f"[dedup] {'cached' if cached is not None else 'scanned'} {rel} "
-                  f"({len(pages)} pages)", file=sys.stderr)
-        # Stream this PDF's page rows into the cluster state NOW; the per-PDF
-        # row list is released before the next PDF is opened (memory stays
-        # bounded by the largest single PDF plus the persistent state table).
-        if pages:
-            for row in pages:
-                if "error" in row:
-                    failures.append({"pdf": rel, "page": row["page"], "error": row["error"]})
-                    continue
-                page_counts[rel] = page_counts.get(rel, 0) + 1
-            entries = [{"rel": rel, **{k: row[k] for k in (
-                "page", "render_sha256", "fingerprint", "page_width_pt", "page_height_pt",
-                "featureless", "has_text", "text_minhash")}}
-                       for row in pages if "error" not in row]
-            state.add_entries(entries)
-            del entries
-            if digest not in rendered:
-                rendered[digest] = pages
-            del pages
+            continue
+        if digest in rendered:
+            handle(pdf, rel, digest, rendered[digest], "rendered")
+            continue
+        try:
+            too_big = pdf.stat().st_size > MAX_SCAN_BYTES
+        except OSError:
+            too_big = False
+        if too_big:
+            # Memory ceiling: a >45 MiB scan OOM-kills the pass on this machine.
+            # Recorded as skipped so a bigger machine can scan them later; never cached.
+            skipped_large.append({"pdf": rel, "bytes": pdf.stat().st_size})
+            print(f"[dedup] skip-large {rel} ({pdf.stat().st_size/1048576:.0f} MiB)", file=sys.stderr)
+            continue
+        if pool is not None:
+            pending.append((index, pdf, pool.submit(_render_task, (str(pdf), long_side))))
+            continue
+        try:
+            pages = page_rows_for_pdf(pdf, long_side=long_side)
+        except Exception as exc:
+            failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
+            failed += 1
+            continue
+        handle(pdf, rel, digest, pages, "scanned")
+        scanned += 1
+        del pages
+
+    while pending:                     # drain the tail in submission order
+        _index, future_pdf, future = pending.popleft()
+        take_future(future_pdf, future)
+    if pool is not None:
+        pool.shutdown(wait=True)
+
     rows = state.rows
     states = (label_states(label_store, only_pdfs={Path(p) for p in abs_paths.values()})
               if label_store is not None else {})
@@ -795,6 +847,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--long-side", type=int, default=LONG_SIDE_PX,
                         help=f"normalized render long side in pixels (default: {LONG_SIDE_PX})")
     parser.add_argument("--progress", action="store_true", help="print each PDF as it is handled")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="parallel render workers (default 1; output identical)")
     args = parser.parse_args(argv)
 
     data_root = (args.data_root or default_data_root()).expanduser().resolve()
@@ -829,7 +883,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     built = build_index(data_root, pdfs, long_side=args.long_side, threshold=args.threshold,
-                        cache_path=cache_path, label_store=store, progress=args.progress)
+                        cache_path=cache_path, label_store=store, progress=args.progress,
+                        jobs=args.jobs)
     payload = index_payload(data_root, pdfs, built, long_side=args.long_side,
                             threshold=args.threshold, args=args)
     write_json_atomic(output, payload)
