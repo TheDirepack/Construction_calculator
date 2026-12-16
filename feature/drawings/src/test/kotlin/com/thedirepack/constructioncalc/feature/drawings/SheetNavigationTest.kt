@@ -1,5 +1,6 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
+import com.thedirepack.constructioncalc.core.data.PdfOutlineEntry
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -31,5 +32,19 @@ class SheetNavigationTest {
 
     @Test fun pdfTextMatchingCollapsesLineBreaksAndNonbreakingSpaces() {
         assertEquals("MAIN SERVICE PANEL", normalizeSheetText(" MAIN\r\n SERVICE\u00a0PANEL "))
+    }
+
+    @Test fun bookmarksScopeReturnsNoVisitPagesAndFiltersOutlinesByTitleOrPage() {
+        val visits = SheetVisits().visit(0).toggleFavorite(1)
+        assertEquals(emptyList<Int>(), visits.pages(5, SheetScope.BOOKMARKS).toList())
+
+        val outlines = listOf(
+            PdfOutlineEntry("Electrical", page = 0, depth = 0),
+            PdfOutlineEntry("E101 - Lighting Plan", page = 1, depth = 1),
+            PdfOutlineEntry("A101 - Architectural", page = 4, depth = 0),
+        )
+        assertEquals(listOf(0, 1, 2), filterOutlineEntries(outlines, "").map { it.index })
+        assertEquals(listOf(1), filterOutlineEntries(outlines, "lighting").map { it.index })
+        assertEquals(listOf(2), filterOutlineEntries(outlines, "5").map { it.index })
     }
 }

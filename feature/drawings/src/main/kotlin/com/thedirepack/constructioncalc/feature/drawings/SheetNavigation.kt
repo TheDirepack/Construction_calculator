@@ -4,7 +4,7 @@ import android.content.SharedPreferences
 import java.util.Locale
 
 internal enum class SheetScope(val label: String) {
-    ALL("All"), FAVORITES("Favorites"), RECENT("Recent"),
+    ALL("All"), FAVORITES("Favorites"), RECENT("Recent"), BOOKMARKS("Bookmarks"),
 }
 
 internal enum class SheetDiscipline(val label: String) {
@@ -59,6 +59,7 @@ internal data class SheetVisits(
         SheetScope.ALL -> (0 until count).asSequence()
         SheetScope.FAVORITES -> favorites.asSequence().filter { it in 0 until count }.sorted()
         SheetScope.RECENT -> recent.asSequence().filter { it in 0 until count }
+        SheetScope.BOOKMARKS -> emptySequence()
     }
 }
 

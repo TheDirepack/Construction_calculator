@@ -321,17 +321,31 @@ internal data class MarkupVisibilityFilter(
     val hiddenStatuses: Set<PlanMarkStatus> = emptySet(),
     /** When set, only markups tagged with this circuit or area (either tag, ignored case) draw. */
     val tagFilter: String = "",
+    /** When true, marks excluded by an active filter render dimmed instead of hidden. */
+    val dimNonMatching: Boolean = false,
 ) {
     val isActive: Boolean
         get() = hiddenKinds.isNotEmpty() || hiddenStatuses.isNotEmpty() || tagFilter.isNotBlank()
 
-    /** True when [mark] is hidden by this filter. */
+    /** True when [mark] is excluded by this filter. */
     fun hides(mark: PlanMark): Boolean =
         mark.kind in hiddenKinds || mark.status in hiddenStatuses ||
             (tagFilter.isNotBlank() && !tagged(mark, tagFilter))
 
-    /** The marks of [marks] that stay visible, in their original order. */
+    /** The marks of [marks] that match this filter, in their original order. */
     fun apply(marks: List<PlanMark>): List<PlanMark> = marks.filterNot(::hides)
+
+    /**
+     * IDs of marks in [marks] that should be rendered dimmed on the canvas: non-empty only when
+     * [dimNonMatching] and [isActive] are both true.
+     */
+    fun dimmedIds(marks: List<PlanMark>): Set<String> =
+        if (!dimNonMatching || !isActive) emptySet()
+        else marks.asSequence().filter(::hides).map { it.id }.toCollection(LinkedHashSet())
+
+    /** Partitions [marks] into matching marks and IDs of marks that should render dimmed. */
+    fun partition(marks: List<PlanMark>): Pair<List<PlanMark>, Set<String>> =
+        apply(marks) to dimmedIds(marks)
 
     fun toggleKind(kind: PlanMarkKind): MarkupVisibilityFilter =
         copy(hiddenKinds = hiddenKinds.toggle(kind))
@@ -340,6 +354,8 @@ internal data class MarkupVisibilityFilter(
         copy(hiddenStatuses = hiddenStatuses.toggle(status))
 
     fun withTagFilter(tag: String): MarkupVisibilityFilter = copy(tagFilter = tag.trim().take(80))
+
+    fun withDimNonMatching(dim: Boolean): MarkupVisibilityFilter = copy(dimNonMatching = dim)
 
     private fun <T> Set<T>.toggle(value: T): Set<T> = if (value in this) this - value else this + value
 

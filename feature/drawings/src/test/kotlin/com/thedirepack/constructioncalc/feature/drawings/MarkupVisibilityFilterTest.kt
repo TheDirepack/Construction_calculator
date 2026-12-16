@@ -109,4 +109,34 @@ class MarkupVisibilityFilterTest {
         assertTrue(hidden.hides(mark(PlanMarkKind.HIGHLIGHT)))
         assertFalse(hidden.hides(cloud))
     }
+
+    @Test fun dimNonMatchingPartitionsMatchingAndDimmedMarksOnlyWhenFilterActive() {
+        val defaultFilter = MarkupVisibilityFilter(hiddenKinds = setOf(PlanMarkKind.CLOUD))
+        assertFalse(defaultFilter.dimNonMatching)
+        assertEquals(emptySet<String>(), defaultFilter.dimmedIds(all))
+
+        // Inactive filter dims nothing even when dimNonMatching is true.
+        val inactiveDim = MarkupVisibilityFilter().withDimNonMatching(true)
+        assertFalse(inactiveDim.isActive)
+        assertEquals(all to emptySet<String>(), inactiveDim.partition(all))
+
+        // Active kind/status/tag filter with dimNonMatching = true puts excluded IDs in dimmedIds.
+        val dimByKind = defaultFilter.withDimNonMatching(true)
+        val (matchingKind, dimmedKind) = dimByKind.partition(all)
+        assertEquals(listOf(note, photo), matchingKind)
+        assertEquals(setOf(cloud.id), dimmedKind)
+
+        val taggedOpen = mark(PlanMarkKind.TEXT, circuitTag = "C1", status = PlanMarkStatus.OPEN)
+        val taggedResolved = mark(PlanMarkKind.TEXT, circuitTag = "C1", status = PlanMarkStatus.RESOLVED)
+        val otherCircuit = mark(PlanMarkKind.CLOUD, circuitTag = "C2", status = PlanMarkStatus.OPEN)
+        val mixed = listOf(taggedOpen, taggedResolved, otherCircuit)
+        val activeDim = MarkupVisibilityFilter(
+            hiddenStatuses = setOf(PlanMarkStatus.RESOLVED),
+            tagFilter = "C1",
+            dimNonMatching = true,
+        )
+        val (matchingMixed, dimmedMixed) = activeDim.partition(mixed)
+        assertEquals(listOf(taggedOpen), matchingMixed)
+        assertEquals(setOf(taggedResolved.id, otherCircuit.id), dimmedMixed)
+    }
 }

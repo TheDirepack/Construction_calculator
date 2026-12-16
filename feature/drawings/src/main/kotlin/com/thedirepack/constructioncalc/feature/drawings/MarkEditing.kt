@@ -170,6 +170,41 @@ internal fun PlanMark.centerPoint(): PlanPoint =
     PlanPoint(points.map { it.x }.average(), points.map { it.y }.average())
 
 /**
+ * Returns the IDs of marks in [marks] (optionally restricted to [page]) whose [centerPoint]
+ * falls inside the axis-aligned rectangle defined by [first] and [second].
+ */
+internal fun marksInSelectionRect(
+    marks: List<PlanMark>,
+    first: PlanPoint,
+    second: PlanPoint,
+    page: Int? = null,
+): Set<String> {
+    val minX = minOf(first.x, second.x)
+    val maxX = maxOf(first.x, second.x)
+    val minY = minOf(first.y, second.y)
+    val maxY = maxOf(first.y, second.y)
+    val selected = linkedSetOf<String>()
+    for (mark in marks) {
+        if (page != null && mark.page != page) continue
+        if (mark.points.isEmpty()) continue
+        val center = mark.centerPoint()
+        if (center.x in minX..maxX && center.y in minY..maxY) {
+            selected.add(mark.id)
+        }
+    }
+    return selected
+}
+
+/** Advances the review status of every mark in [marks] whose id is in [ids], stamping [now]. */
+internal fun cycleMarksStatus(marks: List<PlanMark>, ids: Set<String>, now: Long): List<PlanMark> =
+    if (ids.isEmpty()) marks
+    else marks.map { mark -> if (mark.id in ids) mark.withStatus(mark.status.next(), now) else mark }
+
+/** Removes every mark in [marks] whose id is in [ids]. */
+internal fun deleteMarksByIds(marks: List<PlanMark>, ids: Set<String>): List<PlanMark> =
+    if (ids.isEmpty()) marks else marks.filterNot { it.id in ids }
+
+/**
  * Approximate page-space bounds of a markup (min corner to max corner), padded by [pad] page
  * points. Text, callout, cloud-callout and photo kinds draw a box to the right and below their
  * anchor, so the bounds cover that box rather than the tap point; ink and symbol marks are

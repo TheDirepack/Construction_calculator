@@ -523,8 +523,18 @@ internal fun PlanCanvas(
     selectedPathEdge: Int? = null,
     handles: List<EndpointHandle> = emptyList(),
     selectedMark: PlanMark?,
+    /** Mark IDs in an active multi-selection (shown with selection bounds). */
+    selectedMarkIds: Set<String> = emptySet(),
+    /** Marks excluded by an active filter when "dim non-matching" is on; rendered at 0.18f alpha and non-hittable. */
+    dimmedMarkIds: Set<String> = emptySet(),
+    /** When true in Adjust mode, dragging on blank canvas draws a selection marquee instead of panning. */
+    multiSelectMode: Boolean = false,
+    /** Called when a marquee drag completes in multi-select mode. */
+    onBoxSelect: (PlanPoint, PlanPoint) -> Unit = { _, _ -> },
     /** A markup jumped to from the markups list: centered, and drawn with a pulsing halo. */
     focusedMarkId: String? = null,
+    /** Incremented when Jump / Show is tapped so repeated jumps re-center the viewport. */
+    focusSerial: Int = 0,
     onMoveMark: (PlanMark) -> Unit,
     onMoveEndpoint: (EndpointHandle, PlanPoint) -> Unit = { _, _ -> },
     activeStyle: MarkupToolStyle? = null,
@@ -575,6 +585,10 @@ internal fun PlanCanvas(
     val reportPageSize by rememberLatest(onPageSize)
     val setCropProvider by rememberLatest(onCropProvider)
     val selected by rememberUpdatedState(selectedMark)
+    val currentSelectedMarkIds by rememberUpdatedState(selectedMarkIds)
+    val currentDimmedMarkIds by rememberUpdatedState(dimmedMarkIds)
+    val currentMultiSelectMode by rememberUpdatedState(multiSelectMode)
+    val currentOnBoxSelect by rememberLatest(onBoxSelect)
     val currentFocusedMarkId by rememberUpdatedState(focusedMarkId)
     val currentMarks by rememberUpdatedState(marks)
     val moveMark by rememberLatest(onMoveMark)
@@ -694,6 +708,7 @@ internal fun PlanCanvas(
     }
     val inkPath = remember { Path() }
     val markPaint = remember { Paint() }
+    val dimLayerPaint = remember { Paint().apply { alpha = (0.18f * 255).roundToInt() } }
     val markPath = remember { android.graphics.Path() }
     val loupeClipPath = remember { android.graphics.Path() }
     val loupeSrcRect = remember { Rect() }
@@ -738,7 +753,8 @@ internal fun PlanCanvas(
                 }
                 // Jumping to a markup from the list brings it to the middle of the screen and
                 // close enough to read, so a walk list lands where it said it would.
-                LaunchedEffect(currentFocusedMarkId, pageIndex) {
+                LaunchedEffect(currentFocusedMarkId, focusSerial, pageIndex, viewport.size.width > 0 && viewport.size.height > 0) {
+                    if (viewport.size.width <= 0 || viewport.size.height <= 0) return@LaunchedEffect
                     val mark = currentMarks.firstOrNull { it.id == currentFocusedMarkId } ?: return@LaunchedEffect
                     viewport.animateTo(
                         scope,
@@ -755,6 +771,25 @@ internal fun PlanCanvas(
                     )
                 }
                 val focusedMark = currentFocusedMarkId?.let { id -> currentMarks.firstOrNull { it.id == id } }
+                val focusedRoute = savedRoutes.firstOrNull { it.focused }
+                LaunchedEffect(focusedRoute?.points, focusSerial, pageIndex, viewport.size.width > 0 && viewport.size.height > 0) {
+                    if (viewport.size.width <= 0 || viewport.size.height <= 0) return@LaunchedEffect
+                    val pts = focusedRoute?.points?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+                    val center = PlanPoint(pts.map { it.x }.average(), pts.map { it.y }.average())
+                    viewport.animateTo(
+                        scope,
+                        page,
+                        computeMarkFocusTarget(
+                            current = viewport.state(),
+                            pageWidth = page.width,
+                            pageHeight = page.height,
+                            quarterTurns = quarterTurns,
+                            viewportWidth = viewport.size.width.toFloat(),
+                            viewportHeight = viewport.size.height.toFloat(),
+                            point = center,
+                        ),
+                    )
+                }
                 val activeSearchHit = searchHits.getOrNull(activeSearchHitIndex)
                 LaunchedEffect(activeSearchHit, pageIndex, viewport.size.width > 0 && viewport.size.height > 0) {
                     val hit = activeSearchHit ?: return@LaunchedEffect
@@ -774,9 +809,9 @@ internal fun PlanCanvas(
                         ),
                     )
                 }
-                // The halo pulses only while a mark is focused: an always-on infinite transition
+                // The halo pulses only while a mark or route is focused: an always-on infinite transition
                 // would keep a frame clock running for the life of the editor.
-                val focusPulse = if (focusedMark != null) {
+                val focusPulse = if (focusedMark != null || focusedRoute != null) {
                     val transition = rememberInfiniteTransition(label = "mark-focus")
                     transition.animateFloat(
                         initialValue = 0f,
@@ -800,6 +835,7 @@ internal fun PlanCanvas(
                     }
                 }
                 var markPreview by remember(page, mode) { mutableStateOf<PlanMark?>(null) }
+                var selectionBox by remember(page, mode) { mutableStateOf<Pair<PlanPoint, PlanPoint>?>(null) }
                 var preview by remember(page, mode) { mutableStateOf(emptyList<InkPoint>()) }
                 var eraserPreview by remember(page, mode) { mutableStateOf(emptyList<PlanPoint>()) }
                 var eraserHead by remember(page, mode) { mutableStateOf<PlanPoint?>(null) }
@@ -1053,9 +1089,11 @@ internal fun PlanCanvas(
                                 val anchor = grabbed?.takeUnless { it.target is EndpointTarget.Path }?.let { g ->
                                     currentHandles.firstOrNull { it.target == g.target && it.end != g.end }?.point
                                 }
-                                // In Adjust, a drag that doesn't start on a handle pans the sheet; Pencil finger-pan also pans.
+                                val boxSelecting = adjustActive && currentMultiSelectMode && grabbed == null && grabbedMark == null
+                                // In Adjust, a drag that doesn't start on a handle pans the sheet (unless box multi-selecting);
+                                // Pencil finger-pan also pans.
                                 val pans = downIntent == PointerIntent.PAN_ONLY ||
-                                    (adjustActive && grabbed == null && grabbedMark == null)
+                                    (adjustActive && !boxSelecting && grabbed == null && grabbedMark == null)
 
                                 val inkFilter = InkStrokeFilter(pressureSensitive = currentStylusPressure)
                                 val eraserTrace = mutableListOf<PlanPoint>()
@@ -1092,6 +1130,7 @@ internal fun PlanCanvas(
                                 }
 
                                 var last = first
+                                var boxEnd = rawFirst
                                 var lastPosition = down.position
                                 var moved = false
                                 var multi = false
@@ -1133,6 +1172,7 @@ internal fun PlanCanvas(
                                                 loupe = null
                                                 endpointDrag = null
                                                 markPreview = null
+                                                selectionBox = null
                                                 break
                                             }
                                         }
@@ -1157,6 +1197,7 @@ internal fun PlanCanvas(
                                                 loupe = null
                                                 endpointDrag = null
                                                 markPreview = null
+                                                selectionBox = null
                                                 velocityTracker.resetTracking()
                                             } else {
                                                 peakTouchCount = maxOf(peakTouchCount, pressedTouches.size)
@@ -1207,6 +1248,13 @@ internal fun PlanCanvas(
                                                 if (pans) {
                                                     velocityTracker.addPointerInputChange(change)
                                                     if (moved) viewport.move(page, lastPosition, delta)
+                                                } else if (boxSelecting) {
+                                                    val t = viewport.transform(page)
+                                                    boxEnd = t.toPage(change.position)
+                                                    if (moved) {
+                                                        currentOnCanvasInteraction(true)
+                                                        selectionBox = rawFirst to boxEnd
+                                                    }
                                                 } else if (!effectiveWholeErase) {
                                                     val t = viewport.transform(page)
                                                     val minSpacingPt = (1.25f / t.scale).toDouble()
@@ -1313,12 +1361,17 @@ internal fun PlanCanvas(
                                             }
                                         }
                                     } else if (!suppressedByStylus && !multi) {
+                                        val hittableMarks = if (currentDimmedMarkIds.isEmpty()) {
+                                            currentMarks
+                                        } else {
+                                            currentMarks.filterNot { it.id in currentDimmedMarkIds }
+                                        }
                                         if (pans && moved) {
                                             val vel = velocityTracker.calculateVelocity()
                                             viewport.fling(scope, page, Offset(vel.x, vel.y))
                                         } else if (pans && !moved && downIntent == PointerIntent.PAN_ONLY) {
                                             val pinHit = markAt(
-                                                currentMarks.filter { it.kind == PlanMarkKind.PHOTO || it.kind == PlanMarkKind.DETAIL_LINK },
+                                                hittableMarks.filter { it.kind == PlanMarkKind.PHOTO || it.kind == PlanMarkKind.DETAIL_LINK },
                                                 rawFirst,
                                                 touchRadiusPt * 0.85,
                                             )
@@ -1332,7 +1385,7 @@ internal fun PlanCanvas(
                                                 lastEmptyTapMs = down.uptimeMillis
                                                 lastEmptyTapPos = down.position
                                                 if (currentMode == DrawingMode.Navigate && currentOnBlankPanTap != null && page.hit(rawFirst) &&
-                                                    markAt(currentMarks, rawFirst, touchRadiusPt * 0.55) == null
+                                                    markAt(hittableMarks, rawFirst, touchRadiusPt * 0.55) == null
                                                 ) {
                                                     pendingBlankPanTapJob = scope.launch {
                                                         delay(DOUBLE_TAP_TIMEOUT_MS)
@@ -1340,6 +1393,8 @@ internal fun PlanCanvas(
                                                     }
                                                 }
                                             }
+                                        } else if (boxSelecting && moved) {
+                                            currentOnBoxSelect(rawFirst, boxEnd)
                                         } else if (page.hit(first) && downIntent != PointerIntent.IGNORE) {
                                             when {
                                                 effectiveWholeErase -> wholeEraseTap(rawFirst, eraserRadiusPt)
@@ -1366,7 +1421,7 @@ internal fun PlanCanvas(
                                                 }
                                                 partialErasing && eraserTrace.isNotEmpty() -> partialErase(eraserTrace.toList(), eraserRadiusPt)
                                                 adjustActive && !moved -> {
-                                                    val hitMark = markAt(currentMarks, rawFirst, touchRadiusPt * .55)
+                                                    val hitMark = markAt(hittableMarks, rawFirst, touchRadiusPt * .55)
                                                     if (hitMark != null) {
                                                         lastMarkTapMs = down.uptimeMillis
                                                         lastMarkTapPos = down.position
@@ -1400,6 +1455,7 @@ internal fun PlanCanvas(
                                     loupe = null
                                     endpointDrag = null
                                     markPreview = null
+                                    selectionBox = null
                                     currentOnCanvasInteraction(false)
                                 }
                             }
@@ -1472,6 +1528,13 @@ internal fun PlanCanvas(
                             drawPlanText(saved.label, labelPos, measureTextPx / transform.scale, color, textPaint, centered = true)
                         }
                         for (saved in savedRoutes) {
+                            if (saved.focused) {
+                                val haloColor = Color(0xFFD81B60).copy(alpha = 0.25f + 0.35f * (1f - focusPulse))
+                                val haloWidth = outline * (4.0f + 2.0f * focusPulse)
+                                for (i in 0 until saved.points.lastIndex) {
+                                    drawLine(haloColor, saved.points[i].offset(), saved.points[i + 1].offset(), haloWidth, cap = StrokeCap.Round)
+                                }
+                            }
                             val color = if (saved.focused) Color(0xFFD81B60) else Color(0x997B1FA2)
                             val width = outline * if (saved.focused) 2.4f else 1.2f
                             for (i in 0 until saved.points.lastIndex) {
@@ -1556,13 +1619,81 @@ internal fun PlanCanvas(
                             }
                         }
                         drawIntoCanvas { canvas ->
-                            for (mark in marks) drawPlanMark(
-                                canvas.nativeCanvas,
-                                markPreview?.takeIf { it.id == mark.id } ?: mark,
-                                markPaint,
-                                markPath,
-                                currentDimensionLabel,
-                                customSymbols,
+                            val native = canvas.nativeCanvas
+                            if (currentDimmedMarkIds.isEmpty()) {
+                                for (mark in marks) drawPlanMark(
+                                    native,
+                                    markPreview?.takeIf { it.id == mark.id } ?: mark,
+                                    markPaint,
+                                    markPath,
+                                    currentDimensionLabel,
+                                    customSymbols,
+                                )
+                            } else {
+                                var hasDimmed = false
+                                for (mark in marks) {
+                                    if (mark.id in currentDimmedMarkIds) {
+                                        hasDimmed = true
+                                        break
+                                    }
+                                }
+                                if (hasDimmed) {
+                                    val save = native.saveLayer(null, dimLayerPaint)
+                                    try {
+                                        for (mark in marks) {
+                                            if (mark.id !in currentDimmedMarkIds) continue
+                                            drawPlanMark(
+                                                native,
+                                                markPreview?.takeIf { it.id == mark.id } ?: mark,
+                                                markPaint,
+                                                markPath,
+                                                currentDimensionLabel,
+                                                customSymbols,
+                                            )
+                                        }
+                                    } finally {
+                                        native.restoreToCount(save)
+                                    }
+                                }
+                                for (mark in marks) {
+                                    if (mark.id in currentDimmedMarkIds) continue
+                                    drawPlanMark(
+                                        native,
+                                        markPreview?.takeIf { it.id == mark.id } ?: mark,
+                                        markPaint,
+                                        markPath,
+                                        currentDimensionLabel,
+                                        customSymbols,
+                                    )
+                                }
+                            }
+                        }
+                        if (currentSelectedMarkIds.isNotEmpty()) {
+                            for (mark in marks) {
+                                if (mark.id !in currentSelectedMarkIds || mark.id == selectedMark?.id) continue
+                                val (first, second) = mark.bounds(pad = 4.0)
+                                val topLeft = first.offset()
+                                val rectSize = Size((second.x - first.x).toFloat(), (second.y - first.y).toFloat())
+                                drawRect(Color(0x18126FB4), topLeft = topLeft, size = rectSize)
+                                drawRect(Color(0xFF126FB4), topLeft = topLeft, size = rectSize, style = Stroke(width = outline * 1.3f))
+                            }
+                        }
+                        selectionBox?.let { (startPt, endPt) ->
+                            val minX = minOf(startPt.x, endPt.x).toFloat()
+                            val minY = minOf(startPt.y, endPt.y).toFloat()
+                            val w = abs(endPt.x - startPt.x).toFloat()
+                            val h = abs(endPt.y - startPt.y).toFloat()
+                            val topLeft = Offset(minX, minY)
+                            val boxSize = Size(w, h)
+                            drawRect(Color(0x26126FB4), topLeft = topLeft, size = boxSize)
+                            drawRect(
+                                Color(0xFF126FB4),
+                                topLeft = topLeft,
+                                size = boxSize,
+                                style = Stroke(
+                                    width = outline * 1.4f,
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(outline * 4f, outline * 2.5f), 0f),
+                                ),
                             )
                         }
                         // A jumped-to markup: a halo that breathes, so it is unmistakable even

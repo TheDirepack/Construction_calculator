@@ -694,6 +694,7 @@ data class PlanDrawing(
     val routes: List<PlanRunRoute> = emptyList(),
     val paths: List<PlanPath> = emptyList(),
     val sheetRevisions: Map<Int, SheetRevision> = emptyMap(),
+    val overlayAlignments: List<PlanOverlayAlignment> = emptyList(),
     val scaleLocked: Boolean = false,
     /** Imported SVG artwork referenced by `custom:` symbol marks. */
     val customSymbols: List<PlanCustomSymbol> = emptyList(),

@@ -26,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import com.thedirepack.constructioncalc.core.ui.R as CoreR
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -72,6 +73,7 @@ internal fun MarkupsListDialog(
     onSetFilteredStatus: (status: PlanMarkStatus, entries: List<MarkupListEntry>) -> Unit,
     onExportCsv: (String) -> Unit,
     onDismiss: () -> Unit,
+    docked: Boolean = false,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
     var kind by rememberSaveable { mutableStateOf<PlanMarkKind?>(null) }
@@ -97,23 +99,9 @@ internal fun MarkupsListDialog(
     val kindsPresent = remember(project.drawings) {
         project.drawings.flatMap { it.marks }.map { it.kind }.distinct().sortedBy { it.ordinal }
     }
+    val title = "Markups · ${entries.size} of ${project.drawings.sumOf { it.marks.size }}"
 
-    EditorDialogScaffold(
-        onDismiss = onDismiss,
-        title = "Markups · ${entries.size} of ${project.drawings.sumOf { it.marks.size }}",
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (editable && entries.isNotEmpty()) {
-                    TextButton(onClick = { bulkStatusOpen = true }) { Text("Set filtered status…") }
-                }
-                TextButton(onClick = { onExportCsv(exportMarkupsCsv(entries)) }) { Text("Export CSV") }
-                TextButton(onClick = onDismiss) { Text("Done") }
-            }
-        },
-        dismissButton = null,
-        // The list is lazy, so the body gives it the leftover height instead of scrolling it.
-        scrollBody = false,
-    ) {
+    val body: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
         OutlinedTextField(
             value = search,
             onValueChange = { search = it.take(120) },
@@ -176,6 +164,7 @@ internal fun MarkupsListDialog(
                     entry = entry,
                     pageBadge = pageBadge(entry.drawingId == currentDrawingId, entry.mark.page, currentLabels),
                     editable = editable,
+                    compact = docked,
                     onStatusChange = { onStatusChange(entry.drawingId, entry.mark.id, it, System.currentTimeMillis()) },
                     onEditStatusNote = { editingNoteEntry = entry },
                     onJump = { onJump(entry) },
@@ -183,6 +172,43 @@ internal fun MarkupsListDialog(
                 HorizontalDivider()
             }
         }
+    }
+
+    if (docked) {
+        DockedInspectorPanel(
+            title = title,
+            onDismiss = onDismiss,
+            footer = {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (editable && entries.isNotEmpty()) {
+                        TextButton(onClick = { bulkStatusOpen = true }) { Text("Set filtered status…", maxLines = 1) }
+                    }
+                    TextButton(onClick = { onExportCsv(exportMarkupsCsv(entries)) }) { Text("Export CSV", maxLines = 1) }
+                }
+            },
+            content = body,
+        )
+    } else {
+        EditorDialogScaffold(
+            onDismiss = onDismiss,
+            title = title,
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (editable && entries.isNotEmpty()) {
+                        TextButton(onClick = { bulkStatusOpen = true }) { Text("Set filtered status…") }
+                    }
+                    TextButton(onClick = { onExportCsv(exportMarkupsCsv(entries)) }) { Text("Export CSV") }
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                }
+            },
+            dismissButton = null,
+            // The list is lazy, so the body gives it the leftover height instead of scrolling it.
+            scrollBody = false,
+            content = body,
+        )
     }
 
     if (bulkStatusOpen) {
@@ -214,79 +240,152 @@ private fun MarkupListRow(
     entry: MarkupListEntry,
     pageBadge: String,
     editable: Boolean,
+    compact: Boolean,
     onStatusChange: (PlanMarkStatus) -> Unit,
     onEditStatusNote: () -> Unit,
     onJump: () -> Unit,
 ) {
     val mark = entry.mark
-    Row(
-        Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            painterResource(mark.kind.toDrawingMode().iconRes()),
-            contentDescription = mark.kind.label(),
-            modifier = Modifier.size(20.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    mark.text.trim().ifBlank { mark.kind.label() },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodyMedium,
+    val details = buildList {
+        if (entry.formattedMeasure != null) add(entry.formattedMeasure)
+        if (mark.circuitTag.isNotBlank()) add("Circuit ${mark.circuitTag}")
+        if (mark.areaTag.isNotBlank()) add("Area ${mark.areaTag}")
+        if (entry.hasPhoto) add("Photo attached")
+        if (mark.statusNote.isNotBlank()) add(mark.statusNote)
+    }
+    if (compact) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    painterResource(mark.kind.toDrawingMode().iconRes()),
+                    contentDescription = mark.kind.label(),
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    shape = MaterialTheme.shapes.small,
-                ) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            mark.text.trim().ifBlank { mark.kind.label() },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.small,
+                        ) {
+                            Text(
+                                pageBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    if (details.isNotEmpty()) {
+                        Text(
+                            details.joinToString(" · "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                TextButton(onClick = onJump, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
+                    Text("Jump")
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(start = 24.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FilterChip(
+                    selected = mark.status != PlanMarkStatus.OPEN,
+                    onClick = { if (editable) onStatusChange(mark.status.next()) },
+                    enabled = editable,
+                    label = { Text(mark.status.label, maxLines = 1) },
+                )
+                if (editable) {
+                    IconButton(onClick = onEditStatusNote) {
+                        Icon(
+                            painterResource(CoreR.drawable.ic_edit),
+                            contentDescription = if (mark.statusNote.isBlank()) "Add status note" else "Edit status note",
+                            tint = if (mark.statusNote.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                painterResource(mark.kind.toDrawingMode().iconRes()),
+                contentDescription = mark.kind.label(),
+                modifier = Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        pageBadge,
+                        mark.text.trim().ifBlank { mark.kind.label() },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = MaterialTheme.shapes.small,
+                    ) {
+                        Text(
+                            pageBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (entry.hasPhoto) {
+                        Text("photo", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                if (details.isNotEmpty()) {
+                    Text(
+                        details.joinToString(" · "),
                         style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (entry.hasPhoto) {
-                    Text("photo", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            }
+            FilterChip(
+                selected = mark.status != PlanMarkStatus.OPEN,
+                onClick = { if (editable) onStatusChange(mark.status.next()) },
+                enabled = editable,
+                label = { Text(mark.status.label, maxLines = 1) },
+            )
+            if (editable) {
+                IconButton(onClick = onEditStatusNote) {
+                    Icon(
+                        painterResource(CoreR.drawable.ic_edit),
+                        contentDescription = if (mark.statusNote.isBlank()) "Add status note" else "Edit status note",
+                        tint = if (mark.statusNote.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
-            val details = buildList {
-                if (entry.formattedMeasure != null) add(entry.formattedMeasure)
-                if (mark.circuitTag.isNotBlank()) add("Circuit ${mark.circuitTag}")
-                if (mark.areaTag.isNotBlank()) add("Area ${mark.areaTag}")
-                if (entry.hasPhoto) add("Photo attached")
-                if (mark.statusNote.isNotBlank()) add(mark.statusNote)
+            TextButton(onClick = onJump, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
+                Text("Jump")
             }
-            if (details.isNotEmpty()) {
-                Text(
-                    details.joinToString(" · "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        FilterChip(
-            selected = mark.status != PlanMarkStatus.OPEN,
-            onClick = { if (editable) onStatusChange(mark.status.next()) },
-            enabled = editable,
-            label = { Text(mark.status.label, maxLines = 1) },
-        )
-        if (editable) {
-            IconButton(onClick = onEditStatusNote) {
-                Icon(
-                    painterResource(CoreR.drawable.ic_edit),
-                    contentDescription = if (mark.statusNote.isBlank()) "Add status note" else "Edit status note",
-                    tint = if (mark.statusNote.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-        TextButton(onClick = onJump, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)) {
-            Text("Jump")
         }
     }
 }
@@ -415,6 +514,26 @@ internal fun VisibilityFilterDialog(
         dismissButton = null,
     ) {
         Text("Hide a layer by tapping it.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Switch(
+                checked = filter.dimNonMatching,
+                onCheckedChange = { onChange(filter.withDimNonMatching(it)) },
+                enabled = editable,
+            )
+            Column(Modifier.weight(1f)) {
+                Text("Dim non-matching instead of hiding", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    if (filter.dimNonMatching) "Excluded markups stay faintly visible for sheet context."
+                    else "Excluded markups are hidden from the canvas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         Text("Kinds", style = MaterialTheme.typography.labelLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (kind in kindsPresent) {

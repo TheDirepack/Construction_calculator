@@ -1,9 +1,15 @@
 package com.thedirepack.constructioncalc.core.data
 
+import com.thedirepack.constructioncalc.core.model.PlanOverlayAlignment
 import com.tom_roush.pdfbox.util.Matrix
 import com.tom_roush.pdfbox.util.Vector
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
 import kotlin.math.ceil
 
 class PlanExportsTransformTest {
@@ -159,5 +165,84 @@ class PlanExportsTransformTest {
         // Top of crop touches pageH - headerH; bottom of crop touches contentBottom.
         assertPointEquals(contentLeft, pageH - headerH, matrix.map(cropX + region.left, cropY + cropH - region.top))
         assertPointEquals(contentLeft + region.width, contentBottom, matrix.map(cropX + region.right, cropY + cropH - region.bottom))
+    }
+
+    @Test
+    fun boundedRenderSizeRespectsMaxPxAcrossLargeAndSmallSheets() {
+        val (smallW, smallH) = PlanExports.boundedRenderSize(400f, 300f, 2048f)
+        assertEquals(1200, smallW)
+        assertEquals(900, smallH)
+
+        val (largeW, largeH) = PlanExports.boundedRenderSize(2592f, 1728f, 2048f)
+        assertEquals(2048, largeW)
+        assertEquals(1365, largeH)
+
+        val (retryW, retryH) = PlanExports.boundedRenderSize(2592f, 1728f, 1024f)
+        assertEquals(1024, retryW)
+        assertEquals(683, retryH)
+    }
+
+    @Test
+    fun revisionOverlayTransformMapsOverlayPixelsToBaseBitmapPixels() {
+        val values = PlanExports.revisionOverlayTransformValues(
+            basePageWidth = 600f,
+            basePageHeight = 400f,
+            baseBitmapWidth = 1200,
+            baseBitmapHeight = 800,
+            overlayPageWidth = 300f,
+            overlayPageHeight = 200f,
+            overlayBitmapWidth = 900,
+            overlayBitmapHeight = 600,
+            alignment = PlanOverlayAlignment(
+                basePage = 0,
+                otherDrawingId = "d2",
+                otherPage = 0,
+                offsetX = 50f,
+                offsetY = 25f,
+                scale = 2f,
+                rotationDegrees = 90f,
+            ),
+        )
+        fun mapPixel(px: Float, py: Float): Pair<Float, Float> =
+            (values[0] * px + values[1] * py + values[2]) to (values[3] * px + values[4] * py + values[5])
+
+        // Overlay (0, 0) -> base page (50, 25) -> base bitmap (100, 50)
+        assertPointEquals(100f, 50f, mapPixel(0f, 0f))
+        // Overlay pixel (900, 0) -> overlay page (300, 0) -> 2x scale + 90 deg -> (0, 600) + (50, 25) = (50, 625) -> base bmp (100, 1250)
+        assertPointEquals(100f, 1250f, mapPixel(900f, 0f))
+    }
+
+    @Test
+    fun blueTintColorMatrixPreservesWhiteAndTintsBlackToBlue() {
+        val m = PlanExports.blueTintColorMatrixValues()
+        fun apply(r: Float, g: Float, b: Float): Triple<Float, Float, Float> = Triple(
+            m[0] * r + m[1] * g + m[2] * b + m[4],
+            m[5] * r + m[6] * g + m[7] * b + m[9],
+            m[10] * r + m[11] * g + m[12] * b + m[14],
+        )
+        val (wr, wg, wb) = apply(255f, 255f, 255f)
+        assertEquals(255f, wr, 0.5f)
+        assertEquals(255f, wg, 0.5f)
+        assertEquals(255f, wb, 0.5f)
+
+        val (br, bg, bb) = apply(0f, 0f, 0f)
+        assertEquals(21f, br, 0.5f)
+        assertEquals(92f, bg, 0.5f)
+        assertEquals(189f, bb, 0.5f)
+        assertTrue(bb > bg && bg > br)
+    }
+
+    @Test
+    fun writeRevisionOverlayPdfRejectsMissingFiles() {
+        assertThrows(IOException::class.java) {
+            PlanExports.writeRevisionOverlayPdf(
+                baseFile = File("/nonexistent/base.pdf"),
+                basePage = 0,
+                overlayFile = File("/nonexistent/overlay.pdf"),
+                overlayPage = 0,
+                alignment = PlanOverlayAlignment(0, "d2", 0),
+                out = ByteArrayOutputStream(),
+            )
+        }
     }
 }

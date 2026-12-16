@@ -247,6 +247,12 @@ internal object DrawingJson {
         drawing.calibration.references.forEach { check(it.page, "A calibration reference") }
         drawing.calibration.pageModes.keys.forEach { check(it, "A calibration mode") }
         drawing.sheetRevisions.keys.forEach { check(it, "A sheet revision") }
+        drawing.overlayAlignments.forEach { alignment ->
+            check(alignment.basePage, "An overlay alignment")
+            if (alignment.otherDrawingId == drawing.id) {
+                check(alignment.otherPage, "An overlay alignment")
+            }
+        }
     }
 
     fun decode(content: String): PlanDrawing {

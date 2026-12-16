@@ -3,6 +3,7 @@ package com.thedirepack.constructioncalc.feature.drawings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -29,9 +30,11 @@ import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.sheetSource
 import com.thedirepack.constructioncalc.core.model.Project
+import com.thedirepack.constructioncalc.core.data.AppSettings
 import com.thedirepack.constructioncalc.core.ui.format
 import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
 import com.thedirepack.constructioncalc.feature.drawings.domain.PlanTakeoff
+import com.thedirepack.constructioncalc.feature.drawings.domain.TakeoffSummary
 import com.thedirepack.constructioncalc.feature.drawings.domain.exportTakeoffCsv
 
 /** Totals for the whole drawing: lengths by page and label, symbol counts, and routes sent to runs. */
@@ -42,136 +45,169 @@ internal fun TakeoffDialog(
     onShowRoute: (PlanRunRoute) -> Unit,
     onExportCsv: (String) -> Unit = {},
     onDismiss: () -> Unit,
+    docked: Boolean = false,
 ) {
     val settings = rememberAppSettings()
     val takeoff = remember(drawing) { PlanTakeoff.summarize(drawing) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Takeoff totals") },
-        text = {
-            Column(
-                Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (takeoff.sources.isNotEmpty()) {
-                    Text(drawing.name, style = MaterialTheme.typography.titleSmall)
-                    Text(takeoff.sources.joinToString { it.label }, style = MaterialTheme.typography.bodySmall)
-                }
-                if (takeoff.isEmpty) Text("Nothing measured, counted or routed on this drawing yet.")
-                if (takeoff.measuredCount > 0) {
-                    Section("Measured lengths")
-                    TotalRow("All pages · ${takeoff.measuredCount}", "≈ ${settings.format(takeoff.measuredTotal)}")
-                    takeoff.byPage.forEach { (page, group) ->
-                        val source = drawing.sheetSource(page)
-                        TotalRow("${source.label} · ${group.count}", "≈ ${settings.format(group.total)}")
-                    }
-                }
-                if (takeoff.uncalibratedCount > 0) {
-                    Text(
-                        "${takeoff.uncalibratedCount} measurement(s) have no scale and aren't in the totals.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                if (takeoff.pathPolylineCount > 0 || takeoff.pathPolygonCount > 0 || takeoff.uncalibratedPathCount > 0 || takeoff.multiScalePathCount > 0) {
-                    Section("Saved paths & areas")
-                    if (takeoff.pathPolylineCount > 0) {
-                        TotalRow("Polylines · ${takeoff.pathPolylineCount}", "≈ ${settings.format(takeoff.pathPolylineTotal)}")
-                    }
-                    if (takeoff.pathPolygonCount > 0) {
-                        TotalRow("Areas · ${takeoff.pathPolygonCount}", "≈ ${settings.format(takeoff.pathPolygonArea)} (perim. ${settings.format(takeoff.pathPolygonPerimeter)})")
-                    }
-                    if (takeoff.multiScalePathCount > 0) {
-                        Text(
-                            "${takeoff.multiScalePathCount} saved path(s) span multiple scale zones and aren't totaled.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                    if (takeoff.uncalibratedPathCount > 0) {
-                        Text(
-                            "${takeoff.uncalibratedPathCount} saved path(s) have no scale and aren't totaled.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-                if (takeoff.byLabel.isNotEmpty()) {
-                    Section("By label")
-                    takeoff.byLabel.forEach { TotalRow("${it.name} · ${it.count}", "≈ ${settings.format(it.total)}") }
-                }
-                if (takeoff.symbols.isNotEmpty() || takeoff.textNotes > 0) {
-                    Section("Counts")
-                    takeoff.symbols.forEach { TotalRow(it.name, it.count.toString()) }
-                    if (takeoff.textNotes > 0) TotalRow("Text notes", takeoff.textNotes.toString())
-                }
-                if (takeoff.pendingSymbols > 0) {
-                    Text(
-                        "${takeoff.pendingSymbols} recognized symbol(s) are waiting for review and aren't counted.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                if (takeoff.symbolsByArea.isNotEmpty()) {
-                    Section("Counts by area")
-                    takeoff.symbolsByArea.forEach { TotalRow("${it.area} · ${it.name}", it.count.toString()) }
-                }
-                if (takeoff.byCircuitCombined.isNotEmpty()) {
-                    Section("By circuit (devices & routes)")
-                    takeoff.byCircuitCombined.forEach { group ->
-                        Text(group.circuit, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 4.dp))
-                        group.symbols.forEach { TotalRow("  ${it.name}", it.count.toString()) }
-                        group.routes.forEach { entry ->
-                            val runName = project.drawingRunName(entry.route.runId)
-                            val lengthText = entry.current?.let { "≈ ${settings.format(it)}" } ?: "Uncalibrated"
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Text("  Route · $runName ($lengthText)", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                                TextButton(onClick = { onShowRoute(entry.route) }) { Text("Show") }
-                            }
-                        }
-                    }
-                } else if (takeoff.symbolsByCircuit.isNotEmpty()) {
-                    Section("Counts by circuit")
-                    takeoff.symbolsByCircuit.forEach { TotalRow("${it.circuit} · ${it.name}", it.count.toString()) }
-                }
-                if (takeoff.routes.isNotEmpty()) {
-                    Section("Routes sent to runs")
-                    takeoff.routes.forEach { entry ->
-                        val runName = project.drawingRunName(entry.route.runId)
-                        val source = drawing.sheetSource(entry.route.page)
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(listOf(runName, entry.route.circuitTag, source.label).filter(String::isNotBlank).joinToString(" · "))
-                                Text(
-                                    when {
-                                        entry.current == null -> "Can't be measured now: the scale was removed."
-                                        entry.changed -> "Plan now ≈ ${settings.format(entry.current)}, sent ≈ ${settings.format(entry.sent)}. " +
-                                            "Trace and send it again to update the run."
-                                        else -> "≈ ${settings.format(entry.current)} horizontal"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (entry.changed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            TextButton(onClick = {
-                                onShowRoute(entry.route)
-                            }) { Text("Show") }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!takeoff.isEmpty) {
+    if (docked) {
+        DockedInspectorPanel(
+            title = "Takeoff totals",
+            onDismiss = onDismiss,
+            footer = if (!takeoff.isEmpty) {
+                {
                     TextButton(onClick = { onExportCsv(exportTakeoffCsv(takeoff, format = { settings.format(it) })) }) {
                         Text("Export CSV")
                     }
                 }
-                TextButton(onClick = onDismiss) { Text("Done") }
+            } else null,
+        ) {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                TakeoffSummaryBody(project, drawing, takeoff, settings, onShowRoute)
             }
-        },
-    )
+        }
+    } else {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Takeoff totals") },
+            text = {
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TakeoffSummaryBody(project, drawing, takeoff, settings, onShowRoute)
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (!takeoff.isEmpty) {
+                        TextButton(onClick = { onExportCsv(exportTakeoffCsv(takeoff, format = { settings.format(it) })) }) {
+                            Text("Export CSV")
+                        }
+                    }
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun TakeoffSummaryBody(
+    project: Project,
+    drawing: PlanDrawing,
+    takeoff: TakeoffSummary,
+    settings: AppSettings,
+    onShowRoute: (PlanRunRoute) -> Unit,
+) {
+    if (takeoff.sources.isNotEmpty()) {
+        Text(drawing.name, style = MaterialTheme.typography.titleSmall)
+        Text(takeoff.sources.joinToString { it.label }, style = MaterialTheme.typography.bodySmall)
+    }
+    if (takeoff.isEmpty) Text("Nothing measured, counted or routed on this drawing yet.")
+    if (takeoff.measuredCount > 0) {
+        Section("Measured lengths")
+        TotalRow("All pages · ${takeoff.measuredCount}", "≈ ${settings.format(takeoff.measuredTotal)}")
+        takeoff.byPage.forEach { (page, group) ->
+            val source = drawing.sheetSource(page)
+            TotalRow("${source.label} · ${group.count}", "≈ ${settings.format(group.total)}")
+        }
+    }
+    if (takeoff.uncalibratedCount > 0) {
+        Text(
+            "${takeoff.uncalibratedCount} measurement(s) have no scale and aren't in the totals.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    if (takeoff.pathPolylineCount > 0 || takeoff.pathPolygonCount > 0 || takeoff.uncalibratedPathCount > 0 || takeoff.multiScalePathCount > 0) {
+        Section("Saved paths & areas")
+        if (takeoff.pathPolylineCount > 0) {
+            TotalRow("Polylines · ${takeoff.pathPolylineCount}", "≈ ${settings.format(takeoff.pathPolylineTotal)}")
+        }
+        if (takeoff.pathPolygonCount > 0) {
+            TotalRow("Areas · ${takeoff.pathPolygonCount}", "≈ ${settings.format(takeoff.pathPolygonArea)} (perim. ${settings.format(takeoff.pathPolygonPerimeter)})")
+        }
+        if (takeoff.multiScalePathCount > 0) {
+            Text(
+                "${takeoff.multiScalePathCount} saved path(s) span multiple scale zones and aren't totaled.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (takeoff.uncalibratedPathCount > 0) {
+            Text(
+                "${takeoff.uncalibratedPathCount} saved path(s) have no scale and aren't totaled.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+    if (takeoff.byLabel.isNotEmpty()) {
+        Section("By label")
+        takeoff.byLabel.forEach { TotalRow("${it.name} · ${it.count}", "≈ ${settings.format(it.total)}") }
+    }
+    if (takeoff.symbols.isNotEmpty() || takeoff.textNotes > 0) {
+        Section("Counts")
+        takeoff.symbols.forEach { TotalRow(it.name, it.count.toString()) }
+        if (takeoff.textNotes > 0) TotalRow("Text notes", takeoff.textNotes.toString())
+    }
+    if (takeoff.pendingSymbols > 0) {
+        Text(
+            "${takeoff.pendingSymbols} recognized symbol(s) are waiting for review and aren't counted.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    if (takeoff.symbolsByArea.isNotEmpty()) {
+        Section("Counts by area")
+        takeoff.symbolsByArea.forEach { TotalRow("${it.area} · ${it.name}", it.count.toString()) }
+    }
+    if (takeoff.byCircuitCombined.isNotEmpty()) {
+        Section("By circuit (devices & routes)")
+        takeoff.byCircuitCombined.forEach { group ->
+            Text(group.circuit, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 4.dp))
+            group.symbols.forEach { TotalRow("  ${it.name}", it.count.toString()) }
+            group.routes.forEach { entry ->
+                val runName = project.drawingRunName(entry.route.runId)
+                val lengthText = entry.current?.let { "≈ ${settings.format(it)}" } ?: "Uncalibrated"
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("  Route · $runName ($lengthText)", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    TextButton(onClick = { onShowRoute(entry.route) }) { Text("Show") }
+                }
+            }
+        }
+    } else if (takeoff.symbolsByCircuit.isNotEmpty()) {
+        Section("Counts by circuit")
+        takeoff.symbolsByCircuit.forEach { TotalRow("${it.circuit} · ${it.name}", it.count.toString()) }
+    }
+    if (takeoff.routes.isNotEmpty()) {
+        Section("Routes sent to runs")
+        takeoff.routes.forEach { entry ->
+            val runName = project.drawingRunName(entry.route.runId)
+            val source = drawing.sheetSource(entry.route.page)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(listOf(runName, entry.route.circuitTag, source.label).filter(String::isNotBlank).joinToString(" · "))
+                    Text(
+                        when {
+                            entry.current == null -> "Can't be measured now: the scale was removed."
+                            entry.changed -> "Plan now ≈ ${settings.format(entry.current)}, sent ≈ ${settings.format(entry.sent)}. " +
+                                "Trace and send it again to update the run."
+                            else -> "≈ ${settings.format(entry.current)} horizontal"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (entry.changed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(onClick = {
+                    onShowRoute(entry.route)
+                }) { Text("Show") }
+            }
+        }
+    }
 }
 
 @Composable

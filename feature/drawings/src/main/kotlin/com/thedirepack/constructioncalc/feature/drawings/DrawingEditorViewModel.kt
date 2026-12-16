@@ -211,8 +211,8 @@ internal open class DrawingEditorViewModel : ViewModel() {
                 return@launch
             } finally {
                 recognitionJob = null
-                _recognizing.value = false
                 _recognition.value = null
+                _recognizing.value = false
             }
         }
     }

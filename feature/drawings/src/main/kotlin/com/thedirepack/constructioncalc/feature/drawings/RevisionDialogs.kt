@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,9 +29,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
@@ -38,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -67,11 +71,14 @@ import androidx.compose.ui.window.DialogProperties
 import com.thedirepack.constructioncalc.core.data.PlanExportCrop
 import com.thedirepack.constructioncalc.core.data.PlanFiles
 import com.thedirepack.constructioncalc.core.model.IssuedSheet
+import com.thedirepack.constructioncalc.core.model.PlanOverlayAlignment
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
 import com.thedirepack.constructioncalc.core.model.SheetRevision
 import com.thedirepack.constructioncalc.core.model.SheetRevisionStatus
 import java.io.File
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlinx.coroutines.CancellationException
 
 @Composable
@@ -149,6 +156,54 @@ private val comparisonTint = ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
     0f, 0f, 0f, 1f, 0f,
 )))
 
+internal fun alignmentToCenterOffset(
+    alignment: PlanOverlayAlignment,
+    baseWidth: Float,
+    baseHeight: Float,
+    overlayWidth: Float,
+    overlayHeight: Float,
+): Offset {
+    val radians = Math.toRadians(alignment.rotationDegrees.toDouble())
+    val a = alignment.scale * cos(radians)
+    val b = alignment.scale * sin(radians)
+    val ox = alignment.offsetX - baseWidth / 2.0 + (a * (overlayWidth / 2.0) - b * (overlayHeight / 2.0))
+    val oy = alignment.offsetY - baseHeight / 2.0 + (b * (overlayWidth / 2.0) + a * (overlayHeight / 2.0))
+    return Offset(ox.toFloat(), oy.toFloat())
+}
+
+internal fun centerOffsetToAlignment(
+    basePage: Int,
+    otherDrawingId: String,
+    otherPage: Int,
+    position: Offset,
+    scale: Float,
+    rotationDegrees: Float,
+    opacity: Float,
+    baseWidth: Float,
+    baseHeight: Float,
+    overlayWidth: Float,
+    overlayHeight: Float,
+): PlanOverlayAlignment {
+    val safeScale = scale.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val safeRotation = rotationDegrees.takeIf { it.isFinite() } ?: 0f
+    val safeOpacity = opacity.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.55f
+    val radians = Math.toRadians(safeRotation.toDouble())
+    val a = safeScale * cos(radians)
+    val b = safeScale * sin(radians)
+    val offsetX = baseWidth / 2.0 + position.x - (a * (overlayWidth / 2.0) - b * (overlayHeight / 2.0))
+    val offsetY = baseHeight / 2.0 + position.y - (b * (overlayWidth / 2.0) + a * (overlayHeight / 2.0))
+    return PlanOverlayAlignment(
+        basePage = basePage,
+        otherDrawingId = otherDrawingId,
+        otherPage = otherPage,
+        offsetX = offsetX.toFloat(),
+        offsetY = offsetY.toFloat(),
+        scale = safeScale,
+        rotationDegrees = safeRotation,
+        opacity = safeOpacity,
+    )
+}
+
 @Composable
 internal fun RevisionOverlayDialog(
     file: File,
@@ -156,6 +211,11 @@ internal fun RevisionOverlayDialog(
     currentLabel: String,
     comparison: IssuedSheet,
     files: PlanFiles,
+    initialAlignment: PlanOverlayAlignment? = null,
+    onSaveAlignment: ((PlanOverlayAlignment) -> Unit)? = null,
+    onExportDiffPdf: ((PlanOverlayAlignment) -> Unit)? = null,
+    exportingDiff: Boolean = false,
+    diffError: String? = null,
     onDismiss: () -> Unit,
 ) {
     val other = files.file(comparison.drawing.sha256)
@@ -188,14 +248,42 @@ internal fun RevisionOverlayDialog(
             }
         }
     }
-    var position by remember { mutableStateOf(Offset.Zero) }
-    var scale by remember { mutableStateOf(1f) }
-    var angle by remember { mutableStateOf(0f) }
-    var opacity by remember { mutableStateOf(.75f) }
+    var position by remember(file, page, comparison.drawing.id, comparison.page) { mutableStateOf(Offset.Zero) }
+    var scale by remember(file, page, comparison.drawing.id, comparison.page) {
+        mutableStateOf(initialAlignment?.scale ?: 1f)
+    }
+    var angle by remember(file, page, comparison.drawing.id, comparison.page) {
+        mutableStateOf(initialAlignment?.rotationDegrees ?: 0f)
+    }
+    var opacity by remember(file, page, comparison.drawing.id, comparison.page) {
+        mutableStateOf(initialAlignment?.opacity ?: .75f)
+    }
+    var positionInitialized by remember(file, page, comparison.drawing.id, comparison.page) {
+        mutableStateOf(false)
+    }
+    var savedMessage by remember(file, page, comparison.drawing.id, comparison.page) {
+        mutableStateOf(false)
+    }
     var zoom by remember { mutableStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var panning by remember { mutableStateOf(false) }
     val previewResult = preview
+    val loadedPair = previewResult?.getOrNull()
+    LaunchedEffect(loadedPair, file, page, comparison.drawing.id, comparison.page) {
+        if (loadedPair != null && !positionInitialized) {
+            positionInitialized = true
+            if (initialAlignment != null) {
+                val (base, layer) = loadedPair
+                position = alignmentToCenterOffset(
+                    alignment = initialAlignment,
+                    baseWidth = base.width,
+                    baseHeight = base.height,
+                    overlayWidth = layer.width,
+                    overlayHeight = layer.height,
+                )
+            }
+        }
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -233,6 +321,7 @@ internal fun RevisionOverlayDialog(
                                 zoom = 1f
                                 pan = Offset.Zero
                                 panning = false
+                                savedMessage = false
                             }) { Text("Reset") }
                         }
                         TextButton(onClick = onDismiss) { Text("Done") }
@@ -254,6 +343,19 @@ internal fun RevisionOverlayDialog(
                             val (base, layer) = previewResult.getOrThrow()
                             val baseImage = remember(base) { base.image.asImageBitmap() }
                             val layerImage = remember(layer) { layer.image.asImageBitmap() }
+                            fun currentAlignment(): PlanOverlayAlignment = centerOffsetToAlignment(
+                                basePage = page,
+                                otherDrawingId = comparison.drawing.id,
+                                otherPage = comparison.page,
+                                position = position,
+                                scale = scale,
+                                rotationDegrees = angle,
+                                opacity = opacity,
+                                baseWidth = base.width,
+                                baseHeight = base.height,
+                                overlayWidth = layer.width,
+                                overlayHeight = layer.height,
+                            )
                             val overlayCanvas: @Composable () -> Unit = {
                                 Canvas(
                                     Modifier
@@ -284,6 +386,7 @@ internal fun RevisionOverlayDialog(
                                                             } else {
                                                                 val fit = minOf(size.width / base.width, size.height / base.height)
                                                                 position += delta / (fit * zoom)
+                                                                savedMessage = false
                                                             }
                                                             change.consume()
                                                         }
@@ -339,11 +442,66 @@ internal fun RevisionOverlayDialog(
                                     Modifier.fillMaxWidth().heightIn(max = 175.dp).verticalScroll(rememberScrollState()),
                                 ) {
                                     Text("Opacity ${(opacity * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall)
-                                    Slider(opacity, { opacity = it })
+                                    Slider(opacity, { opacity = it; savedMessage = false })
                                     Text("Scale ${(scale * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall)
-                                    Slider(scale, { scale = it }, valueRange = .5f..2f)
+                                    Slider(scale, { scale = it; savedMessage = false }, valueRange = .5f..2f)
                                     Text("Rotation ${angle.roundToInt()}°", style = MaterialTheme.typography.labelSmall)
-                                    Slider(angle, { angle = it }, valueRange = -180f..180f)
+                                    Slider(angle, { angle = it; savedMessage = false }, valueRange = -180f..180f)
+                                }
+                            }
+                            val actionRow: @Composable () -> Unit = {
+                                if (onSaveAlignment != null || onExportDiffPdf != null || diffError != null || savedMessage) {
+                                    Column(
+                                        Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        if (onSaveAlignment != null || onExportDiffPdf != null) {
+                                            Row(
+                                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                if (onSaveAlignment != null) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            onSaveAlignment(currentAlignment())
+                                                            savedMessage = true
+                                                        },
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Text("Save alignment", maxLines = 1)
+                                                    }
+                                                }
+                                                if (onExportDiffPdf != null) {
+                                                    FilledTonalButton(
+                                                        onClick = {
+                                                            savedMessage = false
+                                                            onExportDiffPdf(currentAlignment())
+                                                        },
+                                                        enabled = !exportingDiff,
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    ) {
+                                                        Text(if (exportingDiff) "Exporting…" else "Export diff PDF", maxLines = 1)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (diffError != null) {
+                                            Text(
+                                                diffError,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        } else if (savedMessage) {
+                                            Text(
+                                                "Alignment saved.",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             if (sidePanel) {
@@ -358,6 +516,7 @@ internal fun RevisionOverlayDialog(
                                     ) {
                                         modeRow()
                                         controls()
+                                        actionRow()
                                     }
                                 }
                             } else {
@@ -368,6 +527,7 @@ internal fun RevisionOverlayDialog(
                                     Box(Modifier.weight(1f).fillMaxWidth()) { overlayCanvas() }
                                     modeRow()
                                     controls()
+                                    actionRow()
                                 }
                             }
                         }

@@ -29,6 +29,13 @@ class EditorLayoutTest {
         assertTrue(useCompactLandscapeChrome(maxWidth = 600.dp, maxHeight = 420.dp))
     }
 
+    @Test fun dockedInspectorRequiresAtLeast600dpWidth() {
+        assertFalse(useDockedInspector(maxWidth = 360.dp))
+        assertFalse(useDockedInspector(maxWidth = 599.dp))
+        assertTrue(useDockedInspector(maxWidth = 600.dp))
+        assertTrue(useDockedInspector(maxWidth = 841.dp))
+    }
+
     @Test fun loupeDefaultsToTopLeftWhenNothingBlocksIt() {
         val placement = chooseLoupePlacement(
             viewport = Size(400f, 300f),

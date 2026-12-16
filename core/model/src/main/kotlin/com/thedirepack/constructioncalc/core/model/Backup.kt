@@ -299,6 +299,10 @@ object ProjectMerge {
             pageModes = incoming.calibration.pageModes + existing.calibration.pageModes,
         )
 
+        val existingAlignmentKeys = existing.overlayAlignments.mapTo(mutableSetOf()) {
+            Triple(it.basePage, it.otherDrawingId, it.otherPage)
+        }
+
         return existing.copy(
             calibration = mergedCalibration,
             zones = existing.zones + incoming.zones.filter { it.id !in existingZoneIds },
@@ -307,6 +311,9 @@ object ProjectMerge {
             routes = existing.routes + incoming.routes.filter { it.id !in existingRouteIds && it.runId !in existingRouteRuns },
             paths = existing.paths + incoming.paths.filter { it.id !in existingPathIds },
             sheetRevisions = incoming.sheetRevisions + existing.sheetRevisions,
+            overlayAlignments = existing.overlayAlignments + incoming.overlayAlignments.filter {
+                Triple(it.basePage, it.otherDrawingId, it.otherPage) !in existingAlignmentKeys
+            },
             scaleLocked = existing.scaleLocked || incoming.scaleLocked,
         )
     }
