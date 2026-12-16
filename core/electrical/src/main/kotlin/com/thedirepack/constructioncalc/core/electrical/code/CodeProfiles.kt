@@ -1,5 +1,7 @@
 package com.thedirepack.constructioncalc.core.electrical.code
 
+import java.math.BigInteger
+
 /**
  * A code jurisdiction (a state, a city, or the plain national code): the NEC edition it adopted
  * ([baseEdition]) plus its local amendments to that edition ([amendments]).
@@ -23,7 +25,7 @@ data class CodeRegion(
     val amendments: Map<CodeEdition, RegionalAmendment> = emptyMap(),
 ) {
     /** The entered amendments to [edition], or null when none are entered. */
-    fun amendmentFor(edition: CodeEdition): RegionalAmendment? = amendments[edition]?.takeUnless { it.isEmpty }
+    fun amendmentFor(edition: CodeEdition): RegionalAmendment? = toVerifiedAmendmentFor(edition)
 
     /** True when this jurisdiction has any entered amendments (for any edition). */
     val hasOverrides: Boolean get() = amendments.values.any { !it.isEmpty }
@@ -51,18 +53,7 @@ data class RegionalAmendment(
     /** Rules whose values (not only citations) this amendment changes. */
     val valueRules: Set<CodeRule> = emptySet(),
     val notes: List<String> = emptyList(),
-) {
-    val isEmpty: Boolean
-        get() = citationOverrides.isEmpty() &&
-            valuesOverride == null &&
-            valuesTransform == null &&
-            loadCalculationTransform == null &&
-            valueRules.isEmpty() &&
-            notes.isEmpty()
-
-    /** Every rule this amendment changes, by citation or by value. */
-    val amendedRules: Set<CodeRule> get() = citationOverrides.keys + valueRules
-}
+)
 
 /**
  * What the user picked: an [edition] and a jurisdiction ([regionId]), plus an optional
@@ -175,6 +166,10 @@ class CodeResolution internal constructor(
     /** Amendments applied over [base], in order (jurisdiction first, then a custom one). */
     val amendments: List<RegionalAmendment>,
     val book: ElectricalCode,
+    /** Which applied amendment wins for each rule: 0 base, 1 first, 2 second. Verified selection. */
+    private val winners: List<BigInteger>,
+    /** Distinct rules an applied amendment touches, or that the amendments say they touch. */
+    private val amendedRuleCount: Int,
 ) {
     /** The edition the user picked. */
     val selectedEdition: CodeEdition get() = profile.edition
@@ -187,17 +182,24 @@ class CodeResolution internal constructor(
 
     val isAmended: Boolean get() = amendments.isNotEmpty()
 
+    /** The verified winner layer for [rule]. */
+    private fun winnerLayer(rule: CodeRule): Int = winners.getOrNull(rule.ordinal)?.toInt() ?: 0
+
     /** True when [rule] comes from an amendment rather than the base edition. */
-    fun isAmended(rule: CodeRule): Boolean = amendments.any { rule in it.amendedRules }
+    fun isAmended(rule: CodeRule): Boolean = winnerLayer(rule) != 0
+
+    /** The amendment whose change is shown for [rule], per the verified last-applied order. */
+    private fun winningAmendment(rule: CodeRule): RegionalAmendment? =
+        amendments.getOrNull(winnerLayer(rule) - 1)
 
     /** Where [rule] comes from: "Massachusetts amendment" or "NEC 2023". */
     fun sourceOf(rule: CodeRule): String =
-        amendments.lastOrNull { rule in it.amendedRules }?.label ?: dataEdition.label
+        winningAmendment(rule)?.label ?: dataEdition.label
 
     /** [rule]'s citation, marked when an amendment supplies it: "Table 310.16" or "310.3(A) (MA amendment)". */
     fun citeWithSource(rule: CodeRule): String {
         val cite = book.cite(rule)
-        val amendment = amendments.lastOrNull { rule in it.amendedRules } ?: return cite
+        val amendment = winningAmendment(rule) ?: return cite
         return "$cite (${amendment.label})"
     }
 
@@ -219,7 +221,7 @@ class CodeResolution internal constructor(
             val edition = selectedEdition.label
             val where = if (jurisdiction.isNational || jurisdiction.id == CodeRegions.CUSTOM_ID) null else jurisdiction.name
             val amendmentText = when {
-                isAmended -> "with ${amendments.joinToString(" and ") { it.label }} (${amendments.flatMap { it.amendedRules }.toSet().size} rules)"
+                isAmended -> "with ${amendments.joinToString(" and ") { it.label }} ($amendedRuleCount rules)"
                 jurisdiction.isNational -> "as published, no local amendments"
                 else -> "no local amendments entered"
             }

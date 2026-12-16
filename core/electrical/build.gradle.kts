@@ -4,4 +4,5 @@ plugins {
 
 dependencies {
     api(project(":core:measure"))
+    implementation(project(":core:verified"))
 }
