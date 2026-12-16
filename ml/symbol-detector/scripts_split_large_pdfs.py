@@ -38,6 +38,8 @@ from pathlib import Path
 
 import pymupdf
 
+pymupdf.TOOLS.mupdf_display_errors(False)   # sources with broken xrefs stay quiet
+
 MIB = 1024 * 1024
 MANIFEST_NAME = "split_manifest.json"
 CHUNK_FMT = "{stem}__part{index:02d}_p{first:03d}-p{last:03d}.pdf"
@@ -188,14 +190,15 @@ def main() -> None:
     # source file name; the state file carries the md5 seen at split time and a
     # changed source (different md5) is re-split.
     chunked = {entry["source_file"] for entry in manifest["chunks"]}
-    state = {"completed": {}}
+    state = {"completed": {}, "failed": {}}
     if args.state.is_file():
         state = json.loads(args.state.read_text())
     completed = state["completed"]
+    failed = state.setdefault("failed", {})
 
     due = [s for s in sources
            if s["size"] > max_bytes
-           and not (s["name"] in chunked
+           and not ((s["name"] in chunked or s["name"] in failed)
                     and completed.get(s["name"]) in (None, s["md5"]))]
     print(json.dumps({"sources_seen": len(sources), "over_limit": sum(
         1 for s in sources if s["size"] > max_bytes), "due": len(due),
@@ -211,9 +214,16 @@ def main() -> None:
         if args.limit and processed >= args.limit:
             break
         print(f"splitting {src['path']} ({src['size'] / MIB:.1f} MiB)", file=sys.stderr)
-        entries, sent_md5 = split_source(args.remote, args.out_remote, src,
-                                         target_bytes, workdir)
-        verify_upload(args.out_remote, entries, sent_md5)
+        try:
+            entries, sent_md5 = split_source(args.remote, args.out_remote, src,
+                                             target_bytes, workdir)
+            verify_upload(args.out_remote, entries, sent_md5)
+        except Exception as exc:                    # keep the sweep going past bad sources
+            failed[src["name"]] = f"{type(exc).__name__}: {exc}"
+            print(f"FAILED {src['name']}: {failed[src['name']]}", file=sys.stderr)
+            args.state.parent.mkdir(parents=True, exist_ok=True)
+            args.state.write_text(json.dumps(state))
+            continue
         manifest["chunks"] = [e for e in manifest["chunks"]
                               if e["source_file"] != src["name"]] + entries
         manifest["max_mb"] = args.target_mb
@@ -222,7 +232,7 @@ def main() -> None:
         args.state.parent.mkdir(parents=True, exist_ok=True)
         args.state.write_text(json.dumps(state))
         processed += 1
-    print(json.dumps({"split_this_run": processed,
+    print(json.dumps({"split_this_run": processed, "failed_this_run": len(failed),
                       "manifest_chunks": len(manifest["chunks"])}))
 
 
