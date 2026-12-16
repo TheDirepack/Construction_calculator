@@ -19,12 +19,10 @@ object StandardOcpd {
         if (fuse) (additionalFuseRatings + ratings).sorted() else ratings
 
     /** The smallest standard rating at or above [amps], or null if it exceeds the largest. */
-    fun nextUp(amps: Double, fuse: Boolean = false): Int? =
-        ratings(fuse).firstOrNull { it >= amps - 1e-9 }
+    fun nextUp(amps: Double, fuse: Boolean = false): Int? = nextUpIndex(ratings(fuse), amps)
 
     /** The largest standard rating at or below [amps], or null if it is below the smallest. */
-    fun nextDown(amps: Double, fuse: Boolean = false): Int? =
-        ratings(fuse).lastOrNull { it <= amps + 1e-9 }
+    fun nextDown(amps: Double, fuse: Boolean = false): Int? = nextDownIndex(ratings(fuse), amps)
 }
 
 /**
