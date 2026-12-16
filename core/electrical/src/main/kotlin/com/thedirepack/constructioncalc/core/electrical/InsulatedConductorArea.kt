@@ -2,7 +2,6 @@ package com.thedirepack.constructioncalc.core.electrical
 
 import com.thedirepack.constructioncalc.core.electrical.code.Code
 import com.thedirepack.constructioncalc.core.electrical.code.CodeRule
-import kotlin.math.abs
 
 /**
  * Insulation families that share a row in NEC Chapter 9 Table 5 "Dimensions of Insulated Conductors
@@ -48,7 +47,8 @@ object InsulatedConductorArea {
     private fun table(type: InsulationType) = Code.book.insulatedConductorDimensions.getValue(type)
 
     /** Sizes that have a Table 5 row for [type], smallest first. */
-    fun sizes(type: InsulationType): List<ConductorSize> = table(type).keys.sorted()
+    fun sizes(type: InsulationType): List<ConductorSize> =
+        ratedSizes(presenceColumn { table(type).containsKey(it) })
 
     fun dimensions(type: InsulationType, size: ConductorSize): ConductorDimensions? = table(type)[size]
 
@@ -59,13 +59,8 @@ object InsulatedConductorArea {
     fun diameter(type: InsulationType, size: ConductorSize): Double? = dimensions(type, size)?.diameterIn
 
     /** The available size nearest to [size] (the next larger if equally near), for when the type changes. */
-    fun nearestSize(type: InsulationType, size: ConductorSize): ConductorSize {
-        val available = sizes(type)
-        if (size in available) return size
-        return available.minWithOrNull(
-            compareBy<ConductorSize> { abs(it.circularMils - size.circularMils) }.thenByDescending { it.circularMils },
-        ) ?: available.first()
-    }
+    fun nearestSize(type: InsulationType, size: ConductorSize): ConductorSize =
+        nearestConductorSize(sizes(type), size)
 }
 
 /**

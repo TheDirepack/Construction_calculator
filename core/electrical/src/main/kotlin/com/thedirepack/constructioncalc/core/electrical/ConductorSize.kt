@@ -69,11 +69,7 @@ enum class ConductorMaterial(val label: String, val shortLabel: String) {
     COPPER_CLAD_ALUMINUM("Copper-clad aluminum", "CCA");
 
     /** The material whose table values stand in for this one where a table has no own column. */
-    val tableBasis: ConductorMaterial
-        get() = when (this) {
-            COPPER, COATED_COPPER -> COPPER
-            ALUMINUM, COPPER_CLAD_ALUMINUM -> ALUMINUM
-        }
+    val tableBasis: ConductorMaterial get() = verifiedBasisMaterial()
 
-    val isCopper: Boolean get() = tableBasis == COPPER
+    val isCopper: Boolean get() = isVerifiedCopper()
 }

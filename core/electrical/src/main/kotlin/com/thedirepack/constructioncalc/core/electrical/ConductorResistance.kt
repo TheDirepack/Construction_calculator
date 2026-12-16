@@ -25,7 +25,7 @@ object ConductorResistance {
     private val rows get() = Code.book.conductorResistance
 
     /** True if Table 8 lists [size] both solid and stranded. */
-    fun hasSolidOption(size: ConductorSize): Boolean = rows[size]?.uncoatedSolid != null
+    fun hasSolidOption(size: ConductorSize): Boolean = rows[size]?.hasSolidResistanceOption() == true
 
     /**
      * Ω per 1000 ft at the table temperature. [stranding] only matters for sizes listed solid; larger
@@ -37,13 +37,7 @@ object ConductorResistance {
         stranding: Stranding = Stranding.STRANDED,
     ): Double? {
         val row = rows[size] ?: return null
-        val solid = stranding == Stranding.SOLID
-        return when (material) {
-            ConductorMaterial.COPPER -> if (solid) row.uncoatedSolid ?: row.uncoated else row.uncoated
-            ConductorMaterial.COATED_COPPER -> if (solid) row.coatedSolid ?: row.coated else row.coated
-            ConductorMaterial.ALUMINUM, ConductorMaterial.COPPER_CLAD_ALUMINUM ->
-                if (solid) row.aluminumSolid ?: row.aluminum else row.aluminum
-        }
+        return resistanceValue(row, material, stranding == Stranding.SOLID)?.toDouble()
     }
 
     /** True if [material] has its own Table 8 column (copper-clad aluminum uses aluminum's). */
