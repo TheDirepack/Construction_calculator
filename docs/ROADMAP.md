@@ -21,7 +21,7 @@ See [Requirements and acceptance checklist](REQUIREMENTS.md) for the original sc
   and a page per tool that has options (opened directly from inside that tool)
 
 Feature references are in [`docs/research/`](research/): ArchCalc, Southwire Voltage Drop, Conduit
-Fill (`com.conduit`), Partial Reel, Conversion and VFD Sizing (each with a "gap vs. our app"
+Fill (`com.conduit`), Conversion and VFD Sizing (each with a "gap vs. our app"
 section). They are written from public store listings and vendor pages (the Play listings could
 not be read in full; see each file's sources). We use them only as an
 inventory of features, never as a source of code, art or text.
@@ -35,7 +35,7 @@ inventory of features, never as a source of code, art or text.
 | Conduit Fill | **done** (v1: Table 1 limits, Note 7, jam ratio, derating; the same check the design engine uses) | [Southwire Conduit Fill](https://www.southwire.com/calculator-conduit) |
 | Voltage Drop | **done** (v1, tables checked vs NEC 2023) | Southwire Voltage Drop (`com.southwire.voltageDrop`) |
 | Wire Pull Planner | **done** (v1: run paths, both directions, SWBP, limits, takeoff; [tool notes](tools/pull-planner.md)) | [Southwire Cable Pull](https://www.southwire-cablepull.com/) and SIMpull workbook |
-| Partial Reel Length | **done** (v1) | Southwire Partial Reel (`com.southwire.partialReelCalculator`) |
+| Reel Length | **done** (wire size and measured DC resistance) | NEC Chapter 9 Table 8 |
 | Unit Conversions | **done** (v1) | Southwire Conversion (`com.southwire.conversion`) |
 | VFD Sizing | **done** (v1, tables checked vs NEC 2023) | Southwire VFD Sizing (`com.southwire.VFDSizingCalculator`) |
 | Panels & Circuits | **done** (v1: schedules, feeders, design engine, PDF/text, links to the other tools) | Original: panel schedules linked to runs, wire sizing |
@@ -95,7 +95,7 @@ piece and several pieces in a project run, and show each piece's marks and devel
 - Output: % fill, the smallest conduit that works, and how many wires of one size fit (Annex C style)
 - Optional: jam ratio and nipple fill (60% for 24" or less)
 - Next: accept a measured or catalog cable outside diameter, save it as a named cable, and reuse
-  that cable in Wire Pull Planner and Reel Length. Keep raceway sizes and fill limits sourced
+  that cable in Wire Pull Planner. Keep raceway sizes and fill limits sourced
   from the app's NEC tables. [Southwire Conduit Fill research](research/conduit.md)
 
 ## 4. Voltage Drop
@@ -116,7 +116,7 @@ See [tool notes](tools/pull-planner.md) and the [plan](plans/wire-pull-planner.m
 - Cables from the run's circuits plus hand-added ones; equipment ratings, a cable pressure rating,
   friction, incoming tension per section, slack
 - Pull report saved to the run; pulls and the material takeoff in the project text and the panel
-  schedule export; Reel Length checks a run's cable needed
+  schedule export
 
 Next:
 - [ ] Compare the workflow fixture with the Re³ web calculator using matched settings
@@ -124,11 +124,11 @@ Next:
 - [ ] Friction values by conduit and jacket from a citable source
 - [ ] Turn direction for horizontal bends, so the diagram can show a plan view
 
-## 6. Partial Reel Length
+## 6. Reel Length
 
-- Estimate the cable left on a reel from the flange diameter, drum (core) diameter, traverse width, the height of the cable layers (or their distance below the flange edge), and the cable OD
-- Also work backwards: how big a reel a given length needs
-- Presets for common reel sizes
+- Select a wire size and enter the end-to-end DC resistance of one disconnected conductor in ohms.
+- Estimate length from NEC Chapter 9 Table 8 using uncoated copper at 20 °C, with stranded values where listed. Electrical Formulas supports additional materials, temperatures, and loop measurements.
+- Saved geometry-based calculations still show their original results.
 
 ## 7. Unit Conversions
 
@@ -222,7 +222,7 @@ Ordered by priority and reasonableness of implementation — start at Tier 1 and
 - [x] Add a `Panels · N` entry point directly on `ProjectDetailScreen`
 - [x] Rename and delete imported drawings **and scale zones**, plus garbage-collecting unreferenced PDFs
 - [x] Unify jam ratio between Conduit Fill (`D/d`) and Wire Pull Planner / `ProjectAnalysis` (`1.05 × D/d`), or explicitly label the 1.05 ovality allowance in both
-- [x] One-tap "Check on reel" from Material Takeoff / Pull Planner (prefills Reel Length with wire OD and needed footage)
+- [x] Open the resistance-based Reel Length tool from Wire Pull Planner
 - [x] Include drawing measurement summaries in `ProjectText` exports
 - [x] Show clipboard copy feedback snackbar on Android API < 33
 - [x] Move `PlanSymbols.list()` / `remove()` off the main thread, normalize PDF rotation in `PlanExports.overlayMatrix`, and include extra pull/takeoff pages in `PanelPdf` page numbering
@@ -244,7 +244,7 @@ Ordered by priority and reasonableness of implementation — start at Tier 1 and
 - [x] Foot-Inch full calculation history/tape, memory (`M+`, `M−`, `MR`, `Ans`), parentheses, metric entry, `√`/`x²` right-triangle helper, and spacing/layout marks
 - [x] **Resistance → Wire Length**: enter a measured resistance (Ω / mΩ), conductor material (Cu / Al / CCA), wire size, and one-way or loop measurement to calculate wire length from NEC Table 8
 - [x] Box fill (NEC 314.16) and pull/junction box sizing (NEC 314.28), paired with Pull Planner pull points
-- [x] Named, reusable cable definitions feeding Conduit Fill, Wire Pull Planner, and Reel Length
+- [x] Named, reusable cable definitions feeding Conduit Fill and Wire Pull Planner
 - [x] GEC & bonding jumpers (Table 250.66), across-the-line motor circuits (Art. 430), burial depth (Table 300.5), support spacing, and PVC thermal expansion
 - [x] Article 220 feeder and service load calculations with demand factors, plus Cu/Al and parallel-feeder what-if comparisons
 

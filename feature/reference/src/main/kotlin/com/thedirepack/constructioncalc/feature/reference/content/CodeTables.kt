@@ -226,7 +226,7 @@ internal object CodeTables {
             "nec-conductor-dimensions", "Insulated conductor dimensions", RefSection.CONDUCTORS,
             "Approximate area and diameter of insulated building wire, for conduit fill.",
             RefSource.CodeRef(CodeRule.CONDUCTOR_DIMENSIONS),
-            tools = listOf(ToolIds.CONDUIT_FILL, ToolIds.PULL_PLANNER, ToolIds.REEL_LENGTH),
+            tools = listOf(ToolIds.CONDUIT_FILL, ToolIds.PULL_PLANNER),
             keywords = listOf("thhn", "xhhw", "area", "diameter", "od", "table 5", "insulation"),
         ) { ctx ->
             val types = InsulationType.entries

@@ -60,7 +60,6 @@ object NamedCables {
 
 /** Reference entries the planner's notes link to, and keys of values it publishes. */
 object PullRefs {
-    const val KEY_CABLE_OD = "cable_od"
 
     /** The Reference entry a pull note is about, or null when none fits. */
     fun forNote(text: String): String? {

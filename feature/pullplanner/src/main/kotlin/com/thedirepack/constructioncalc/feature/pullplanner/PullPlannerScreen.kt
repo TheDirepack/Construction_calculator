@@ -64,8 +64,6 @@ import com.thedirepack.constructioncalc.feature.pullplanner.domain.NamedCables
 import com.thedirepack.constructioncalc.feature.pullplanner.domain.PullRefs
 import com.thedirepack.constructioncalc.core.ui.components.NamedCableActions
 import com.thedirepack.constructioncalc.core.ui.tool.ToolIds
-import com.thedirepack.constructioncalc.core.model.ResultValue
-import com.thedirepack.constructioncalc.core.math.Rational
 
 private data class RunChoice(val projectId: String, val runId: String, val label: String)
 private data class SegmentEdit(val index: Int, val kind: SegmentKind)
@@ -252,23 +250,11 @@ internal fun PullPlannerScreen(host: ToolHost) {
                 emptyText = "Add the path and cables to calculate the pull.",
                 onOpenReference = { host.openReference(it) },
             )
-            val needed = analysis.cableLengthIn
-            if (needed != null) {
-                TextButton(onClick = {
-                    // Offer the cable needed and the cable OD right away, then open Reel Length. A project
-                    // run is opened as the target, so Reel Length fills both in from the same run.
-                    val od = analysis.cableOdIn?.let { d ->
-                        val q = Quantity.inches(Rational.of(d))
-                        ResultValue.of(PullRefs.KEY_CABLE_OD, "Cable outside diameter", q, settings.format(q))
-                    }
-                    host.publish(results + listOfNotNull(od), summary, immediate = true)
-                    if (linkedRun != null && project != null) {
-                        host.openTool(ToolIds.REEL_LENGTH, target = ToolTarget.OfRun(project.id, linkedRun.id))
-                    } else {
-                        host.openTool(ToolIds.REEL_LENGTH)
-                        host.showMessage("Pick the cable needed and its diameter from the Wire Pull Planner's values.")
-                    }
-                }) { Text("Check on reel") }
+            if (analysis.cableLengthIn != null) {
+                val targetRun = if (linkedRun != null && project != null) ToolTarget.OfRun(project.id, linkedRun.id) else null
+                TextButton(onClick = { host.openTool(ToolIds.REEL_LENGTH, target = targetRun) }) {
+                    Text("Estimate wire on reel")
+                }
             }
             if (results.isNotEmpty()) TextButton(onClick = { host.shareText("Wire pull: ${run.name}", summary) }) { Text("Share pull report") }
         }

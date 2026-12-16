@@ -38,7 +38,7 @@ import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
 import java.util.UUID
 
 /**
- * The user's named cables, shared by Conduit Fill, the Wire Pull Planner and Reel Length. Kept in
+ * The user's named cables, shared by Conduit Fill and the Wire Pull Planner. Kept in
  * `module(NamedCable.MODULE_ID)`, so a full backup carries them.
  */
 class NamedCableStore(private val settings: ModuleSettings) {
@@ -125,7 +125,7 @@ fun NamedCablePickerDialog(
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (cables.isEmpty()) {
                     Text(
-                        "No saved cables yet. Save a cable's measured or catalog OD, weight and ratings once and use it in Conduit Fill, the Wire Pull Planner and Reel Length.",
+                        "No saved cables yet. Save a cable's measured or catalog OD, weight and ratings once and use it in Conduit Fill and the Wire Pull Planner.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }

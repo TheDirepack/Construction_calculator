@@ -201,7 +201,8 @@ internal object FieldReference {
                         "Let a reel reach the room's temperature first, and zero the meter's leads. Stranding and compact conductors change the result a little.",
                     ),
                 ),
-                ToolLink("Find a wire's length", ToolIds.FORMULAS, topic = "resistance-length"),
+                ToolLink("Estimate wire length on a reel", ToolIds.REEL_LENGTH),
+                ToolLink("Set material, temperature, or loop measurement", ToolIds.FORMULAS, topic = "resistance-length"),
             )
         },
         RefEntry(
