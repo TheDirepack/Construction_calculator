@@ -3,6 +3,7 @@ package com.thedirepack.constructioncalc.core.measure
 import com.thedirepack.constructioncalc.core.math.Rational
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.math.BigInteger
 
@@ -147,6 +148,36 @@ class EvaluatorTest {
             Rational.of(BigInteger.ONE, scale),
             Evaluator.sqrtRational(Rational.of(BigInteger.ONE, scale * scale)),
         )
+    }
+
+    @Test fun squareRootResultStaysInsideTheDocumentedRelativeEnclosure() {
+        // Mirrors JavaMath.SqrtErrorBound: every nonnegative root, exact or approximated, must
+        // satisfy (1 - b)^2 * a <= r^2 <= (1 + b)^2 * a with b = 1e-12.
+        val scale = BigInteger.TEN.pow(400)
+        val bound = Rational.of(1, 1_000_000_000_000)
+        val low = (Rational.ONE - bound) * (Rational.ONE - bound)
+        val high = (Rational.ONE + bound) * (Rational.ONE + bound)
+        val samples = listOf(
+            Rational.ZERO,
+            Rational.of(2),
+            Rational.of(3),
+            Rational.of(1, 3),
+            Rational.of(5, 7),
+            Rational.of(9999, 10000),
+            Rational.of(10001, 10000),
+            Rational.of(scale),
+            Rational.of(scale * BigInteger.TWO),
+            Rational.of(BigInteger.TWO, scale),
+            Rational.of(BigInteger.valueOf(23), scale * BigInteger.valueOf(37)),
+        )
+        for (input in samples) {
+            val root = Evaluator.sqrtRational(input)
+            assertTrue("negative root for $input", root.signum >= 0)
+            if (input.isZero) assertEquals(Rational.ZERO, root)
+            val square = root * root
+            assertTrue("below enclosure for $input: $root", square >= low * input)
+            assertTrue("above enclosure for $input: $root", square <= high * input)
+        }
     }
 
     @Test fun retainsEntryAndUnitErrorOrder() {

@@ -85,7 +85,7 @@ class PullPlannerFlowTest {
         assertEquals(PullPlannerMode.DETAILED_ROUTE, decodedLegacy.resolvedMode())
     }
 
-    @Test fun quickInputsRoundTripAndUnknownModeCoercesSafely() {
+    @Test fun quickInputsRoundTripAndUnknownModeIsRejected() {
         val quickInputs = PullPlannerInputs(
             raceway = Raceway(ConduitType.EMT, TradeSize.S_2),
             mode = PullPlannerMode.QUICK_CHECK,
@@ -99,13 +99,13 @@ class PullPlannerFlowTest {
         assertEquals(quickInputs, decoded)
         assertEquals(PullPlannerMode.QUICK_CHECK, decoded.resolvedMode(hasDetailedPath = true))
 
+        // An enum value this build does not know is damage (or a newer format), not a reason to
+        // silently drop the saved mode and reopen the item in a different tool mode.
         val futureModeJson = buildJsonObject {
             encoded.forEach { (k, v) -> if (k != "mode") put(k, v) }
             put("mode", JsonPrimitive("FUTURE_MODE"))
         }
-        val coerced = ToolInputs.decode<PullPlannerInputs>(futureModeJson)!!
-        assertNull(coerced.mode)
-        assertEquals(250 * 12.0, coerced.quickLength!!.toQuantity().value.toDouble(), 1e-9)
+        assertNull(ToolInputs.decode<PullPlannerInputs>(futureModeJson))
 
         val invalidJson = buildJsonObject {
             put("quickBends90", -1)

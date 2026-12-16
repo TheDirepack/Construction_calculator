@@ -163,6 +163,9 @@ class ConduitTableTest {
         assertEquals(TradeSize.S_1_1_2, ConduitTable.next(emt)!!.tradeSize)
         assertNull(ConduitTable.next(row(ConduitType.EMT, TradeSize.S_4)))
         assertEquals(TradeSize.S_6, ConduitTable.next(row(ConduitType.RMC, TradeSize.S_5))!!.tradeSize)
+        // A noncanonical copy of a known row is keyed by type and trade size, not data-class equality.
+        val noncanonical = ConduitSize(ConduitType.EMT, TradeSize.S_1, 1.05, 0.864)
+        assertEquals(TradeSize.S_1_1_4, ConduitTable.next(noncanonical)!!.tradeSize)
         // EB has no 1": nearest is the next larger available (2").
         assertEquals(TradeSize.S_2, ConduitTable.nearest(ConduitType.PVC_EB, TradeSize.S_1).tradeSize)
         // PVC Type A has no 5" or 6" row: the largest it has is the answer.

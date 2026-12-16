@@ -8,6 +8,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -86,6 +87,42 @@ class BackupTest {
         val encoded = AppFileCodec.encodeManifest(manifest)
         assertEquals(manifest, AppFileCodec.decodeManifest(encoded))
         assertEquals("2023-11-14T22:13:20Z", manifest.createdIso)
+    }
+
+    @Test fun rejectsNewerOrMalformedBackupVersionsAndAcceptsLegacyMissingVersion() {
+        val encoded = AppFileCodec.encodeBackup(BackupDocument(projects = listOf(a)))
+        listOf(
+            encoded.replace("\"version\": 1", "\"version\": 2"),
+            encoded.replace("\"version\": 1", "\"version\": 0"),
+            encoded.replace("\"version\": 1", "\"version\": \"1\""),
+            encoded.replace("\"version\": 1", "\"version\": 1.5"),
+        ).forEach { text ->
+            assertThrows(ProjectFormatException::class.java) { AppFileCodec.decode(text) }
+        }
+        val newer = encoded.replace("\"version\": 1", "\"version\": 2")
+        assertTrue(
+            "newer version" in assertThrows(ProjectFormatException::class.java) { AppFileCodec.decode(newer) }.message.orEmpty(),
+        )
+        val legacy = encoded.replace(Regex("""\s*"version":\s*1,?"""), "")
+        assertEquals(AppFile.Backup(BackupDocument(projects = listOf(a))), AppFileCodec.decode(legacy))
+    }
+
+    @Test fun rejectsNewerOrMalformedManifestVersionsAndAcceptsLegacyMissingVersion() {
+        val manifest = BackupManifest(
+            kind = "project",
+            createdAt = 1_700_000_000_000L,
+            documentSha256 = "a".repeat(64),
+        )
+        val encoded = AppFileCodec.encodeManifest(manifest)
+        listOf(
+            encoded.replace("\"version\": 1", "\"version\": 2"),
+            encoded.replace("\"version\": 1", "\"version\": 0"),
+            encoded.replace("\"version\": 1", "\"version\": \"1\""),
+        ).forEach { text ->
+            assertThrows(ProjectFormatException::class.java) { AppFileCodec.decodeManifest(text) }
+        }
+        val legacy = encoded.replace(Regex("""\s*"version":\s*1,?"""), "")
+        assertEquals(manifest, AppFileCodec.decodeManifest(legacy))
     }
 
     @Test fun mergeSingleProjectMergesAdditivelyWithoutDeletingExistingData() {

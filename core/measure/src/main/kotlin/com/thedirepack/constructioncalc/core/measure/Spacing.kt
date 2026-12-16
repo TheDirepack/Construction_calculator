@@ -59,11 +59,13 @@ object Spacing {
             MARK_LIMIT,
         ).toLayout(totalSpan, startOffset, endOffset) ?: return null
 
-        // Keep the endpoint-append behavior at the adapter boundary when the regular marks fill the cap.
-        return if (includeEnd && !layout.truncated && layout.remainder.value.signum > 0 && layout.markCount < MAX_MARKS) {
-            layout.copy(marks = layout.marks + Quantity.inches(totalSpan.value - endOffset.value))
+        if (!includeEnd || layout.truncated || layout.remainder.value.signum <= 0) return layout
+        val endpoint = Quantity.inches(totalSpan.value - endOffset.value)
+        // When the regular marks already fill the cap, the requested endpoint is the mark the cap omits.
+        return if (layout.markCount < MAX_MARKS) {
+            layout.copy(marks = layout.marks + endpoint)
         } else {
-            layout
+            layout.copy(truncated = true)
         }
     }
 
@@ -78,10 +80,7 @@ object Spacing {
         endOffset: Quantity = ZERO_LENGTH,
     ): Layout? {
         if (spaces <= 0) return null
-        val result = equalLayout(totalSpan, spaces, startOffset, endOffset) ?: return null
-        // Preserve the public API's overflow failure for this legacy input.
-        if (spaces == Int.MAX_VALUE) throw IllegalArgumentException("Illegal Capacity: ${Int.MIN_VALUE}")
-        return result
+        return equalLayout(totalSpan, spaces, startOffset, endOffset)
     }
 
     /**

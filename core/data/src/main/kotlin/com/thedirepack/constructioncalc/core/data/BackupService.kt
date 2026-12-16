@@ -5,6 +5,7 @@ import com.thedirepack.constructioncalc.core.model.ProjectMergeMode
 import com.thedirepack.constructioncalc.core.model.RecentResult
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.io.IOException
@@ -28,6 +29,8 @@ internal interface BackupSettingsPort {
     fun importSettings(json: JsonObject)
     fun importToolSettings(toolSettings: Map<String, JsonObject>, replace: Boolean)
     fun activeProjectId(): String?
+    fun activeRunId(): String?
+    fun restoreActiveTarget(projectId: String?, runId: String?)
     fun clearActiveTarget()
 }
 
@@ -63,7 +66,10 @@ class BackupService internal constructor(
             override fun importToolSettings(toolSettings: Map<String, JsonObject>, replace: Boolean) =
                 settings.importToolSettings(toolSettings, replace, commit = true)
             override fun activeProjectId() = settings.settings.value.activeProjectId
-            override fun clearActiveTarget() = settings.setActiveTarget(null, null)
+            override fun activeRunId() = settings.settings.value.activeRunId
+            override fun restoreActiveTarget(projectId: String?, runId: String?) =
+                settings.setActiveTarget(projectId, runId, commit = true)
+            override fun clearActiveTarget() = settings.setActiveTarget(null, null, commit = true)
         },
         projects = projects,
         recents = object : BackupRecentsPort {
@@ -87,7 +93,8 @@ class BackupService internal constructor(
                 emptyList()
             },
             toolData = if (sections.toolData) {
-                toolBackups.mapNotNull { (id, backup) -> runCatching { backup.export() }.getOrNull()?.let { id to it } }.toMap()
+                // Export failures abort the backup instead of silently saving an incomplete one.
+                toolBackups.mapNotNull { (id, backup) -> backup.export()?.let { id to it } }.toMap()
             } else {
                 emptyMap()
             },
@@ -106,45 +113,132 @@ class BackupService internal constructor(
         if (sections.settings) SettingsRepository.validateBackup(backup.settings, backup.toolSettings)
         val lines = mutableListOf<String>()
         val replace = mode == ProjectMergeMode.REPLACE
-        if (sections.settings && backup.hasSettings) {
-            backup.settings?.let(settings::importSettings)
-            settings.importToolSettings(backup.toolSettings, replace)
-            lines += "Settings restored"
+        val touchesSettings = sections.settings && backup.hasSettings
+        val touchesToolData = sections.toolData && backup.toolData.isNotEmpty()
+        val touchesRecents = sections.recents && backup.recents.isNotEmpty()
+        val touchesProjects = sections.projects && backup.projects.isNotEmpty()
+
+        // Snapshot everything that may change before touching any store, so a failure in a later
+        // section can roll the earlier sections back to their exact prior state.
+        val oldSettings = if (touchesSettings) settings.exportSettings() else null
+        val oldToolSettings = if (touchesSettings) settings.exportToolSettings() else emptyMap()
+        val oldActiveProject = settings.activeProjectId()
+        val oldActiveRun = settings.activeRunId()
+        val oldRecents = if (touchesRecents) recents.current().toList() else emptyList()
+        val oldProjects = if (touchesProjects) projects.projects.value else emptyList()
+        val toolTargets = if (touchesToolData) {
+            backup.toolData.mapNotNull { (id, data) -> toolBackups[id]?.let { id to (it to data) } }.toMap()
+        } else {
+            emptyMap()
         }
-        if (sections.toolData && backup.toolData.isNotEmpty()) {
-            var restored = 0
-            backup.toolData.forEach { (id, data) ->
-                val target = toolBackups[id] ?: return@forEach // a tool this app version doesn't have
-                try {
-                    target.import(data, replace)
+        // A tool's export can fail; surface that before restoring anything.
+        val oldToolData = toolTargets.mapValues { (_, target) -> target.first.export() }
+
+        var appSettingsApplied = false
+        var toolSettingsApplied = false
+        val toolsApplied = mutableListOf<String>()
+        var recentsApplied = false
+        var projectsApplied = false
+        var activeCleared = false
+        try {
+            if (touchesSettings) {
+                backup.settings?.let {
+                    appSettingsApplied = true
+                    settings.importSettings(it)
+                }
+                toolSettingsApplied = true
+                settings.importToolSettings(backup.toolSettings, replace)
+                lines += "Settings restored"
+            }
+            if (toolTargets.isNotEmpty()) {
+                var restored = 0
+                for ((id, target) in toolTargets) {
+                    toolsApplied += id
+                    target.first.import(target.second, replace)
                     restored++
-                } catch (error: IOException) {
-                    throw error
-                } catch (_: Exception) {
+                }
+                if (restored > 0) lines += "Tool data restored"
+            }
+            if (touchesRecents) {
+                recents.importAll(backup.recents, replace)
+                recentsApplied = true
+                lines += "Recent values restored"
+            }
+            if (touchesProjects) {
+                val plan = projects.restore(backup.projects, mode)
+                projectsApplied = true
+                when (mode) {
+                    ProjectMergeMode.REPLACE -> lines += "${backup.projects.size} projects restored"
+                    ProjectMergeMode.MERGE -> {
+                        lines += buildList {
+                            if (plan.added > 0) add("${plan.added} added")
+                            if (plan.updated > 0) add("${plan.updated} updated")
+                            if (plan.unchanged > 0) add("${plan.unchanged} already up to date")
+                        }.joinToString(", ", prefix = "Projects: ")
+                    }
                 }
             }
-            if (restored > 0) lines += "Tool data restored"
-        }
-        if (sections.recents && backup.recents.isNotEmpty()) {
-            recents.importAll(backup.recents, replace)
-            lines += "Recent values restored"
-        }
-        if (sections.projects && backup.projects.isNotEmpty()) {
-            val plan = projects.restore(backup.projects, mode)
-            when (mode) {
-                ProjectMergeMode.REPLACE -> lines += "${backup.projects.size} projects restored"
-                ProjectMergeMode.MERGE -> {
-                    lines += buildList {
-                        if (plan.added > 0) add("${plan.added} added")
-                        if (plan.updated > 0) add("${plan.updated} updated")
-                        if (plan.unchanged > 0) add("${plan.unchanged} already up to date")
-                    }.joinToString(", ", prefix = "Projects: ")
+            // Drop an active project that no longer exists.
+            val active = settings.activeProjectId()
+            if (active != null && projects.get(active) == null) {
+                activeCleared = true
+                settings.clearActiveTarget()
+            }
+            return Report(lines)
+        } catch (failure: Throwable) {
+            val rollbackFailures = mutableListOf<String>()
+            withContext(NonCancellable) {
+                if (projectsApplied) {
+                    try {
+                        projects.restore(oldProjects, ProjectMergeMode.REPLACE)
+                    } catch (rollback: Throwable) {
+                        rollbackFailures += "projects: ${rollback.message ?: rollback::class.simpleName}"
+                    }
+                }
+                if (recentsApplied) {
+                    try {
+                        recents.importAll(oldRecents, replace = true)
+                    } catch (rollback: Throwable) {
+                        rollbackFailures += "recent values: ${rollback.message ?: rollback::class.simpleName}"
+                    }
+                }
+                for (id in toolsApplied.asReversed()) {
+                    try {
+                        val target = toolTargets.getValue(id).first
+                        val previous = oldToolData[id]
+                        if (previous == null) target.clear() else target.import(previous, replace = true)
+                    } catch (rollback: Throwable) {
+                        rollbackFailures += "tool data $id: ${rollback.message ?: rollback::class.simpleName}"
+                    }
+                }
+                if (toolSettingsApplied) {
+                    try {
+                        settings.importToolSettings(oldToolSettings, replace = true)
+                    } catch (rollback: Throwable) {
+                        rollbackFailures += "tool settings: ${rollback.message ?: rollback::class.simpleName}"
+                    }
+                }
+                if (appSettingsApplied) {
+                    try {
+                        settings.importSettings(oldSettings!!)
+                    } catch (rollback: Throwable) {
+                        rollbackFailures += "app settings: ${rollback.message ?: rollback::class.simpleName}"
+                    }
+                }
+                if (appSettingsApplied || activeCleared) {
+                    try {
+                        settings.restoreActiveTarget(oldActiveProject, oldActiveRun)
+                    } catch (rollback: Throwable) {
+                        rollbackFailures += "active target: ${rollback.message ?: rollback::class.simpleName}"
+                    }
                 }
             }
+            if (rollbackFailures.isEmpty()) throw failure
+            throw IOException(
+                "Restore failed and some previous data could not be recovered (${rollbackFailures.joinToString("; ")})" +
+                    ": ${failure.message ?: failure::class.simpleName}",
+                failure,
+            )
         }
-        // Drop an active project that no longer exists.
-        val active = settings.activeProjectId()
-        if (active != null && projects.get(active) == null) settings.clearActiveTarget()
-        return Report(lines)
     }
 }

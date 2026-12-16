@@ -254,6 +254,14 @@ class PlanSymbols internal constructor(
                 }
             }
         }
+
+        override fun clear() {
+            val deleted = directory.listFiles().orEmpty()
+                .filter { it.isFile && it.extension == "json" && isValidUuid(it.nameWithoutExtension) }
+                .count { it.delete() }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
+            metaQueue.enqueueSync { AtomicFiles.delete(File(directory, META_FILE_NAME)) }
+        }
     }
 
     internal fun writeSymbol(symbol: PlanSymbol) {

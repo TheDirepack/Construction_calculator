@@ -95,6 +95,19 @@ class PlanDrawingTest {
         assertTrue(drawing.crossesZoneBoundary(2, crossing.first, crossing.second))
         assertNull(drawing.length(crossing))
 
+        // A segment entirely crossing a zone with both endpoints outside is still a boundary crossing.
+        val detail = PlanZone(
+            name = "Detail",
+            page = 0,
+            first = PlanPoint(10.0, 10.0),
+            second = PlanPoint(20.0, 20.0),
+            preset = Quantity.inches(Rational.of(2)).stored(),
+        )
+        val zoned = PlanDrawing(name = "Z.pdf", sha256 = "3".repeat(64), zones = listOf(detail))
+        assertTrue(zoned.crossesZoneBoundary(0, PlanPoint(5.0, 15.0), PlanPoint(25.0, 15.0)))
+        assertNull(zoned.calibrationFor(0, PlanPoint(5.0, 15.0), PlanPoint(25.0, 15.0)))
+        assertFalse(zoned.crossesZoneBoundary(0, PlanPoint(0.0, 0.0), PlanPoint(5.0, 0.0)))
+
         // Full serialization round-trip preserves document calibration layer, pageModes, and zone-free measurements.
         val withWarp = drawing.copy(
             calibration = calibration.copy(pageModes = mapOf(2 to PlanScaleMode.DISTORTED)),

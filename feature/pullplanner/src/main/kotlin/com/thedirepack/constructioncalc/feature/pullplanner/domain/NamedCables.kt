@@ -21,6 +21,7 @@ object NamedCables {
             weightLbPerFt = cable.weightLbPerFt,
             diameterIn = cable.diameterIn,
             label = cable.name.take(MAX_LABEL),
+            areaSqIn = cable.areaSqIn,
         )
         val equipmentName = (TENSION_PREFIX + cable.name).take(MAX_LABEL)
         val equipment = cable.maxTensionLb?.let { lb ->
@@ -42,6 +43,7 @@ object NamedCables {
                 id = "pull-${cable.label.ifBlank { cable.size.label }}",
                 name = cable.label.ifBlank { "${cable.size.label} ${cable.insulation.code}" },
                 diameterIn = od,
+                areaSqIn = cable.areaSqIn ?: NamedCable.circularArea(od),
                 weightLbPerFt = cable.weightLbPerFt,
                 maxSwbpLbPerFt = setup.pressureLimit,
             )

@@ -231,12 +231,16 @@ fun Project.syncRunLength(runId: String, now: Long): Project {
 /**
  * The project with [runId]'s conduit length set to [length]. When the run has a path, the path's
  * last straight absorbs the change so the two stay equal; returns null if the bends and other
- * straights already exceed [length].
+ * straights already exceed [length]. Clearing the length also clears the path: a nonempty route
+ * must keep a route-derived length.
  */
 fun Project.withRunLength(runId: String, length: StoredQuantity?, now: Long): Project? {
     val run = run(runId) ?: return null
     val raceway = run.raceway ?: Raceway()
-    if (length == null || run.path.isEmpty()) return updateRun(runId, now) { it.copy(raceway = raceway.copy(length = length)) }
+    if (length == null) {
+        return updateRun(runId, now) { it.copy(raceway = raceway.copy(length = null), path = emptyList()) }
+    }
+    if (run.path.isEmpty()) return updateRun(runId, now) { it.copy(raceway = raceway.copy(length = length)) }
     val size = raceway.tradeSize ?: ProjectAnalysis.analyze(this).runs[runId]?.conduit?.tradeSize
     val path = RunPath.withLength(run.path, length.toQuantity().value, raceway.conduitType, size) ?: return null
     return updateRun(runId, now) { it.copy(path = path, raceway = raceway.copy(length = length)) }

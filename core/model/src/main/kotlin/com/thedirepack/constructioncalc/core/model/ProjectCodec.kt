@@ -5,8 +5,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 
 /** A project file (`Name.project.json`): plain pretty-printed JSON wrapping one [Project]. */
@@ -28,14 +31,17 @@ object ProjectCodec {
     const val FILE_SUFFIX = ".project.json"
     const val MIME_TYPE = "application/json"
 
-    /** Lenient, so files from newer app versions (extra fields) still open. */
+    /**
+     * Files are decoded strictly: an invalid enum or a null where a value is required is damage,
+     * not a default to silently substitute. Unknown fields are ignored for compatibility with
+     * older/removed fields within this file version; a breaking change bumps [VERSION] instead.
+     */
     val json = Json {
         prettyPrint = true
         prettyPrintIndent = "  "
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
-        coerceInputValues = true
     }
 
     // Null can represent a deliberate clear on fields whose missing value has a non-null default.
@@ -45,16 +51,54 @@ object ProjectCodec {
         fileJson.encodeToString(ProjectDocument.serializer(), ProjectDocument(exportedAt = exportedAt, project = project))
 
     fun decode(text: String): Project {
+        val root = parseJsonObject(text, "This isn't a Construction Calc project file.")
+        return decodeObject(root)
+    }
+
+    internal fun decodeObject(root: JsonObject): Project {
+        root.requireFormat(FORMAT, "This isn't a Construction Calc project file.")
+        root.requireSupportedVersion(VERSION, "project file")
         val document = try {
-            json.decodeFromString(ProjectDocument.serializer(), text)
+            json.decodeFromJsonElement(ProjectDocument.serializer(), root)
         } catch (e: SerializationException) {
             throw ProjectFormatException("This isn't a Construction Calc project file.", e)
         } catch (e: IllegalArgumentException) {
             throw ProjectFormatException("This project file is damaged.", e)
         }
-        if (document.format != FORMAT) throw ProjectFormatException("This isn't a Construction Calc project file.")
-        // Files from newer versions (document.version > VERSION) are read best-effort: unknown fields are ignored.
         return document.project
+    }
+
+    internal fun parseJsonObject(text: String, notFileMessage: String): JsonObject {
+        val element = try {
+            json.parseToJsonElement(text)
+        } catch (e: SerializationException) {
+            throw ProjectFormatException(notFileMessage, e)
+        } catch (e: IllegalArgumentException) {
+            throw ProjectFormatException(notFileMessage, e)
+        }
+        return element as? JsonObject ?: throw ProjectFormatException(notFileMessage)
+    }
+
+    internal fun JsonObject.requireFormat(expected: String, notFileMessage: String) {
+        val format = this["format"] as? JsonPrimitive
+        if (format == null || !format.isString || format.contentOrNull != expected) {
+            throw ProjectFormatException(notFileMessage)
+        }
+    }
+
+    internal fun JsonObject.requireSupportedVersion(latest: Int, kind: String) {
+        val element = this["version"] ?: return
+        val primitive = element as? JsonPrimitive
+        if (primitive == null || primitive.isString) {
+            throw ProjectFormatException("This $kind is damaged.")
+        }
+        val version = primitive.intOrNull ?: throw ProjectFormatException("This $kind is damaged.")
+        if (version > latest) {
+            throw ProjectFormatException("This $kind was made by a newer version of Construction Calc.")
+        }
+        if (version < 1) {
+            throw ProjectFormatException("This $kind has an unsupported version.")
+        }
     }
 
     /** Sanitizes a display name into a safe file name stem (no path separators or control chars). */

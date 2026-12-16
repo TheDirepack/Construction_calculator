@@ -228,6 +228,18 @@ class FootInchHistory private constructor(context: Context) {
                 memoryState.value = mergedMemory
             }
         }
+
+        override fun clear() {
+            synchronized(writeLock) {
+                val saved = prefs.edit()
+                    .remove(KEY_GROUPS)
+                    .remove(KEY_MEMORY)
+                    .commit()
+                if (!saved) throw java.io.IOException("Could not clear foot and inch data.")
+                groupState.value = emptyList()
+                memoryState.value = emptyList()
+            }
+        }
     }
 
     private fun setGroups(groups: List<CalcGroup>) = synchronized(writeLock) {

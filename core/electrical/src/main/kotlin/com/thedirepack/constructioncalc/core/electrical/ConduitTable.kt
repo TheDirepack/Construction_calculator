@@ -130,6 +130,8 @@ object ConduitTable {
     /** The next larger size of the same type, or null for the largest. */
     fun next(size: ConduitSize): ConduitSize? {
         val rows = sizes(size.type)
-        return rows.getOrNull(rows.indexOf(size) + 1)
+        val index = rows.indexOfFirst { it.tradeSize == size.tradeSize }
+        if (index < 0) return null
+        return rows.getOrNull(index + 1)
     }
 }

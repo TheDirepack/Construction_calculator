@@ -113,7 +113,9 @@ object BoxFill {
         val clampVol = if (request.hasInternalClamps && largestConductor != null) largestAllowance else 0.0
         val supportVol = if (request.supportFittings > 0 && largestConductor != null) request.supportFittings * largestAllowance else 0.0
         val values = Code.book.values
-        val deviceVol = activeDevices.sumOf { it.count * values.boxFillDeviceYokeAllowances * volumeAllowanceCuIn(it.conductorSize)!! }
+        val deviceVol = activeDevices.sumOf {
+            it.count.toDouble() * values.boxFillDeviceYokeAllowances * volumeAllowanceCuIn(it.conductorSize)!!
+        }
         val egcVol = if (request.egcCount > 0) {
             val egcSize = request.largestEgcSize ?: largestConductor
             val egcAllowance = egcSize?.let { volumeAllowanceCuIn(it) } ?: 0.0

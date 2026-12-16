@@ -96,6 +96,10 @@ class RunPathTest {
         assertEquals(1200.0, RunPath.lengthInches(p2.run(runId)!!.path, ConduitType.EMT, null), 1e-6)
         assertEquals(Rational.of(1200L), p2.run(runId)!!.raceway!!.length!!.toQuantity().value)
         assertNull(p1.withRunLength(runId, ft(10), 2))
+        // Clearing the length clears the path too, so neither tool sees a stale route length.
+        val cleared = p1.withRunLength(runId, null, 2)!!
+        assertNull(cleared.run(runId)!!.raceway!!.length)
+        assertTrue(cleared.run(runId)!!.path.isEmpty())
     }
 
     @Test fun designUsesThePathForBendLimits() {
