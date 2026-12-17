@@ -25,7 +25,15 @@ data class DeratingRow(
     val ambientFactor: Double?,
     /** Table ampacity × ambient × count adjustment. */
     val adjusted: Double?,
-    /** [adjusted] limited to the termination column (110.14(C)). */
+    /** Temperature column the termination rating requires (110.14(C)); null when the insulation isn't rated. */
+    val terminationColumn: TemperatureRating?,
+    /** [terminationColumn]'s ampacity for this size, or null when Table 310.16 prints no cell there. */
+    val terminalAmpacity: Int?,
+    /**
+     * [adjusted] limited to the termination column (110.14(C)). Null when the tables rate the
+     * conductor for the ambient but not for the terminals, which means it may not be used with
+     * them — the adjusted value is never a substitute for a missing termination cell.
+     */
     val usable: Double?,
     /** Largest standard OCPD these conductors may be protected by (240.4(B), 240.4(D)). */
     val maxOcpd: Int?,
@@ -82,11 +90,21 @@ object FillDerating {
             val adjusted = if (table != null && factor != null) table * factor * adjustment else null
             val termColumn = rating?.let { if (termination.celsius < it.celsius) termination else it }
             val termAmps = termColumn?.let { Ampacity.of(g.size, material, it) }
-            val usable = if (adjusted != null && termAmps != null) minOf(adjusted, termAmps.toDouble()) else adjusted
-            DeratingRow(g, rating, table, ambient, factor, adjusted, usable, usable?.let { maxOcpd(it, g.size, material) })
+            val usable = when {
+                adjusted == null -> null
+                termAmps == null -> null
+                else -> minOf(adjusted, termAmps.toDouble())
+            }
+            DeratingRow(g, rating, table, ambient, factor, adjusted, termColumn, termAmps, usable, usable?.let { maxOcpd(it, g.size, material) })
         }
         if (rows.any { it.insulationRating == null }) notes += "Fixture wire (TFN) isn't rated in ${CodeRule.AMPACITY_TABLE.cite}."
         if (rows.any { it.insulationRating != null && it.ambientFactor == null }) notes += "Too hot for some insulation: no correction factor in ${CodeRule.AMBIENT_CORRECTION.cite}."
+        rows.filter { it.adjusted != null && it.usable == null }.let { unrated ->
+            if (unrated.isNotEmpty()) {
+                val names = unrated.joinToString(", ") { "${it.group.size.label} ${it.group.insulation?.code.orEmpty()}".trim() }
+                notes += "No ${termination.label} entry in ${CodeRule.AMPACITY_TABLE.cite} for $names: ${CodeRule.TERMINATION_TEMPERATURE.cite} does not allow them on ${termination.label} terminals."
+            }
+        }
         notes += "Ampacities from ${CodeRule.AMPACITY_TABLE.cite} (${Measure.TEMPERATURE.format(Code.book.values.ambientBasisC, units, 0)} basis), ${material.label.lowercase()}; terminals limited to ${termination.label} (${CodeRule.TERMINATION_TEMPERATURE.cite})."
         return DeratingResult(ccc, adjustment, rows, notes)
     }
@@ -104,6 +122,8 @@ fun DeratingResult.explanations(adjustmentLabel: Boolean = true, units: UnitSyst
         row.insulationRating == null -> "$name: not rated in ${CodeRule.AMPACITY_TABLE.cite}."
         row.tableAmpacity == null -> "$name: no ${row.insulationRating.label} ampacity in ${CodeRule.AMPACITY_TABLE.cite}."
         row.ambientFactor == null -> "$name: too hot at ${Measure.TEMPERATURE.format(row.ambientC, units, 0)} for ${row.insulationRating.label} insulation."
+        row.terminationColumn != null && row.terminalAmpacity == null ->
+            "$name: ${Decimals.trim(row.adjusted!!)} A adjusted, but no ${row.terminationColumn.label} entry in ${CodeRule.AMPACITY_TABLE.cite} for ${g.size.label} — ${CodeRule.TERMINATION_TEMPERATURE.cite} does not allow it on ${row.terminationColumn.label} terminals."
         else -> buildString {
             append("$name: ${row.tableAmpacity} A (${row.insulationRating.label}) × ${Decimals.trim(row.ambientFactor)} (${Measure.TEMPERATURE.format(row.ambientC, units, 0)})")
             if (adjustmentLabel) append(" × ${Decimals.trim(adjustmentFactor)}")

@@ -382,7 +382,9 @@ private fun Article220Card(ctx: PanelsContext, codeProfile: CodeProfile) {
             }
 
             if (expanded) {
-                val panelTotalVa = ctx.design.panels.sumOf { it.totalVa }
+                // Service roots only: a root's total already carries the panels it feeds, so summing every
+                // panel counts each subpanel twice (Article 220.40).
+                val panelTotalVa = ProjectAnalysis.serviceRoots(ctx.design).sumOf { it.totalVa }
                 if (panelTotalVa > 0.0) {
                     val firstPanel = ctx.project.panels.firstOrNull()
                     OutlinedButton(onClick = {

@@ -195,6 +195,46 @@ class ProjectAnalysisTest {
         assertFalse(e.loadFromFedPanels)
     }
 
+    @Test fun serviceRootsCountEachPanelLoadOnce() {
+        // MDP feeds LP through a feeder with no load of its own, so MDP's total already carries
+        // LP's load (Article 220.40 sizes a service from the loads it supplies). Summing every
+        // panel therefore counts the subpanel twice: 1,200 VA of real load reports 2,400 VA.
+        val feeder = Circuit(slot = 1, poles = 3, breakerAmps = 100, neutral = true)
+        val mdp = Panel(name = "MDP", circuits = listOf(feeder))
+        val lp = Panel(
+            name = "LP",
+            fedFrom = CircuitRef(mdp.id, feeder.id),
+            circuits = listOf(Circuit(slot = 1, loadVa = 1_200.0)),
+        )
+        val design = ProjectAnalysis.analyze(Project(name = "P", createdAt = 0, panels = listOf(mdp, lp)))
+        val mdpTotal = design.panels.first { it.panel.id == mdp.id }.totalVa
+        val lpTotal = design.panels.first { it.panel.id == lp.id }.totalVa
+        assertEquals(1_200.0, mdpTotal, 1e-9)
+        assertEquals(1_200.0, lpTotal, 1e-9)
+        assertEquals(2_400.0, design.panels.sumOf { it.totalVa }, 1e-9) // the double count
+
+        // Only the roots, each counted once.
+        assertEquals(listOf(mdp.id), ProjectAnalysis.serviceRoots(design).map { it.panel.id })
+        assertEquals(1_200.0, ProjectAnalysis.serviceRoots(design).sumOf { it.totalVa }, 1e-9)
+    }
+
+    @Test fun serviceRootsIncludeEveryUnfedPanel() {
+        // Two independent service roots, neither feeding the other: both count, and a chain
+        // A -> B -> C still contributes C's load only once, at A.
+        val feederToC = Circuit(slot = 1, poles = 3, breakerAmps = 60)
+        val b = Panel(name = "B", circuits = listOf(feederToC))
+        val c = Panel(name = "C", fedFrom = CircuitRef(b.id, feederToC.id), circuits = listOf(Circuit(slot = 1, loadVa = 900.0)))
+        val feederToB = Circuit(slot = 2, poles = 3, breakerAmps = 100)
+        val a = Panel(name = "A", circuits = listOf(feederToB))
+        val bFed = b.copy(fedFrom = CircuitRef(a.id, feederToB.id))
+        val other = Panel(name = "Other", circuits = listOf(Circuit(slot = 1, loadVa = 300.0)))
+        val design = ProjectAnalysis.analyze(
+            Project(name = "P", createdAt = 0, panels = listOf(a, bFed, c, other)),
+        )
+        assertEquals(setOf(a.id, other.id), ProjectAnalysis.serviceRoots(design).map { it.panel.id }.toSet())
+        assertEquals(1_200.0, ProjectAnalysis.serviceRoots(design).sumOf { it.totalVa }, 1e-9)
+    }
+
     @Test fun unbalancedFeederMapsDownstreamPhaseToTheCorrespondingUpstreamPole() {
         val feeder = Circuit(slot = 3, poles = 3, breakerAmps = 60)
         val main = Panel(name = "Main", busAmps = 50, circuits = listOf(feeder))

@@ -610,6 +610,15 @@ object ProjectAnalysis {
         return RunDesign(run, members, ccc, adjustment, ambient, ambientFactor, status, entries, total, area, limit, conduit, fill, smallest, notes, bendDegrees, sectionDegrees)
     }
 
+    /**
+     * The panels no other panel feeds: the service roots. A root's [PanelDesign.totalVa] already
+     * carries every panel it feeds, because a feeder with no load of its own rolls its downstream
+     * panels' loads up into itself (220.40 sizes a service or feeder from the loads it supplies).
+     * So these alone are the project's connected load counted once; summing every panel instead
+     * counts each subpanel twice — once at itself and again through its feeder.
+     */
+    fun serviceRoots(design: ProjectDesign): List<PanelDesign> = design.panels.filter { it.panel.fedFrom == null }
+
     private fun designPanel(panel: Panel, loads: Map<CircuitRef, Load?>): PanelDesign {
         val panelLoads = panel.circuits.filter { it.kind == CircuitKind.LOAD }
             .mapNotNull { c -> loads[CircuitRef(panel.id, c.id)] }
