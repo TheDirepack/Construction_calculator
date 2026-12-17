@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -82,7 +83,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -318,6 +318,7 @@ internal fun CalibrationDialog(
     onDrawScaleZone: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    val locale = LocalConfiguration.current.locales[0]
     val settings = rememberAppSettings()
     val summary = remember(calibration, page) { CalibrationDiagnostics.evaluate(calibration, page) }
     val activePageMode = calibration.modeFor(page)
@@ -468,7 +469,7 @@ internal fun CalibrationDialog(
                         val difference = settings.format(Quantity.inches(Rational.of(abs(delta))))
                         val percent = entry.percentError ?: 0.0
                         val flag = if (entry.exceedsTolerance) " · Review" else ""
-                        "Diff ${if (delta < 0) "−" else "+"}$difference (${String.format(Locale.getDefault(), "%+.2f", percent)}%)$flag"
+                        "Diff ${if (delta < 0) "−" else "+"}$difference (${String.format(locale, "%+.2f", percent)}%)$flag"
                     }
                     ItemRow(
                         title = "P${ref.page + 1} · ${if (ref.check) "Check" else "Fit"} · ${settings.format(ref.length.toQuantity())}",
@@ -522,7 +523,7 @@ internal fun CalibrationDialog(
                             val detail = entry.deltaInches?.let { delta ->
                                 val difference = settings.format(Quantity.inches(Rational.of(abs(delta))))
                                 val percent = entry.percentError ?: 0.0
-                                "Diff ${if (delta < 0) "−" else "+"}$difference (${String.format(Locale.getDefault(), "%+.2f", percent)}%)"
+                                "Diff ${if (delta < 0) "−" else "+"}$difference (${String.format(locale, "%+.2f", percent)}%)"
                             }
                             ItemRow(
                                 title = "${if (ref.check) "Check" else "Fit"} · ${settings.format(ref.length.toQuantity())}",
@@ -627,6 +628,7 @@ internal fun StagedCalibrationListDialog(
     onSubmit: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val locale = LocalConfiguration.current.locales[0]
     val settings = rememberAppSettings()
     val docSummary = remember(previewDrawing.calibration, page) {
         CalibrationDiagnostics.evaluate(previewDrawing.calibration, page)
@@ -673,7 +675,7 @@ internal fun StagedCalibrationListDialog(
                         val diffDetail = residual?.deltaInches?.let { delta ->
                             val diff = settings.format(Quantity.inches(Rational.of(abs(delta))))
                             val pct = residual.percentError ?: 0.0
-                            "Diff ${if (delta < 0) "−" else "+"}$diff (${String.format(Locale.getDefault(), "%+.2f", pct)}%)"
+                            "Diff ${if (delta < 0) "−" else "+"}$diff (${String.format(locale, "%+.2f", pct)}%)"
                         }
                         val scope = zone?.name ?: "Doc P${ref.page + 1}"
                         ItemRow(
@@ -772,6 +774,7 @@ internal fun PageItemsDialog(
     onMarkDelete: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val locale = LocalConfiguration.current.locales[0]
     val settings = rememberAppSettings()
     val canEditScale = editable && !scaleLocked
     var renamingZone by remember { mutableStateOf<PlanZone?>(null) }
@@ -825,7 +828,7 @@ internal fun PageItemsDialog(
                         val detail = entry.deltaInches?.let { delta ->
                             val difference = settings.format(Quantity.inches(Rational.of(abs(delta))))
                             val percent = entry.percentError ?: 0.0
-                            "Difference ${if (delta < 0) "−" else "+"}$difference (${String.format(Locale.getDefault(), "%+.2f", percent)}%)"
+                            "Difference ${if (delta < 0) "−" else "+"}$difference (${String.format(locale, "%+.2f", percent)}%)"
                         }
                         ItemRow(
                             title = "${if (ref.check) "Check" else "Fit"} · ${settings.format(ref.length.toQuantity())}",

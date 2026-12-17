@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -11,15 +12,46 @@ permissions:
 
 concurrency:
   group: android-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
   COMPILE_PLATFORM: platforms;android-37.2
   BUILD_TOOLS: build-tools;36.0.0
 
 jobs:
+  preflight:
+    name: Preflight checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@v6
+      - name: Check CI shell syntax
+        shell: bash
+        run: |
+          for script in .github/workflows/*.sh scripts/gw; do
+            bash -n "$script"
+          done
+      - name: Validate release tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Release tags must be vMAJOR.MINOR.PATCH"
+            exit 1
+          }
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+            echo "::error::Release tag must point to a commit on main"
+            exit 1
+          }
+
   jvm:
     name: JVM tests
+    needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -38,20 +70,25 @@ jobs:
         run: |
           mkdir -p ci-logs
           ./gradlew --console=plain --stacktrace test testDebugUnitTest 2>&1 | tee ci-logs/jvm.log
+      - name: Android lint
+        shell: bash
+        run: ./gradlew --console=plain --stacktrace lintDebug 2>&1 | tee ci-logs/lint.log
       - name: Upload JVM diagnostics
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: jvm-failure
+          name: jvm-and-lint-reports
           retention-days: 7
           path: |
             ci-logs/
             **/build/test-results/
             **/build/reports/tests/
             **/build/reports/problems/
+            **/build/reports/lint-results*
 
   instrumentation:
     name: Android instrumentation (API 36)
+    needs: jvm
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -89,13 +126,97 @@ jobs:
           emulator-boot-timeout: 360
           script: bash .github/workflows/run-instrumentation.sh
       - name: Upload Android diagnostics
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: instrumentation-failure
+          name: instrumentation-reports
           retention-days: 7
           path: |
             ci-logs/
             **/build/outputs/androidTest-results/
             **/build/reports/androidTests/
             **/build/reports/problems/
+
+  package:
+    name: Release build qualification
+    needs: instrumentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Install Android SDK packages
+        run: bash .github/workflows/install-android-sdk.sh "$COMPILE_PLATFORM" "$BUILD_TOOLS"
+      - name: Build optimized release APK
+        shell: bash
+        run: |
+          mkdir -p ci-logs
+          ./gradlew --console=plain --stacktrace :app:assembleRelease 2>&1 | tee ci-logs/release-build.log
+      - name: Qualify unsigned release candidate
+        shell: bash
+        run: bash .github/workflows/qualify-release.sh
+      - name: Upload release candidate (unsigned)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate
+          path: ci-release/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload release build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-reports
+          path: |
+            ci-logs/
+            app/build/outputs/mapping/release/
+            **/build/reports/problems/
+          retention-days: 14
+
+  release:
+    name: Sign and publish GitHub release
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android signing tools
+        run: bash .github/workflows/install-android-sdk.sh "$BUILD_TOOLS"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-candidate
+          path: ci-release
+      - name: Sign and validate qualified APK
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: bash .github/workflows/sign-release.sh
+      - name: Publish signed release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Never replace assets belonging to an existing published release.
+          gh release create "$GITHUB_REF_NAME" \
+            release/construction-calculator.apk release/SHA256SUMS release/BUILD-INFO.txt \
+            --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes
+          gh release edit "$GITHUB_REF_NAME" --draft=false
