@@ -181,10 +181,8 @@ def sample_label_guided_crop(
 def apply_geometric_variability(clean: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Apply geometric transforms identically to the clean crop (target & input stay aligned)."""
     out = clean
-    if rng.random() < 0.5:
-        out = cv2.flip(out, 1)
-    if rng.random() < 0.5:
-        out = cv2.flip(out, 0)
+    # Mirrored lettering and asymmetric electrical glyphs are not valid
+    # drawing variations. Keep aligned rotations and perspective only.
     k = int(rng.integers(0, 4))
     if k:
         out = np.ascontiguousarray(np.rot90(out, k))
@@ -1185,7 +1183,7 @@ class BlueprintSSLLoss(nn.Module):
     Thin electrical lines are often <2% of a drawing crop. Multiplying their
     per-pixel weight by four still leaves almost all reconstruction loss on
     white paper. Normalize ink and paper losses separately, then give ink
-    a stable fraction regardless of how sparse the drawing is.
+    a meaningful fraction while bounding the influence of isolated ink pixels.
     """
 
     def __init__(self, mask_weight: float = 2.5, ink_weight: float = 2.0, edge_weight: float = 0.5,
@@ -1230,9 +1228,10 @@ class BlueprintSSLLoss(nn.Module):
         self.register_buffer('ky', ky)
 
     def _edges(self, img: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        gray = img.mean(dim=1, keepdim=True)
-        gx = F.conv2d(gray, self.kx, padding=1)
-        gy = F.conv2d(gray, self.ky, padding=1)
+        # Constant paper should not create an artificial border edge.
+        gray = F.pad(img.mean(dim=1, keepdim=True), (1, 1, 1, 1), mode='replicate')
+        gx = F.conv2d(gray, self.kx)
+        gy = F.conv2d(gray, self.ky)
         return gx, gy
 
     def _ink_mask(self, lum: torch.Tensor) -> torch.Tensor:
