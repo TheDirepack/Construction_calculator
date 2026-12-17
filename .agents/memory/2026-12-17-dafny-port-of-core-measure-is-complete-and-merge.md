@@ -1,7 +1,7 @@
 ---
 id: "2026-12-17-dafny-port-of-core-measure-is-complete-and-merge"
 type: "fact"
-status: "active"
+status: "superseded"
 confidence: "verified"
 updated: "2026-12-17T16:35:23Z"
 tags: ["dafny", "port", "verified-core", "electrical", "nec", "residue"]
