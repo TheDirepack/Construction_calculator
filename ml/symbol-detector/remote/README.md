@@ -5,6 +5,17 @@ labels plan symbols (receptacles first) so the Drawings tool can offer them
 as takeoff candidates. Everything here runs on the remote GPU machine. The
 app side comes later, as an exported LiteRT model.
 
+SSL geometric variability no longer mirrors the crop: mirrored lettering and
+asymmetric electrical glyphs are not valid drawing variations, so only aligned
+rotations and perspective remain (the `page_geometry_augmentation` fingerprint
+records this as `aligned_multiwarp_v3_no_mirrors`). Crop-bank seeds and view
+counts are unchanged, but the target images do change, so use a fresh `SSL_OUT`
+(or warm-start through `SSL_INIT_WEIGHTS`) rather than an optimizer resume from
+the old objective. Batch diversity across physical microbatches and the
+paper-relative ink/paper balance are already part of the dataset plan and the
+SSL loss. Rendering throughput and downstream detection quality need
+measurement on the GPU server.
+
 ## Machine
 
 | | |

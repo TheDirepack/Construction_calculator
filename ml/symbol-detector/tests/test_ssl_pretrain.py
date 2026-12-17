@@ -490,3 +490,35 @@ def test_faint_blue_linework_is_rescued_after_severe_optical_washout(monkeypatch
         clean_fraction=0., mask_prob=0., return_metadata=True,
     )
     assert "line_contrast_rescue" not in plain_meta["operations"]
+
+
+def test_ssl_edge_loss_sees_no_border_on_constant_paper():
+    """Replicate-padded Sobel must not invent an edge at the crop border.
+
+    Zero padding makes a uniform sheet's boundary look like a 2.8-magnitude
+    step, so every crop paid an artificial edge penalty on its own frame.
+    The edge term itself stays main's ink-emphasised mean: the balanced
+    rewrite changes the loss scale, which is an objective change.
+    """
+    import torch
+    from blueprint_symbols.ssl_pretrain import BlueprintSSLLoss
+    criterion = BlueprintSSLLoss()
+    paper = torch.full((1, 3, 64, 64), .7)
+    gx, gy = criterion._edges(paper)
+    assert gx.abs().max() < 1e-6 and gy.abs().max() < 1e-6
+    # A stroke is still visible to the edge term, and an exact prediction
+    # still costs exactly nothing.
+    line = paper.clone()
+    line[:, :, 32, 16:48] = .2
+    _, missed = criterion(paper, line, torch.zeros((1, 1, 64, 64)))
+    _, exact = criterion(line, line, torch.zeros((1, 1, 64, 64)))
+    assert missed["edge"] > 0.
+    assert exact["loss"] == 0.
+
+
+def test_ssl_geometry_does_not_mirror_text(monkeypatch):
+    def forbidden(*a, **kw):
+        raise AssertionError("SSL must not mirror blueprint lettering")
+    monkeypatch.setattr(cv2, "flip", forbidden)
+    for seed in range(20):
+        apply_geometric_variability(_fake_blueprint(128,128), np.random.default_rng(seed))

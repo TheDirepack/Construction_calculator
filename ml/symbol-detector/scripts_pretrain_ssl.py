@@ -649,7 +649,10 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     # Changing loss weighting changes the trained representation; old
     # optimizer state must not be resumed across objective revisions.
     conf["ssl_objective"] = "ink-paper-balanced-v2"
-    conf["training_step_policy"] = "effective_batch_gradient_accumulation_v1"
+    # Views of one crop burst are spread a physical batch apart by the dataset
+    # plan (batch_interleave), so an optimizer resume from a run that emitted
+    # consecutive views would restore different BatchNorm statistics.
+    conf["training_step_policy"] = "effective_batch_interleaved_crop_views_v2"
     conf["source_sampling_policy"] = "every_page_before_repeats_across_epochs_v5"
     conf["labeled_device_sampling"] = "even_over_crop_v1"
     conf["native_pdf_rendering"] = "random_100_to_400_per_view_per_epoch_to_page_edge_v7"
@@ -658,7 +661,7 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     conf["wall_alignment_policy"] = "raster_hough_tangent_alpha_contact_v1"
     conf["symbol_rendering_policy"] = "shared_200dpi_reference_and_local_ink_v1"
     conf["symbol_geometry_augmentation"] = "bounded_chaos_v1"
-    conf["page_geometry_augmentation"] = "aligned_multiwarp_v2_ink_retention"
+    conf["page_geometry_augmentation"] = "aligned_multiwarp_v3_no_mirrors"
     conf["scan_photometric_augmentation"] = "independent_bloom_contrast_mix_faint_line_rescue_v2"
     conf["clean_sampling_policy"] = "end_to_end_undistorted_crop_v1"
     conf["mask_visibility_policy"] = "known_inserted_symbols_max_60_percent_v1"
