@@ -56,53 +56,62 @@ def build_relmap(data_root: Path, cache_pdfs: dict) -> dict[str, str]:
     return relmap
 
 
-def merge(cache_path: Path, relmap: dict[str, str], data_root: Path, *,
+def merge(cache_paths: list[Path], relmap: dict[str, str], data_root: Path, *,
           threshold: int | None = None, label_store: bool = True,
           progress: bool = False) -> dict:
     d = _load_dedup_module()
-    cache = json.loads(cache_path.read_text(encoding='utf-8'))
-    pdfs = cache.get('pdfs', {})
     threshold = threshold if threshold is not None else 128
 
-    # One ordered pass over (rel, page): the streaming state emits duplicates as
-    # each PDF's pages arrive, and nothing but the state and one PDF's rows is
-    # ever held.
+    # One pass over (rel, page): the streaming state emits duplicates as each
+    # PDF's pages arrive, and nothing but the state and one shard cache parse
+    # is ever held. Shard caches are parsed ONE AT A TIME and freed after: the
+    # merged 1.3 GB cache parses to ~4 GB of Python dicts, which is what OOMs.
     state = d.ClusterState(threshold=threshold)
     page_counts: Counter[str] = Counter()
     failures: list[dict] = []
     skipped_large: list[dict] = []
-    ordered = sorted(((relmap[digest], digest) for digest in pdfs if digest in relmap),
-                     key=lambda t: t[0].casefold())
-    for rel, digest in ordered:
-        entry = pdfs[digest]
-        if entry.get('skipped_too_large'):
-            skipped_large.append({'pdf': rel, 'bytes': entry.get('bytes')})
+    pdfs_merged = 0
+    for cache_path in cache_paths:
+        try:
+            cache = json.loads(cache_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            print(f'[merge] SKIPPING unreadable cache {cache_path.name}: {type(exc).__name__}: {str(exc)[:80]}', file=sys.stderr)
             continue
-        pages = entry.get('pages') or []
-        good = []
-        for row in pages:
-            if 'error' in row:
-                failures.append({'pdf': rel, 'page': row['page'], 'error': row['error']})
+        pdfs = cache.get('pdfs', {})
+        ordered = sorted(((relmap[digest], digest) for digest in pdfs if digest in relmap),
+                         key=lambda t: t[0].casefold())
+        for rel, digest in ordered:
+            entry = pdfs[digest]
+            pdfs_merged += 1
+            if entry.get('skipped_too_large'):
+                skipped_large.append({'pdf': rel, 'bytes': entry.get('bytes')})
                 continue
-            page_counts[rel] += 1
-            good.append(row)
-        if good:
-            entries = [{'rel': rel, **{k: r[k] for k in (
-                'page', 'render_sha256', 'fingerprint', 'page_width_pt', 'page_height_pt',
-                'featureless', 'has_text', 'text_minhash')}} for r in good]
-            state.add_entries(entries)
-            # Compact the rows just added: the full fingerprint and text minhash
-            # live on in `seen` (packed bits) and `kept_meta` for matching, so
-            # keeping them in the output rows too doubles peak memory for
-            # nothing (~1 KB per page x the whole corpus).
-            for key in (f"{rel}#p{r['page']}" for r in good):
-                row = state.rows.get(key)
-                if row is not None:
-                    row.pop('fingerprint', None)
-                    row.pop('text_minhash', None)
-            del entries
-        if progress:
-            print(f'[merge] {rel} ({len(good)} pages)', file=sys.stderr)
+            pages = entry.get('pages') or []
+            good = []
+            for row in pages:
+                if 'error' in row:
+                    failures.append({'pdf': rel, 'page': row['page'], 'error': row['error']})
+                    continue
+                page_counts[rel] += 1
+                good.append(row)
+            if good:
+                entries = [{'rel': rel, **{k: r[k] for k in (
+                    'page', 'render_sha256', 'fingerprint', 'page_width_pt', 'page_height_pt',
+                    'featureless', 'has_text', 'text_minhash')}} for r in good]
+                state.add_entries(entries)
+                # Compact the rows just added: the full fingerprint and text
+                # minhash live on in `seen` (packed bits) and `kept_meta` for
+                # matching, so keeping them in the rows too doubles peak memory
+                # for nothing (~1 KB per page x the whole corpus).
+                for key in (f"{rel}#p{r['page']}" for r in good):
+                    row = state.rows.get(key)
+                    if row is not None:
+                        row.pop('fingerprint', None)
+                        row.pop('text_minhash', None)
+                del entries
+            if progress:
+                print(f'[merge] {rel} ({len(good)} pages)', file=sys.stderr)
+        del cache, pdfs
 
     store = (data_root / '1_blueprints') if label_store else None
     states = (d.label_states(store) if store is not None else {})
@@ -128,7 +137,7 @@ def merge(cache_path: Path, relmap: dict[str, str], data_root: Path, *,
         'failures': failures,
         'skipped_too_large': skipped_large,
         'page_counts': dict(page_counts),
-        'pdfs_merged': len(ordered),
+        'pdfs_merged': pdfs_merged,
     }
 
 
@@ -141,19 +150,33 @@ def main() -> None:
     parser.add_argument('--data-root', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--threshold', type=int, default=None)
+    parser.add_argument('--from-shards', action='store_true',
+                        help='parse each dedup_cache_*.json in the --cache parent separately')
     parser.add_argument('--no-label-store', action='store_true')
     parser.add_argument('--progress', action='store_true')
     args = parser.parse_args()
 
-    cache_pdfs = json.loads(args.cache.read_text(encoding='utf-8')).get('pdfs', {})
+    # One file, or every shard cache in the parent folder (parsed one at a time
+    # so the 1.3 GB merged cache never lands in RAM as a single Python dict).
+    if args.from_shards:
+        cache_paths = sorted(args.cache.parent.glob('dedup_cache_*.json'))
+        cache_paths = [p for p in cache_paths if 'merged' not in p.name]
+    else:
+        cache_paths = [args.cache]
+    digests: set[str] = set()
+    for p in cache_paths:
+        try:
+            digests.update(json.loads(p.read_text(encoding='utf-8')).get('pdfs', {}))
+        except Exception as e:  # noqa: BLE001
+            print(f'[merge] {p.name}: {type(e).__name__}', file=sys.stderr)
     if args.relmap and args.relmap.is_file():
         relmap = json.loads(args.relmap.read_text(encoding='utf-8'))
     else:
         print('[merge] building digest->rel map (hashing the corpus once)...', file=sys.stderr)
-        relmap = build_relmap(args.data_root.resolve(), cache_pdfs)
+        relmap = build_relmap(args.data_root.resolve(), {d: None for d in digests})
         if args.relmap:
             args.relmap.write_text(json.dumps(relmap))
-    payload = merge(args.cache, relmap, args.data_root.resolve(),
+    payload = merge(cache_paths, relmap, args.data_root.resolve(),
                     threshold=args.threshold, label_store=not args.no_label_store,
                     progress=args.progress)
     args.output.parent.mkdir(parents=True, exist_ok=True)
