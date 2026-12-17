@@ -6,6 +6,7 @@ import com.thedirepack.constructioncalc.core.electrical.ConductorMaterial
 import com.thedirepack.constructioncalc.core.electrical.ConductorSize
 import com.thedirepack.constructioncalc.core.electrical.InsulationType
 import com.thedirepack.constructioncalc.core.electrical.TemperatureRating
+import com.thedirepack.constructioncalc.core.electrical.explanations
 import com.thedirepack.constructioncalc.feature.conduitfill.ConduitFillInputs
 import com.thedirepack.constructioncalc.core.electrical.AmbientCorrection
 import org.junit.Assert.assertEquals
@@ -161,6 +162,47 @@ class FillDeratingTest {
         val d = ConduitFillInputs().derating()!!
         assertEquals(3, d.currentCarrying)
         assertNull(ConduitFillInputs(ambientC = "hot").derating())
+    }
+
+    @Test fun eighteenAwgAt75CTerminalsIsNotPermitted() {
+        // Table 310.16 lists 18 and 16 AWG copper only at 90 °C (14 A / 18 A); there is no 75 °C
+        // cell, and 110.14(C) requires the termination rating to be met, so no usable ampacity
+        // exists. Reporting the 90 °C-derived 14 A was the bug.
+        val r = compute(listOf(thhn(3, ConductorSize.AWG_18)))
+        val row = r.rows.single()
+        assertEquals(14, row.tableAmpacity)
+        assertEquals(14.0, row.adjusted!!, 1e-9)
+        assertNull(row.usable)
+        assertNull(row.maxOcpd)
+        val explanation = r.explanations().single()
+        assertTrue(explanation, explanation.contains("no 75 °C"))
+        assertTrue(explanation, explanation.contains("14 A"))
+        assertTrue(r.notes.any { it.contains("no 75 °C", ignoreCase = true) })
+        assertTrue(r.toResults().none { it.text.contains("14") })
+    }
+
+    @Test fun sixteenAwgAt60CTerminalsIsNotPermitted() {
+        val r = compute(listOf(thhn(3, ConductorSize.AWG_16)), termination = TemperatureRating.C60)
+        val row = r.rows.single()
+        assertEquals(18, row.tableAmpacity)
+        assertNull(row.usable)
+        assertTrue(r.explanations().single().contains("no 60 °C"))
+    }
+
+    @Test fun smallAwgOnNinetyDegreeTerminationsStillUseTheInsulationColumn() {
+        // 90 °C terminals are rated for the insulation's own column, so 18 AWG THHN stays usable
+        // at its 14 A table value, and 240.4(D) still caps the OCPD at 7 A.
+        val r = compute(listOf(thhn(3, ConductorSize.AWG_18)), termination = TemperatureRating.C90)
+        val row = r.rows.single()
+        assertEquals(14.0, row.usable!!, 1e-9)
+        assertEquals(7, row.maxOcpd)
+    }
+
+    @Test fun fourteenAwgAt75CTerminalsStillUsesThePrintedTwentyAmpCell() {
+        val r = compute(listOf(thhn(3, ConductorSize.AWG_14)))
+        val row = r.rows.single()
+        assertEquals(25, row.tableAmpacity)
+        assertEquals(20.0, row.usable!!, 1e-9)
     }
 
     @Test fun temperatureTextFollowsTheSystem() {
