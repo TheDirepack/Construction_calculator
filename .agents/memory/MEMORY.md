@@ -2,7 +2,7 @@
 
 Generated from the records in this folder; one file per record.
 
-- [2026-12-17-dafny-port-of-core-measure-is-complete-and-merge-2](2026-12-17-dafny-port-of-core-measure-is-complete-and-merge-2.md) — Dafny port of :core:measure is COMPLETE and merged to main (merge d048938e, in origin/main since 2026-12-15). :core:verified holds 11 .dfy files + JavaMath.j... (fact, verified)
+- [2026-12-17-dafny-port-of-core-measure-is-complete-and-merge-3](2026-12-17-dafny-port-of-core-measure-is-complete-and-merge-3.md) — Dafny port of :core:measure is COMPLETE and merged to main (merge d048938e, in origin/main since 2026-12-15). :core:verified holds 15 .dfy files + JavaMath.j... (fact, verified)
 - [2026-12-15-the-bps-glm-propose-2-prelabel-loop-runs-continu](2026-12-15-the-bps-glm-propose-2-prelabel-loop-runs-continu.md) — The bps-glm-propose-2 prelabel loop runs continuously and grows the batch_07 label store by ~500-1000 model boxes plus several new documents per audit sessio... (fact, verified)
 - [2026-12-15-label-audit-method-glyph-identification-is-free](2026-12-15-label-audit-method-glyph-identification-is-free.md) — Label-audit method: glyph identification is free via ASCII probing (render a box region of the rendered page PNG as text; THR=215 env var raises the ink thre... (reference, verified)
 - [2026-12-15-batch-07-label-audit-session-4-2026-12-15-step5](2026-12-15-batch-07-label-audit-session-4-2026-12-15-step5.md) — batch_07 label audit session 4 (2026-12-15, step5-preview): 1198 boxes deleted / 4 relabelled / 112 whole-page verified_no_symbols tags written through remot... (fact, verified)
