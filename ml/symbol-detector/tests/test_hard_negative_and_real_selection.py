@@ -20,12 +20,20 @@ from scripts_train_ultralytics import build_real_selection_callbacks, plan
 
 def _bce(torch, **overrides):
     pytest.importorskip("ultralytics")
+    import inspect
+
     from blueprint_symbols.partial_yolo import PositiveAwareBCE
     from blueprint_symbols.partial_supervision import DEFAULT_PHASE2_LOSS_CFG
 
     cfg = dict(DEFAULT_PHASE2_LOSS_CFG)
     cfg.update(overrides)
-    return PositiveAwareBCE(**cfg), cfg
+    # PositiveAwareBCE owns the classification weights only; loss-level keys
+    # (shape_prior_weight) are consumed by PartialDetectionLoss, which pops
+    # them before building the criterion. Filter the same way here so adding a
+    # loss-level key does not break the BCE fixture.
+    bce_params = inspect.signature(PositiveAwareBCE.__init__).parameters
+    kwargs = {k: v for k, v in cfg.items() if k in bce_params}
+    return PositiveAwareBCE(**kwargs), cfg
 
 
 def _weights(torch, bce, logits, scores, coverage, roles, near=None):
