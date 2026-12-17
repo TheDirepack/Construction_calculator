@@ -46,6 +46,11 @@ jobs:
           python -m pip install 'ultralytics==8.4.216'
           # Required by ONNX export, dynamic-batch, and parity tests.
           python -m pip install onnx onnxruntime
+          # test_split_reconcile drives the splitter/reconciler through rclone over
+          # local paths; the runner image has no rclone binary.
+          sudo apt-get update
+          sudo apt-get install -y rclone
+          rclone version
       - name: Validate installed SAM 3.1 / torchvision API
         run: |
           python - <<'PY'
