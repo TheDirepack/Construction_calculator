@@ -37,7 +37,11 @@ internal data class VfdSizingOutput(
 private fun amps(value: Double) = formatDecimal(value, 1) + " A"
 
 private fun decimalResult(key: String, label: String, kind: ValueKind, value: Double, text: String) =
-    ResultValue(key, label, kind, Rational.of(BigDecimal(value).setScale(4, RoundingMode.HALF_UP)).toString(), text)
+    if (!value.isFinite()) {
+        ResultValue(key, label, kind, exact = null, text = "—")
+    } else {
+        ResultValue(key, label, kind, Rational.of(BigDecimal(value).setScale(4, RoundingMode.HALF_UP)).toString(), text)
+    }
 
 private fun currentResult(key: String, label: String, value: Double) =
     decimalResult(key, label, ValueKind.CURRENT, value, amps(value))
@@ -160,9 +164,10 @@ private fun notices(
 
     // Conductors.
     if (result.inputBasisIsEstimate) {
+        val estimateBasis = if (request.supplyPhase == AcPhases.SINGLE) "2 × the motor's table FLC" else "the motor's table FLC"
         add(
             Notice(
-                "Drive input current not entered: ${codePercent(Code.book.values.driveInputConductorFactor)} of the motor's table FLC is used as an approximation. " +
+                "Drive input current not entered: ${codePercent(Code.book.values.driveInputConductorFactor)} of an approximation of $estimateBasis is used for conductor ampacity. " +
                     "${CodeRule.DRIVE_INPUT_CONDUCTORS.cite} requires ${codePercent(Code.book.values.driveInputConductorFactor)} of the drive's rated input current, so enter it from the drive's nameplate or manual for a code-based size.",
                 NoticeLevel.WARNING,
             ),

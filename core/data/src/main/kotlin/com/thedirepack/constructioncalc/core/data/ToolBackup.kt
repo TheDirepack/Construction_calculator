@@ -16,4 +16,7 @@ interface ToolBackup {
      * With [replace], existing data is discarded first; otherwise merge sensibly.
      */
     fun import(data: JsonElement, replace: Boolean)
+
+    /** Removes all data this tool keeps outside projects (used to roll back a failed backup restore). */
+    fun clear()
 }

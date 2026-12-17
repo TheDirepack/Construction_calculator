@@ -29,4 +29,10 @@ class VoltageDropEdgeCaseTest {
         assertTrue(VoltageDrop.problems(base.copy(lengthFeet = Double.POSITIVE_INFINITY)).isNotEmpty())
         assertNull(VoltageDrop.calculate(base.copy(amps = Double.POSITIVE_INFINITY)))
     }
+
+    @Test fun finiteExtremeInputsThatOverflowTheDropAreRejected() {
+        val huge = base.copy(amps = 1e308)
+        assertTrue(VoltageDrop.problems(huge).any { "too large" in it })
+        assertNull(VoltageDrop.calculate(huge))
+    }
 }

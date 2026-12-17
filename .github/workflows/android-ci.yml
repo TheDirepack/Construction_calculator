@@ -65,6 +65,11 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - name: Install Android SDK packages
         run: bash .github/workflows/install-android-sdk.sh "$COMPILE_PLATFORM" "$BUILD_TOOLS"
+      - name: Verify Dafny proofs and audit baseline
+        shell: bash
+        run: |
+          mkdir -p ci-logs
+          ./gradlew --console=plain --stacktrace :core:verified:translateDafny :core:verified:auditDafny 2>&1 | tee ci-logs/dafny.log
       - name: Run Kotlin and Android local unit tests
         shell: bash
         run: |

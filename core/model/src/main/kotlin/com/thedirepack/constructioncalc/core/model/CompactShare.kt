@@ -29,7 +29,6 @@ object CompactShare {
     // Built fresh (not from fileJson): a builder copying a pretty-print indent rejects prettyPrint = false.
     private val compactJson = Json {
         ignoreUnknownKeys = true
-        coerceInputValues = true
         encodeDefaults = false
         explicitNulls = true
     }

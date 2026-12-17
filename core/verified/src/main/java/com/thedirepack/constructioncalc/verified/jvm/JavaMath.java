@@ -13,6 +13,9 @@ public final class JavaMath {
     public static Fraction sqrt(Fraction value) {
         BigInteger numerator = value.dtor_num();
         BigInteger denominator = value.dtor_den();
+        if (numerator.signum() < 0 || denominator.signum() <= 0) {
+            throw new IllegalArgumentException("Square root expects a nonnegative rational with a positive denominator");
+        }
         if (numerator.signum() == 0) {
             return value;
         }

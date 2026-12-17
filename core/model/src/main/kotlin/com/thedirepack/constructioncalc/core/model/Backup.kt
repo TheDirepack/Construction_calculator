@@ -5,9 +5,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -57,6 +57,7 @@ data class BackupDocument(
 @Serializable
 data class BackupManifest(
     val format: String = AppFileCodec.MANIFEST_FORMAT,
+    val version: Int = AppFileCodec.MANIFEST_VERSION,
     val kind: String,
     val app: String = "Construction Calc",
     val createdAt: Long,
@@ -77,6 +78,7 @@ object AppFileCodec {
     const val MANIFEST_FORMAT = "construction-calc/manifest"
     const val MANIFEST_FILE = "manifest.json"
     const val BACKUP_VERSION = 1
+    const val MANIFEST_VERSION = 1
     const val BACKUP_SUFFIX = ".backup.json"
     const val BACKUP_ZIP_SUFFIX = ".backup.zip"
 
@@ -87,17 +89,16 @@ object AppFileCodec {
         ProjectCodec.fileJson.encodeToString(BackupManifest.serializer(), manifest)
 
     fun decodeManifest(text: String): BackupManifest {
-        val manifest = try {
-            ProjectCodec.json.decodeFromString(BackupManifest.serializer(), text)
+        val root = ProjectCodec.parseJsonObject(text, "This archive manifest is damaged.")
+        with(ProjectCodec) { root.requireFormat(MANIFEST_FORMAT, "This archive manifest has an unsupported format.") }
+        with(ProjectCodec) { root.requireSupportedVersion(MANIFEST_VERSION, "archive manifest") }
+        return try {
+            ProjectCodec.json.decodeFromJsonElement(BackupManifest.serializer(), root)
         } catch (e: SerializationException) {
             throw ProjectFormatException("This archive manifest is damaged.", e)
         } catch (e: IllegalArgumentException) {
             throw ProjectFormatException("This archive manifest is damaged.", e)
         }
-        if (manifest.format != MANIFEST_FORMAT) {
-            throw ProjectFormatException("This archive manifest has an unsupported format.")
-        }
-        return manifest
     }
 
     /** Decodes a project, backup JSON, or compact share text payload. */
@@ -109,21 +110,20 @@ object AppFileCodec {
     }
 
     internal fun decodeJson(text: String): AppFile {
-        val format = try {
-            ProjectCodec.json.parseToJsonElement(text).jsonObject["format"]?.jsonPrimitive?.contentOrNull
-        } catch (e: SerializationException) {
-            throw ProjectFormatException("This isn't a Construction Calc file.", e)
-        } catch (e: IllegalArgumentException) {
-            throw ProjectFormatException("This isn't a Construction Calc file.", e)
-        }
+        val root = ProjectCodec.parseJsonObject(text, "This isn't a Construction Calc file.")
+        val format = (root["format"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         return when (format) {
-            ProjectCodec.FORMAT -> AppFile.SingleProject(ProjectCodec.decode(text))
-            BACKUP_FORMAT -> try {
-                AppFile.Backup(ProjectCodec.json.decodeFromString(BackupDocument.serializer(), text))
-            } catch (e: SerializationException) {
-                throw ProjectFormatException("This backup file is damaged.", e)
-            } catch (e: IllegalArgumentException) {
-                throw ProjectFormatException("This backup file is damaged.", e)
+            ProjectCodec.FORMAT -> AppFile.SingleProject(ProjectCodec.decodeObject(root))
+            BACKUP_FORMAT -> {
+                with(ProjectCodec) { root.requireSupportedVersion(BACKUP_VERSION, "backup file") }
+                val backup = try {
+                    ProjectCodec.json.decodeFromJsonElement(BackupDocument.serializer(), root)
+                } catch (e: SerializationException) {
+                    throw ProjectFormatException("This backup file is damaged.", e)
+                } catch (e: IllegalArgumentException) {
+                    throw ProjectFormatException("This backup file is damaged.", e)
+                }
+                AppFile.Backup(backup)
             }
             else -> throw ProjectFormatException("This isn't a Construction Calc file.")
         }

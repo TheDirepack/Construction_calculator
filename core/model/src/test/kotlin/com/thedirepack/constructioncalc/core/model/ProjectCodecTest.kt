@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneOffset
@@ -55,11 +56,30 @@ class ProjectCodecTest {
         assertEquals(Quantity.inches(Rational.of(191, 2)), item.results.first().toQuantity())
     }
 
-    @Test fun ignoresUnknownFieldsFromNewerVersions() {
+    @Test fun ignoresUnknownFieldsWithinTheSameVersion() {
         val text = ProjectCodec.encode(sample())
             .replace("\"format\"", "\"future_field\": {\"x\": 1},\n  \"format\"")
-            .replace("\"version\": 1", "\"version\": 7")
         assertEquals("Smith Residence", ProjectCodec.decode(text).name)
+    }
+
+    @Test fun rejectsNewerVersionsInsteadOfGuessing() {
+        val text = ProjectCodec.encode(sample()).replace("\"version\": 1", "\"version\": 7")
+        val error = assertThrows(ProjectFormatException::class.java) { ProjectCodec.decode(text) }
+        assertTrue(error.message.orEmpty(), "newer version" in error.message.orEmpty())
+    }
+
+    @Test fun rejectsUnsupportedOrMalformedVersionsAndAcceptsLegacyMissingVersion() {
+        val encoded = ProjectCodec.encode(sample())
+        listOf(
+            encoded.replace("\"version\": 1", "\"version\": 0"),
+            encoded.replace("\"version\": 1", "\"version\": -1"),
+            encoded.replace("\"version\": 1", "\"version\": \"1\""),
+            encoded.replace("\"version\": 1", "\"version\": 1.5"),
+        ).forEach { text ->
+            assertThrows(ProjectFormatException::class.java) { ProjectCodec.decode(text) }
+        }
+        val legacy = encoded.replace(Regex("""\s*"version":\s*1,?"""), "")
+        assertEquals("Smith Residence", ProjectCodec.decode(legacy).name)
     }
 
     @Test fun rejectsOtherFiles() {

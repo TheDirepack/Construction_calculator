@@ -4,6 +4,12 @@ import com.thedirepack.constructioncalc.core.electrical.NamedCable
 import com.thedirepack.constructioncalc.core.model.EquipmentRating
 import com.thedirepack.constructioncalc.core.model.PullCable
 import com.thedirepack.constructioncalc.core.model.PullSetup
+import com.thedirepack.constructioncalc.core.electrical.ConduitType
+import com.thedirepack.constructioncalc.core.electrical.TradeSize
+import com.thedirepack.constructioncalc.core.model.Raceway
+import com.thedirepack.constructioncalc.core.model.Run
+import com.thedirepack.constructioncalc.core.model.design.PullAnalysis
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -20,6 +26,19 @@ class NamedCablesTest {
         assertEquals(EquipmentRating("Cable max tension: 3/C #4 MC", 1200.0), setup.equipment.last())
         assertEquals(500.0, setup.pressureLimit!!, 0.0) // the tighter limit wins
         assertEquals("1 × 3/C #4 MC", NamedCables.describe(cable))
+    }
+
+    @Test fun namedCableFillUsesItsCrossSection() {
+        val cable = NamedCable("c", "Control cable", diameterIn = 0.55)
+        val setup = NamedCables.apply(PullSetup(cablesFromCircuits = false), cable)
+        assertEquals(cable.areaSqIn, setup.cables.single().areaSqIn!!, 0.0)
+        val analysis = PullAnalysis.analyze(
+            Run(name = "R", raceway = Raceway(ConduitType.EMT, TradeSize.S_1_2), pull = setup),
+            null,
+        )
+        assertTrue(
+            analysis.notes.any { it.isWarning && it.text.startsWith("Fill ") && it.text.contains("over the 53% limit") },
+        )
     }
 
     @Test fun addingTheSameCableTwiceKeepsOneTensionEntry() {

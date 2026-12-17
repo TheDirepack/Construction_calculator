@@ -56,6 +56,8 @@ data class PullConductor(
     val ground: Boolean,
     val fromCircuits: Boolean,
     val label: String = "",
+    /** Catalog cross-sectional area for fill; null uses the insulated table area for [size]. */
+    val areaSqIn: Double? = null,
 ) {
     /** `3 × 12 AWG THHN Cu` */
     val text: String get() = "$count × ${size.label} ${insulation.code}" + (if (material.isCopper) "" else " ${material.shortLabel}") + if (ground) " (ground)" else ""
@@ -190,7 +192,18 @@ object PullAnalysis {
 
         // Fill: the same Chapter 9 check as Conduit Fill and the design engine.
         if (conduit != null && count > 0) {
-            val groups = conductors.map { ConductorGroup(it.count, FillConductor.Insulated(it.insulation, it.size)) }
+            val groups = conductors.map { conductor ->
+                val fill = if (conductor.areaSqIn != null) {
+                    FillConductor.Custom(
+                        name = conductor.label.ifBlank { "${conductor.size.label} ${conductor.insulation.code}" },
+                        diameterIn = conductor.diameterIn!!,
+                        areaSqIn = conductor.areaSqIn,
+                    )
+                } else {
+                    FillConductor.Insulated(conductor.insulation, conductor.size)
+                }
+                ConductorGroup(conductor.count, fill)
+            }
             val fill = ConduitFill.analyze(conduit, groups, raceway?.nipple == true)
             if (!fill.withinLimit) notes += warn("Fill ${fmt(fill.percentFill, 1)}% is over the ${fill.limitPercent}% limit (NEC ${CodeRule.FILL_PERCENT.cite}).")
         }
@@ -305,7 +318,7 @@ object PullAnalysis {
         val estimate = CableWeight.estimate(c.size, c.insulation, c.material)
         return PullConductor(
             c.count, c.size, c.insulation, c.material, d, c.weightLbPerFt ?: estimate, c.weightLbPerFt == null,
-            c.bearsTension, ground = false, fromCircuits = false, label = c.label,
+            c.bearsTension, ground = false, fromCircuits = false, label = c.label, areaSqIn = c.areaSqIn,
         )
     }
 

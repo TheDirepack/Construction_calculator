@@ -230,8 +230,8 @@ class SettingsRepository internal constructor(
     /** Marks the first-launch quick setup finished (or skipped); `false` shows it again. */
     fun setSetupDone(done: Boolean) = save { it.copy(setupDone = done) }
 
-    fun setActiveTarget(projectId: String?, runId: String?) =
-        save { it.copy(activeProjectId = projectId, activeRunId = runId) }
+    fun setActiveTarget(projectId: String?, runId: String?, commit: Boolean = false) =
+        save(commit = commit) { it.copy(activeProjectId = projectId, activeRunId = runId) }
 
     private fun save(commit: Boolean = false, change: (AppSettings) -> AppSettings) = synchronized(stateLock) {
         val s = change(state.value)

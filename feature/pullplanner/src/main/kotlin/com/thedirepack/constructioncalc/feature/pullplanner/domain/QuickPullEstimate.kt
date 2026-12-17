@@ -150,11 +150,11 @@ object QuickPullEstimate {
         fun addSingleOrSplit(angle: Double, maxSingleDeg: Double) {
             if (!angle.isFinite() || angle <= 0.0) return
             var rem = angle
-            while (rem > maxSingleDeg + 1e-9) {
+            while (rem > maxSingleDeg + 1e-9 && size < RunPath.MAX_SEGMENTS) {
                 add(90.0)
                 rem -= 90.0
             }
-            if (rem > 1e-9) add(rem.coerceAtMost(180.0))
+            if (size < RunPath.MAX_SEGMENTS && rem > 1e-9) add(rem.coerceAtMost(180.0))
         }
         extraBends.forEach { addSingleOrSplit(it, 180.0) }
         addSingleOrSplit(extraBendDegrees, 90.0)

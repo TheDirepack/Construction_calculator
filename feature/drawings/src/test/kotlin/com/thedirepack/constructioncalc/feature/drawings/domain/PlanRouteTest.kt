@@ -71,6 +71,17 @@ class PlanRouteTest {
         )
         val withZone = calibratedDrawing(zones = listOf(zone))
         assertNull(PlanRoute.measure(withZone, 0, listOf(PlanPoint(10.0, 10.0), PlanPoint(80.0, 10.0))))
+
+        // Both endpoints outside the zone but the route crosses it.
+        val crossingZone = PlanZone(
+            name = "Detail",
+            page = 0,
+            first = PlanPoint(10.0, 10.0),
+            second = PlanPoint(20.0, 20.0),
+            preset = Quantity.inches(Rational.of(2)).stored(),
+        )
+        val zoned = calibratedDrawing(zones = listOf(crossingZone))
+        assertNull(PlanRoute.measure(zoned, 0, listOf(PlanPoint(5.0, 15.0), PlanPoint(25.0, 15.0))))
     }
 
     @Test fun convertsRouteWithStartAndEndVerticalsToRunPath() {

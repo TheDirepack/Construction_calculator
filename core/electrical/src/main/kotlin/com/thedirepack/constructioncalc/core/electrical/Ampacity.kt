@@ -25,17 +25,26 @@ enum class TemperatureRating(val celsius: Int) {
  */
 object Ampacity {
     // Coated Cu → copper; CCA → aluminum (310.16 heading).
-    private fun table(material: ConductorMaterial) = Code.book.ampacity.getValue(material.tableBasis)
+    private fun table(material: ConductorMaterial) = Code.book.ampacity.getValue(material.verifiedBasisMaterial())
 
     /** Ampacity in amperes, or null if the table has no value for this size, material and column. */
-    fun of(size: ConductorSize, material: ConductorMaterial, rating: TemperatureRating): Int? =
-        table(material)[size]?.of(rating)?.takeIf { it > 0 }
+    fun of(size: ConductorSize, material: ConductorMaterial, rating: TemperatureRating): Int? {
+        val cell = column(material, rating).elementAtOrNull(size.ordinal) ?: return null
+        if (!cell.is_Rated()) return null
+        return cell.dtor_amps().toInt()
+    }
 
     /** Sizes that have a value in this column, smallest first. */
     fun sizes(material: ConductorMaterial, rating: TemperatureRating): List<ConductorSize> =
-        ConductorSize.entries.filter { of(it, material, rating) != null }
+        ratedSizes(column(material, rating))
 
     /** The smallest size whose ampacity is at least [requiredAmps], or null if even 2000 kcmil is too small. */
     fun smallestSize(requiredAmps: Double, material: ConductorMaterial, rating: TemperatureRating): ConductorSize? =
-        sizes(material, rating).firstOrNull { (of(it, material, rating) ?: 0) >= requiredAmps - 1e-9 }
+        smallestRatedSize(column(material, rating), requiredAmps, AMPACITY_SLACK)
+
+    private fun column(material: ConductorMaterial, rating: TemperatureRating) =
+        ampacityColumn(ConductorSize.entries.map { table(material)[it]?.of(rating) })
+
+    /** The current 1e-9 A comparison slack, preserved for compatibility with the edition rows. */
+    private const val AMPACITY_SLACK = 1e-9
 }

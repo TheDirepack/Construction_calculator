@@ -22,13 +22,7 @@ object AmbientCorrection {
      * Factor for [ambientC] (rounded up to the table's whole-degree bands) and the conductor's
      * temperature rating; null when the table has no value (too hot for that insulation).
      */
-    fun factor(ambientC: Double, rating: TemperatureRating): Double? {
-        val band = bands.firstOrNull { ceilBand(ambientC) <= it.maxC } ?: return null
-        return band.of(rating)
-    }
-
-    // Table rows are whole degrees (e.g. 31–35); 35.4 °C falls in the 36–40 row.
-    private fun ceilBand(c: Double) = kotlin.math.ceil(c - 1e-9)
+    fun factor(ambientC: Double, rating: TemperatureRating): Double? = ambientFactor(ambientC, rating)?.toDouble()
 
     /**
      * [CodeRule.ROOFTOP_ADDER]: raceways or cables in direct sunlight on or above a rooftop less than
@@ -59,7 +53,7 @@ object AmbientCorrection {
     }
 
     fun effectiveAmbient(ambientC: Double, rooftopUnder3_4In: Boolean, exempt: Boolean): Double =
-        if (rooftopUnder3_4In && !exempt) ambientC + ROOFTOP_ADDER_C else ambientC
+        verifiedEffectiveAmbient(ambientC, rooftopUnder3_4In, exempt)
 }
 
 /**
@@ -70,9 +64,7 @@ object ConductorCountAdjustment {
     /** The table's rows, fewest conductors first. Fewer than the first row's count need no adjustment. */
     val bands: List<CountAdjustmentBand> get() = Code.book.conductorCountAdjustment
 
-    fun factor(currentCarrying: Int): Double =
-        bands.firstOrNull { currentCarrying >= it.from && (it.to == null || currentCarrying <= it.to) }?.factor
-            ?: 1.0
+    fun factor(currentCarrying: Int): Double = countAdjustmentFactor(currentCarrying)
 }
 
 /**
@@ -109,10 +101,7 @@ object EquipmentGroundingConductor {
         get() = Code.book.equipmentGroundingConductors.map { Triple(it.maxOcpdAmps, it.copper, it.aluminum) }
 
     /** Minimum EGC for an OCPD of [ocpdAmps]; null above the largest row. */
-    fun size(ocpdAmps: Int, material: ConductorMaterial): ConductorSize? {
-        val row = Code.book.equipmentGroundingConductors.firstOrNull { ocpdAmps <= it.maxOcpdAmps } ?: return null
-        return if (material.isCopper) row.copper else row.aluminum
-    }
+    fun size(ocpdAmps: Int, material: ConductorMaterial): ConductorSize? = egcSize(ocpdAmps, material)
 
 
     /**
@@ -125,14 +114,7 @@ object EquipmentGroundingConductor {
         material: ConductorMaterial,
         minimumUngrounded: ConductorSize,
         actualUngrounded: ConductorSize,
-    ): ConductorSize? {
-        val base = size(ocpdAmps, material) ?: return null
-        if (actualUngrounded.circularMils <= minimumUngrounded.circularMils) return base
-        val ratio = actualUngrounded.circularMils.toDouble() / minimumUngrounded.circularMils
-        val needed = base.circularMils * ratio
-        val upsized = ConductorSize.entries.firstOrNull { it.circularMils >= needed - 1e-6 } ?: actualUngrounded
-        return if (upsized > actualUngrounded) actualUngrounded else upsized
-    }
+    ): ConductorSize? = egcSizeWithUpsize(ocpdAmps, material, minimumUngrounded, actualUngrounded)
 }
 
 /** How a circuit's conductors are arranged, for counting current-carrying conductors (310.15(E)). */
@@ -154,13 +136,6 @@ object CurrentCarryingConductors {
      * - a 1-pole circuit's neutral carries the full load current, so it counts;
      * - equipment grounding conductors never count (F).
      */
-    fun count(poles: Int, hasNeutral: Boolean, system: SupplySystem, nonlinear: Boolean = false): Int {
-        val hots = poles.coerceIn(1, 3)
-        if (!hasNeutral || system == SupplySystem.DELTA_3PH_3W) return if (hots == 1 && hasNeutral) 2 else hots
-        return hots + when (hots) {
-            1 -> 1
-            2 -> if (system == SupplySystem.WYE_3PH_4W || nonlinear) 1 else 0
-            else -> if (nonlinear) 1 else 0
-        }
-    }
+    fun count(poles: Int, hasNeutral: Boolean, system: SupplySystem, nonlinear: Boolean = false): Int =
+        currentCarryingConductors(poles, hasNeutral, system, nonlinear)
 }

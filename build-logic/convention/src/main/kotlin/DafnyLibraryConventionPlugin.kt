@@ -1,4 +1,5 @@
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.JavaVersion
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -12,14 +13,17 @@ import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.FileSystemLocation
 import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
@@ -65,12 +69,20 @@ class DafnyLibraryConventionPlugin : Plugin<Project> {
             distribution.from(dafny)
             output.set(layout.buildDirectory.dir("generated/dafny"))
         }
+        val audit = tasks.register<AuditDafny>("auditDafny") {
+            group = "verification"
+            description = "Audits the Dafny sources against the reviewed baseline report."
+            sources.from(fileTree("src/main/dafny") { include("**/*.dfy") })
+            expectedReport.set(layout.projectDirectory.file("dafny-audit.txt"))
+            report.set(layout.buildDirectory.file("dafny-audit/report.txt"))
+            distribution.from(dafny)
+        }
         extensions.configure<JavaPluginExtension> {
             sourceCompatibility = JavaVersion.VERSION_17
             targetCompatibility = JavaVersion.VERSION_17
             sourceSets.getByName("main").java.srcDir(translate.flatMap { it.output.dir("main-java") })
         }
-        tasks.named("check") { dependsOn(translate) }
+        tasks.named("check") { dependsOn(translate, audit) }
         Unit
     }
 }
@@ -117,6 +129,57 @@ abstract class UnpackDafny : TransformAction<UnpackDafny.Parameters> {
         files.copy {
             from(archives.zipTree(zip))
             into(unpacked)
+        }
+    }
+}
+
+/**
+ * Fails when Dafny's audit report differs from the reviewed baseline in `dafny-audit.txt`.
+ * The deliverable's Dafny sources have exactly one intentional finding: the documented JVM
+ * square-root extern (`{:axiom}`). Any new axiom, assume or skipped proof changes the report and
+ * fails auditDafny before it can be merged.
+ */
+abstract class AuditDafny : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sources: ConfigurableFileCollection
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val expectedReport: RegularFileProperty
+
+    /** Stands in for [distribution], so the result is the same on every machine. */
+    @get:OutputFile
+    abstract val report: RegularFileProperty
+
+    @get:Internal abstract val distribution: ConfigurableFileCollection
+
+    @get:Inject abstract val exec: ExecOperations
+
+    @TaskAction
+    fun audit() {
+        val executable = if (System.getProperty("os.name").startsWith("Windows")) "dafny.exe" else "dafny"
+        val actualFile = report.get().asFile
+        actualFile.parentFile.mkdirs()
+        actualFile.delete()
+        exec.exec {
+            commandLine(
+                listOf(
+                    distribution.singleFile.resolve("dafny/$executable").path, "audit",
+                    "--use-basename-for-filename",
+                    "--cores", "2",
+                    "--report-file", actualFile.path,
+                ) + sources.files.map { it.path }.sorted(),
+            )
+        }
+        val expected = expectedReport.get().asFile.readText().trimEnd()
+        val actual = if (actualFile.exists()) actualFile.readText().trimEnd() else ""
+        if (actual != expected) {
+            throw GradleException(
+                "Dafny audit report differs from ${expectedReport.get().asFile.name}.\n" +
+                    "--- expected ---\n$expected\n--- actual ---\n$actual\n" +
+                    "Review the change before updating the baseline report.",
+            )
         }
     }
 }

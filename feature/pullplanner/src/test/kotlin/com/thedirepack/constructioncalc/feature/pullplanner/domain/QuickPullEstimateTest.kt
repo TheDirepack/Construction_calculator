@@ -146,6 +146,17 @@ class QuickPullEstimateTest {
     }
 
     @Test
+    fun hugeExtraBendInputIsBoundedInsteadOfLoopingForever() {
+        val normalized = QuickPullEstimate.normalizeExtraBends(extraBendDegrees = 1e20)
+        assertEquals(RunPath.MAX_SEGMENTS, normalized.size)
+        assertTrue(normalized.all { it == 90.0 })
+        val savedCap = QuickPullEstimate.normalizeExtraBends(extraBendDegrees = 3600.0)
+        assertEquals(40, savedCap.size)
+        assertEquals(3600.0, savedCap.sum(), 1e-9)
+        assertTrue(QuickPullEstimate.normalizeExtraBends(extraBends = listOf(Double.NaN, Double.POSITIVE_INFINITY)).isEmpty())
+    }
+
+    @Test
     fun tensionAndSwbpLimitsSetFailStatusAndFlipInspectionWorks() {
         val raceway = Raceway(ConduitType.EMT, TradeSize.S_2)
         val path = listOf(
