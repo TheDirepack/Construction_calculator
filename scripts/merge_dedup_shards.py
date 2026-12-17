@@ -91,6 +91,15 @@ def merge(cache_path: Path, relmap: dict[str, str], data_root: Path, *,
                 'page', 'render_sha256', 'fingerprint', 'page_width_pt', 'page_height_pt',
                 'featureless', 'has_text', 'text_minhash')}} for r in good]
             state.add_entries(entries)
+            # Compact the rows just added: the full fingerprint and text minhash
+            # live on in `seen` (packed bits) and `kept_meta` for matching, so
+            # keeping them in the output rows too doubles peak memory for
+            # nothing (~1 KB per page x the whole corpus).
+            for key in (f"{rel}#p{r['page']}" for r in good):
+                row = state.rows.get(key)
+                if row is not None:
+                    row.pop('fingerprint', None)
+                    row.pop('text_minhash', None)
             del entries
         if progress:
             print(f'[merge] {rel} ({len(good)} pages)', file=sys.stderr)
