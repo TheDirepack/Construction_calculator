@@ -33,6 +33,7 @@ import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceGray
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
 import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
+import com.tom_roush.pdfbox.filter.FilterFactory
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotation
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationUnknown
 import java.io.ByteArrayInputStream
@@ -393,8 +394,9 @@ object BluebeamPdfReader {
         }
         val pages = if (targetPage != null) listOf(targetPage) else (0 until pageCount).toList()
         val acc = Accumulator()
+        val destinations = namedDestinations(document)
         for (pageIndex in pages) {
-            readPage(document, pageIndex, acc)
+            readPage(document, pageIndex, acc, destinations)
         }
         return acc.build()
     }
@@ -449,6 +451,8 @@ object BluebeamPdfReader {
         val pageDictionary: COSDictionary,
         /** Latest state reply per (target annotation index, model). */
         val latestState: Map<Pair<Int, String>, StateReply>,
+        /** Named destinations from the catalog (`/Dests` and the `/Names /Dests` name tree). */
+        val destinations: Map<String, COSBase>,
         val warnings: MutableList<String>,
     ) {
         val subtypeOf: (Int) -> String = { dicts[it].getNameAsString(name("Subtype")) ?: "" }
@@ -469,7 +473,12 @@ object BluebeamPdfReader {
 
     private data class StateReply(val target: Int, val model: String, val state: String, val time: Long)
 
-    private fun readPage(document: PDDocument, pageIndex: Int, acc: Accumulator) {
+    private fun readPage(
+        document: PDDocument,
+        pageIndex: Int,
+        acc: Accumulator,
+        destinations: Map<String, COSBase>,
+    ) {
         val page = document.getPage(pageIndex)
         val geometry = PageGeometry.of(page)
         val annots = page.annotations
@@ -517,6 +526,7 @@ object BluebeamPdfReader {
             byNm = byNm,
             pageDictionary = page.cosObject,
             latestState = latestState,
+            destinations = destinations,
             warnings = acc.warnings,
         )
 
@@ -1317,12 +1327,7 @@ object BluebeamPdfReader {
         val d = ctx.dicts[index]
         val rect = dictFloatArray(d, "Rect") ?: return
         val bounds = displayRectBounds(ctx, rect) ?: return
-        val destValue = resolveLinkDestination(d) ?: return
-        val targetPage = when (destValue) {
-            is COSNumber -> destValue.intValue()
-            is COSArray -> destinationArrayPage(ctx.document, destValue) ?: return
-            else -> null
-        } ?: return
+        val targetPage = linkTargetPage(ctx, d) ?: return
         if (targetPage !in 0 until ctx.document.numberOfPages) return
         val (status, statusTime) = ctx.statusOf(index)
         val mark = PlanMark(
@@ -1339,23 +1344,109 @@ object BluebeamPdfReader {
         acc.marks += mark
     }
 
-    private fun resolveLinkDestination(d: COSDictionary): COSBase? {
-        val direct = d.getDictionaryObject(name("Dest"))
+    /**
+     * Page index a `/Link` annotation jumps to, following ISO 32000-1 12.5.6.5 and 12.6.4:
+     * `/Dest` (array or named), `/A << /S /GoTo /D ... >>`, and the `/Named` navigation actions.
+     * External actions (`/URI`, `/Launch`, `/SubmitForm`, `/JavaScript`) and embedded-file
+     * destinations resolve to no page and are skipped.
+     */
+    private fun linkTargetPage(ctx: PageContext, d: COSDictionary): Int? {
+        val direct = resolveBase(d.getDictionaryObject(name("Dest")))
         if (direct != null) {
-            val resolved = resolveBase(direct)
-            if (resolved is COSName || resolved is COSString) {
-                // Named destinations need the catalog /Dests tree; unsupported without a name index.
-                return null
-            }
-            return resolved
+            destinationTargetPage(ctx.document, direct, ctx.destinations)?.let { return it }
         }
         val action = asDict(d.getDictionaryObject(name("A"))) ?: return null
         val actionType = (action.getDictionaryObject(name("S")) as? COSName)?.name ?: return null
-        if (actionType != "GoTo") return null
-        return resolveBase(action.getDictionaryObject(name("D")))
+        when (actionType) {
+            "GoTo" -> {
+                val dest = resolveBase(action.getDictionaryObject(name("D"))) ?: return null
+                return destinationTargetPage(ctx.document, dest, ctx.destinations)
+            }
+            "Named" -> {
+                val named = resolveBase(action.getDictionaryObject(name("N"))) ?: return null
+                val actionName = when (named) {
+                    is COSName -> named.name
+                    is COSString -> named.string
+                    else -> return null
+                }
+                val last = ctx.document.numberOfPages - 1
+                return when (actionName) {
+                    "NextPage" -> (ctx.pageIndex + 1).takeIf { it in 0..last }
+                    "PrevPage" -> (ctx.pageIndex - 1).takeIf { it in 0..last }
+                    "FirstPage" -> 0
+                    "LastPage" -> last
+                    else -> null
+                }
+            }
+            else -> return null
+        }
     }
 
-    private fun destinationArrayPage(document: PDDocument, array: COSArray): Int? {
+    /** Resolves an explicit or named destination value to a page index. */
+    private fun destinationTargetPage(
+        document: PDDocument,
+        dest: COSBase?,
+        named: Map<String, COSBase>,
+    ): Int? {
+        val resolved = resolveBase(dest) ?: return null
+        if (resolved is COSArray) return pageFromDestinationArray(document, resolved)
+        if (resolved is COSNumber) return resolved.intValue()
+        val key = when (resolved) {
+            is COSName -> resolved.name
+            is COSString -> resolved.string
+            else -> return null
+        }
+        val target = named[key] ?: return null
+        return destinationTargetPage(document, target, named)
+    }
+
+    /** Catalog named destinations: the `/Dests` dictionary plus the `/Names /Dests` name tree. */
+    private fun namedDestinations(document: PDDocument): Map<String, COSBase> {
+        val catalog = document.documentCatalog.cosObject
+        val found = HashMap<String, COSBase>()
+        val dests = asDict(catalog.getDictionaryObject(name("Dests")))
+        if (dests != null) {
+            for (key in dests.keySet()) {
+                val value = resolveBase(dests.getItem(key)) ?: continue
+                val target = if (value is COSDictionary) resolveBase(value.getDictionaryObject(name("D"))) else value
+                if (target != null) found.putIfAbsent(key.name, target)
+            }
+        }
+        val names = asDict(catalog.getDictionaryObject(name("Names")))
+        collectNameTree(asDict(names?.getDictionaryObject(name("Dests"))), found, 0)
+        return found
+    }
+
+    /** Walks a name tree (`/Names` alternating key/value pairs, `/Kids` children). */
+    private fun collectNameTree(node: COSDictionary?, out: MutableMap<String, COSBase>, depth: Int) {
+        if (node == null || depth > 64) return
+        val pairs = node.getDictionaryObject(name("Names"))
+        if (pairs is COSArray) {
+            var i = 0
+            while (i + 1 < pairs.size()) {
+                val key = when (val keyValue = resolveBase(pairs.get(i))) {
+                    is COSName -> keyValue.name
+                    is COSString -> keyValue.string
+                    else -> null
+                }
+                val value = resolveBase(pairs.get(i + 1))
+                if (key != null && value != null) {
+                    val target = if (value is COSDictionary) resolveBase(value.getDictionaryObject(name("D"))) else value
+                    if (target != null) out.putIfAbsent(key, target)
+                }
+                i += 2
+            }
+        }
+        val kids = node.getDictionaryObject(name("Kids"))
+        if (kids is COSArray) {
+            for (i in 0 until kids.size()) {
+                collectNameTree(asDict(kids.get(i)), out, depth + 1)
+            }
+        }
+    }
+
+    /** Page index from an explicit destination array (`[<page> /Fit]`, `/XYZ`, ...). */
+    private fun pageFromDestinationArray(document: PDDocument, array: COSArray): Int? {
         if (array.size() == 0) return null
         val first = array.getObject(0)
         if (first is COSNumber) return first.intValue()
@@ -1400,43 +1491,190 @@ object BluebeamPdfReader {
 
     private fun jpegStreamBytes(stream: COSStream): ByteArray? {
         if (stream.getDictionaryObject(name("SMask")) != null) return null
-        val filter = resolveBase(stream.getDictionaryObject(name("Filter")))
-        val isDct = when (filter) {
-            is COSName -> filter.name == "DCTDecode"
-            is COSArray -> filter.size() == 1 &&
-                (resolveBase(filter.get(0)) as? COSName)?.name == "DCTDecode"
-            else -> false
-        }
-        if (!isDct) return null
-        val raw = runCatching {
+        val filters = streamFilterNames(stream) ?: return null
+        if (filters.isEmpty() || filters.last() != "DCTDecode") return null
+        var data = runCatching {
             stream.createRawInputStream().use { it.readBounded(PlanPhotos.MAX_PHOTO_BYTES.toInt()) }
         }.getOrNull() ?: return null
-        if (raw.size < 3 || raw[0] != 0xFF.toByte() || raw[1] != 0xD8.toByte() || raw[2] != 0xFF.toByte()) {
+        // JPEG streams may carry a filter in front of DCTDecode (/RunLengthDecode, /ASCIIHexDecode,
+        // /FlateDecode, ...). Run the earlier filters first, then keep the raw DCT bytes.
+        filters.dropLast(1).forEachIndexed { index, prefix ->
+            if (prefix == "DCTDecode") return null
+            data = applyImageFilter(stream, prefix, index, data) ?: return null
+        }
+        if (data.size < 3 || data[0] != 0xFF.toByte() || data[1] != 0xD8.toByte() || data[2] != 0xFF.toByte()) {
             return null
         }
-        return raw
+        return data
+    }
+
+    /** `/Filter` as a list of filter names, or null when malformed. */
+    private fun streamFilterNames(stream: COSStream): List<String>? {
+        val filter = stream.getFilters() ?: return null
+        return when (filter) {
+            is COSName -> listOf(filter.name)
+            is COSArray -> {
+                val names = ArrayList<String>(filter.size())
+                for (i in 0 until filter.size()) {
+                    val entry = resolveBase(filter.get(i)) as? COSName ?: return null
+                    names += entry.name
+                }
+                names
+            }
+            else -> null
+        }
+    }
+
+    /** Runs one leading image filter through PDFBox's own filter factory. */
+    private fun applyImageFilter(stream: COSStream, filter: String, index: Int, data: ByteArray): ByteArray? {
+        val instance = runCatching { FilterFactory.INSTANCE.getFilter(name(filter)) }.getOrNull() ?: return null
+        val out = ByteArrayOutputStream()
+        return runCatching {
+            instance.decode(ByteArrayInputStream(data), out, stream, index)
+            out.toByteArray()
+        }.getOrNull()
     }
 
     private fun pngStreamBytes(stream: COSStream): ByteArray? {
         val width = (stream.getDictionaryObject(name("Width")) as? COSNumber)?.intValue() ?: return null
         val height = (stream.getDictionaryObject(name("Height")) as? COSNumber)?.intValue() ?: return null
         val bpc = (stream.getDictionaryObject(name("BitsPerComponent")) as? COSNumber)?.intValue() ?: 8
-        if (width <= 0 || height <= 0 || bpc != 8) return null
+        if (width <= 0 || height <= 0) return null
         if (width.toLong() * height.toLong() > 16_000_000L) return null
-        val channels = colorChannels(stream.getDictionaryObject(name("ColorSpace")))
-            ?.takeIf { it == 1 || it == 3 || it == 4 } ?: return null
-        val needed = width.toLong() * height.toLong() * channels
-        if (needed > Int.MAX_VALUE) return null
+        if (bpc != 8 && bpc != 1) return null
+        val layout = imageSampleLayout(stream) ?: return null
+        val stored = if (bpc == 1) {
+            ((width + 7) / 8).toLong() * height
+        } else {
+            width.toLong() * height.toLong() * layout.channels
+        }
+        if (stored > Int.MAX_VALUE) return null
         val pixels = runCatching {
-            stream.createInputStream().use { it.readBounded(needed.toInt()) }
+            stream.createInputStream().use { it.readBounded(stored.toInt()) }
         }.getOrNull() ?: return null
-        if (pixels.size.toLong() != needed) return null
+        if (pixels.size.toLong() != stored) return null
         val alpha = (resolveBase(stream.getDictionaryObject(name("SMask"))) as? COSStream)?.let { smask ->
             runCatching { smask.createInputStream().use { it.readBounded(width * height) } }.getOrNull()
                 ?: return null
         }
         if (alpha != null && alpha.size != width * height) return null
-        return encodePng(width, height, channels, pixels, alpha)
+        val samples = if (bpc == 1) unpackBiLevel(width, height, pixels, layout.decode) ?: return null else pixels
+        return encodePng(
+            width = width,
+            height = height,
+            channels = layout.channels,
+            pixels = samples,
+            alpha = alpha,
+            palette = layout.palette,
+            decode = if (bpc == 1) null else layout.decode,
+        )
+    }
+
+    /** Samples per pixel, an optional palette (indexed spaces), and the `/Decode` remap. */
+    private class ImageSampleLayout(
+        val channels: Int,
+        val palette: ByteArray?,
+        val decode: FloatArray?,
+    )
+
+    private fun imageSampleLayout(stream: COSStream): ImageSampleLayout? {
+        val colorSpace = resolveBase(stream.getDictionaryObject(name("ColorSpace")))
+        val palette = indexedPalette(colorSpace)
+        if (palette != null) {
+            return ImageSampleLayout(channels = 1, palette = palette, decode = decodePairs(stream, 1))
+        }
+        val channels = colorChannels(colorSpace)?.takeIf { it == 1 || it == 3 || it == 4 } ?: return null
+        return ImageSampleLayout(channels = channels, palette = null, decode = decodePairs(stream, channels))
+    }
+
+    /** `/Decode [dmin dmax ...]` per component, or null when absent or malformed. */
+    private fun decodePairs(stream: COSStream, channels: Int): FloatArray? {
+        val values = stream.getCOSArray(name("Decode"))?.toFloatArray() ?: return null
+        if (values.size != channels * 2 || values.any { !it.isFinite() }) return null
+        return values
+    }
+
+    /**
+     * RGB palette for `/Indexed` color spaces (ISO 32000-1 8.6.6.5), flattened to 3 bytes per
+     * entry. The lookup table is a string or a stream; gray and CMYK bases are converted the
+     * same way samples are.
+     */
+    private fun indexedPalette(colorSpace: COSBase?): ByteArray? {
+        val array = colorSpace as? COSArray ?: return null
+        if ((resolveBase(array.getObject(0)) as? COSName)?.name != "Indexed") return null
+        val baseChannels = colorChannels(resolveBase(array.getObject(1))) ?: return null
+        if (baseChannels !in 1..4) return null
+        val hival = (resolveBase(array.getObject(2)) as? COSNumber)?.intValue() ?: return null
+        if (hival !in 0..255) return null
+        val lookup = when (val value = resolveBase(array.getObject(3))) {
+            is COSString -> value.bytes ?: return null
+            is COSStream -> runCatching {
+                value.createInputStream().use { it.readBounded((hival + 1) * baseChannels) }
+            }.getOrNull() ?: return null
+            else -> return null
+        }
+        if (lookup.size < (hival + 1) * baseChannels) return null
+        val rgb = ByteArray((hival + 1) * 3)
+        for (i in 0..hival) {
+            val src = i * baseChannels
+            val dst = i * 3
+            when (baseChannels) {
+                1 -> {
+                    val g = lookup[src].toInt() and 0xFF
+                    rgb[dst] = g.toByte()
+                    rgb[dst + 1] = g.toByte()
+                    rgb[dst + 2] = g.toByte()
+                }
+                3 -> {
+                    rgb[dst] = lookup[src]
+                    rgb[dst + 1] = lookup[src + 1]
+                    rgb[dst + 2] = lookup[src + 2]
+                }
+                else -> {
+                    val k = lookup[src + 3].toInt() and 0xFF
+                    rgb[dst] = cmykChannelToRgb(lookup[src].toInt() and 0xFF, k)
+                    rgb[dst + 1] = cmykChannelToRgb(lookup[src + 1].toInt() and 0xFF, k)
+                    rgb[dst + 2] = cmykChannelToRgb(lookup[src + 2].toInt() and 0xFF, k)
+                }
+            }
+        }
+        return rgb
+    }
+
+    private fun cmykChannelToRgb(c: Int, k: Int): Byte = ((255 - c) * (255 - k) / 255).toByte()
+
+    /** Expands 1-bit samples (ISO 32000-1 8.9.3.2) to one byte per pixel, honoring `/Decode`. */
+    private fun unpackBiLevel(width: Int, height: Int, packed: ByteArray, decode: FloatArray?): ByteArray? {
+        val rowBytes = (width + 7) / 8
+        if (packed.size < rowBytes * height) return null
+        val out = ByteArray(width * height)
+        for (y in 0 until height) {
+            val row = y * rowBytes
+            for (x in 0 until width) {
+                val bit = (packed[row + (x shr 3)].toInt() shr (7 - (x and 7))) and 1
+                out[y * width + x] = (bit * 255).toByte()
+            }
+        }
+        val low = decode?.getOrNull(0) ?: 0f
+        val high = decode?.getOrNull(1) ?: 1f
+        if (low != 0f || high != 1f) {
+            for (i in out.indices) {
+                val value = out[i].toInt() and 0xFF
+                out[i] = ((low + (value / 255f) * (high - low)) * 255f).roundToInt().coerceIn(0, 255).toByte()
+            }
+        }
+        return out
+    }
+
+    /** Maps one sample component through `/Decode [dmin dmax]` onto 0-255. */
+    private fun decodeSample(value: Int, component: Int, decode: FloatArray?): Int {
+        if (decode == null) return value
+        val index = component * 2
+        if (index + 1 >= decode.size) return value
+        val low = decode[index]
+        val high = decode[index + 1]
+        if (low == 0f && high == 1f) return value
+        return ((low + (value / 255f) * (high - low)) * 255f).roundToInt().coerceIn(0, 255)
     }
 
     private fun colorChannels(base: COSBase?): Int? {
@@ -1466,8 +1704,10 @@ object BluebeamPdfReader {
         channels: Int,
         pixels: ByteArray,
         alpha: ByteArray?,
+        palette: ByteArray? = null,
+        decode: FloatArray? = null,
     ): ByteArray {
-        val gray = channels == 1
+        val gray = channels == 1 && palette == null
         val hasAlpha = alpha != null
         val colorType = when {
             gray && hasAlpha -> 4
@@ -1485,21 +1725,28 @@ object BluebeamPdfReader {
             for (x in 0 until width) {
                 val px = rowStart + x
                 val i = px * channels
-                if (gray) {
-                    raw[dst++] = pixels[i]
+                if (palette != null) {
+                    val index = decodeSample(pixels[px].toInt() and 0xFF, 0, decode)
+                        .coerceIn(0, palette.size / 3 - 1)
+                    val o = index * 3
+                    raw[dst++] = palette[o]
+                    raw[dst++] = palette[o + 1]
+                    raw[dst++] = palette[o + 2]
+                } else if (gray) {
+                    raw[dst++] = decodeSample(pixels[px].toInt() and 0xFF, 0, decode).toByte()
                 } else {
-                    val c0 = pixels[i].toInt() and 0xFF
-                    val c1 = pixels[i + 1].toInt() and 0xFF
-                    val c2 = pixels[i + 2].toInt() and 0xFF
+                    val c0 = decodeSample(pixels[i].toInt() and 0xFF, 0, decode)
+                    val c1 = decodeSample(pixels[i + 1].toInt() and 0xFF, 1, decode)
+                    val c2 = decodeSample(pixels[i + 2].toInt() and 0xFF, 2, decode)
                     if (channels == 3) {
                         raw[dst++] = c0.toByte()
                         raw[dst++] = c1.toByte()
                         raw[dst++] = c2.toByte()
                     } else {
-                        val k = pixels[i + 3].toInt() and 0xFF
-                        raw[dst++] = ((255 - c0) * (255 - k) / 255).toByte()
-                        raw[dst++] = ((255 - c1) * (255 - k) / 255).toByte()
-                        raw[dst++] = ((255 - c2) * (255 - k) / 255).toByte()
+                        val k = decodeSample(pixels[i + 3].toInt() and 0xFF, 3, decode)
+                        raw[dst++] = cmykChannelToRgb(c0, k)
+                        raw[dst++] = cmykChannelToRgb(c1, k)
+                        raw[dst++] = cmykChannelToRgb(c2, k)
                     }
                 }
                 if (alpha != null) raw[dst++] = alpha[px]
@@ -1625,6 +1872,7 @@ internal object BluebeamPdfWriter {
                 if (usedNames.add(candidate)) return candidate
             }
         }
+        val detailDestinations = mutableListOf<Pair<String, COSArray>>()
 
         val marksByPage = drawing.marks.groupBy { it.page }
         val pathsByPage = drawing.paths.groupBy { it.page }
@@ -1662,7 +1910,7 @@ internal object BluebeamPdfWriter {
                     PlanMarkKind.RECTANGLE -> writeRectangle(document, geo, mark, now, ::newName, annots, replyTargets)
                     PlanMarkKind.TEXT -> writeTextBox(document, geo, mark, now, ::newName, annots, replyTargets)
                     PlanMarkKind.PHOTO -> writePhoto(document, geo, mark, now, ::newName, annots, replyTargets, loadPhoto)
-                    PlanMarkKind.DETAIL_LINK -> writeDetailLink(document, geo, p, drawing, mark, now, ::newName, annots, replyTargets)
+                    PlanMarkKind.DETAIL_LINK -> writeDetailLink(document, geo, p, drawing, mark, now, ::newName, annots, replyTargets, detailDestinations)
                 }
             }
 
@@ -1686,6 +1934,47 @@ internal object BluebeamPdfWriter {
                 }
                 page.annotations = page.annotations + annots
             }
+        }
+        writeNamedDestinations(document, detailDestinations)
+    }
+
+    /**
+     * Registers every detail link's target as a named destination in the catalog name tree
+     * (`/Root /Names /Dests`, ISO 32000-1 12.3.2.2), so link targets stay addressable by name in
+     * viewers that resolve names instead of inline `/GoTo` destination arrays.
+     */
+    private fun writeNamedDestinations(document: PDDocument, entries: List<Pair<String, COSArray>>) {
+        if (entries.isEmpty()) return
+        val catalog = document.documentCatalog.cosObject
+        var namesDict = asDict(catalog.getDictionaryObject(name("Names")))
+        if (namesDict == null) {
+            namesDict = COSDictionary()
+            catalog.setItem(name("Names"), namesDict)
+        }
+        var destsDict = asDict(namesDict.getDictionaryObject(name("Dests")))
+        if (destsDict == null) {
+            destsDict = COSDictionary()
+            namesDict.setItem(name("Dests"), destsDict)
+        }
+        var names = destsDict.getCOSArray(name("Names"))
+        if (names == null) {
+            names = COSArray()
+            destsDict.setItem(name("Names"), names)
+        }
+        val merged = LinkedHashMap<String, COSBase>()
+        for (i in 0 until names.size() step 2) {
+            val key = when (val value = resolveBase(names.get(i))) {
+                is COSString -> value.string
+                is COSName -> value.name
+                else -> continue
+            }
+            if (i + 1 < names.size()) merged.putIfAbsent(key, names.get(i + 1))
+        }
+        for ((key, dest) in entries) merged[key] = dest
+        names.clear()
+        for ((key, dest) in merged.toSortedMap()) {
+            names.add(COSString(key))
+            names.add(dest)
         }
     }
 
@@ -2581,8 +2870,8 @@ internal object BluebeamPdfWriter {
         val size = minOf(10f, len * 0.4f).coerceAtLeast(4f)
         val spread = 0.42f
         fun rotate(ux: Float, uy: Float, angle: Float): FloatArray {
-            val c = cos(angle).toFloat()
-            val s = sin(angle).toFloat()
+            val c = cos(angle)
+            val s = sin(angle)
             return floatArrayOf(ux * c - uy * s, ux * s + uy * c)
         }
         // Wings fan backwards from the tip, straddling the reverse leader direction.
@@ -2965,6 +3254,7 @@ internal object BluebeamPdfWriter {
         newName: () -> String,
         out: MutableList<PDAnnotation>,
         replyTargets: MutableList<Pair<COSDictionary, PlanMarkStatus>>,
+        detailDestinations: MutableList<Pair<String, COSArray>>,
     ) {
         val targetDrawingId = mark.targetDrawingId
         if (targetDrawingId != null && targetDrawingId != drawing.id) return
@@ -2992,8 +3282,21 @@ internal object BluebeamPdfWriter {
         d.setItem(name("A"), action)
         val label = normalizeNewlines(mark.text).trim()
         if (label.isNotEmpty()) d.setString(name("Contents"), label.replace("\n", "\r"))
+        detailDestinations += detailDestinationName(targetPage, detailDestinations) to dest
         out += PDAnnotationUnknown(d)
         if (mark.status != PlanMarkStatus.OPEN) replyTargets += d to mark.status
+    }
+
+    /** Unique, readable name for a detail destination ("Detail to page 3", then "(2)" ...). */
+    private fun detailDestinationName(targetPage: Int, used: List<Pair<String, COSArray>>): String {
+        val base = "Detail to page ${targetPage + 1}"
+        var candidate = base
+        var suffix = 1
+        while (used.any { it.first == candidate }) {
+            suffix += 1
+            candidate = "$base ($suffix)"
+        }
+        return candidate
     }
 
 

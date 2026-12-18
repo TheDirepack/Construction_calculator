@@ -24,6 +24,8 @@ import com.tom_roush.pdfbox.cos.COSFloat
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.cos.COSNumber
 import com.tom_roush.pdfbox.cos.COSObject
+import com.tom_roush.pdfbox.cos.COSInteger
+import com.tom_roush.pdfbox.cos.COSString
 import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
@@ -61,6 +63,8 @@ class BluebeamPdfAnnotationsTest {
 
     private fun floatArray(vararg values: Float): COSArray =
         COSArray().apply { values.forEach { add(COSFloat(it)) } }
+
+    private fun name(value: String): COSName = COSName.getPDFName(value)
 
     private fun deflate(bytes: ByteArray): ByteArray {
         val deflater = Deflater()
@@ -1693,5 +1697,380 @@ class BluebeamPdfAnnotationsTest {
         val roundLink = roundTripped.marks.single { it.kind == Kind.DETAIL_LINK }
         assertEquals(1, roundLink.targetPage)
         assertEquals("Detail sheet", roundLink.text)
+    }
+
+    // --- Catalog named destinations and /Named actions ──────────────────────
+
+    private fun pageRef(doc: PDDocument, index: Int) =
+        doc.document.getObjectFromPool(doc.document.getKey(doc.getPage(index).cosObject))
+
+    private fun linkFixture(name: String, pageCount: Int, nested: Boolean = false, legacy: Boolean = false): File {
+        val file = createSourcePdf(name, pageCount = pageCount)
+        PDDocument.load(file).use { doc ->
+            val targetIndex = pageCount - 1
+            val dest = COSArray().apply { add(pageRef(doc, targetIndex)); add(COSName.getPDFName("Fit")) }
+            val catalog = doc.documentCatalog.cosObject
+            if (legacy) {
+                catalog.setItem(
+                    COSName.getPDFName("Dests"),
+                    COSDictionary().apply { setItem(name("Sheet-2"), dest) },
+                )
+            } else if (nested) {
+                val leaf = COSDictionary().apply {
+                    setItem(name("Limits"), COSArray().apply {
+                        add(COSString("Sheet-2"))
+                        add(COSString("Sheet-2"))
+                    })
+                    setItem(name("Names"), COSArray().apply {
+                        add(COSString("Sheet-2"))
+                        add(dest)
+                    })
+                }
+                val tree = COSDictionary().apply {
+                    setItem(name("Kids"), COSArray().apply { add(leaf) })
+                }
+                catalog.setItem(name("Names"), COSDictionary().apply { setItem(name("Dests"), tree) })
+            } else {
+                val names = COSDictionary().apply {
+                    setItem(name("Names"), COSArray().apply {
+                        add(COSString("Sheet-2"))
+                        add(dest)
+                    })
+                }
+                catalog.setItem(name("Names"), COSDictionary().apply { setItem(name("Dests"), names) })
+            }
+            val link = COSDictionary().apply {
+                setName(COSName.TYPE, "Annot")
+                setName(COSName.SUBTYPE, "Link")
+                setItem(COSName.RECT, floatArray(200f, 100f, 280f, 130f))
+                setString(COSName.getPDFName("Contents"), "Go to sheet")
+                setInt(COSName.getPDFName("F"), 4)
+                setItem(name("A"), COSDictionary().apply {
+                    setName(name("Type"), "Action")
+                    setName(name("S"), "GoTo")
+                    setString(name("D"), "Sheet-2")
+                })
+            }
+            doc.getPage(0).annotations = listOf(PDAnnotationUnknown(link))
+            doc.save(file)
+        }
+        return file
+    }
+
+    @Test
+    fun `named GoTo action resolves through the catalog name tree`() {
+        val file = linkFixture("named-tree.pdf", pageCount = 2)
+        val result = BluebeamPdfReader.read(file)
+        val link = result.marks.single { it.kind == Kind.DETAIL_LINK }
+        assertEquals(1, link.targetPage)
+        assertEquals("Go to sheet", link.text)
+    }
+
+    @Test
+    fun `named GoTo action resolves through a nested name tree`() {
+        val file = linkFixture("named-tree-nested.pdf", pageCount = 3, nested = true)
+        val result = BluebeamPdfReader.read(file)
+        val link = result.marks.single { it.kind == Kind.DETAIL_LINK }
+        assertEquals(2, link.targetPage)
+    }
+
+    @Test
+    fun `named GoTo action resolves through the legacy Dests dictionary`() {
+        val file = linkFixture("legacy-dests.pdf", pageCount = 2, legacy = true)
+        val result = BluebeamPdfReader.read(file)
+        val link = result.marks.single { it.kind == Kind.DETAIL_LINK }
+        assertEquals(1, link.targetPage)
+    }
+
+    @Test
+    fun `named navigation actions resolve to adjacent pages`() {
+        val file = temp.newFile("named-nav.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle(0f, 0f, 400f, 300f)))
+            doc.addPage(PDPage(PDRectangle(0f, 0f, 400f, 300f)))
+            fun navLink(action: String, rect: COSArray) = COSDictionary().apply {
+                setName(COSName.TYPE, "Annot")
+                setName(COSName.SUBTYPE, "Link")
+                setItem(COSName.RECT, rect)
+                setInt(COSName.getPDFName("F"), 4)
+                setItem(name("A"), COSDictionary().apply {
+                    setName(name("Type"), "Action")
+                    setName(name("S"), "Named")
+                    setName(name("N"), action)
+                })
+            }
+            doc.getPage(0).annotations = listOf(
+                PDAnnotationUnknown(navLink("NextPage", floatArray(200f, 100f, 280f, 130f))),
+            )
+            doc.getPage(1).annotations = listOf(
+                PDAnnotationUnknown(navLink("FirstPage", floatArray(200f, 100f, 280f, 130f))),
+            )
+            doc.save(file)
+        }
+        val result = BluebeamPdfReader.read(file)
+        val byPage = result.marks.filter { it.kind == Kind.DETAIL_LINK }.associateBy { it.page }
+        assertEquals(1, byPage[0]!!.targetPage)
+        assertEquals(0, byPage[1]!!.targetPage)
+    }
+
+    @Test
+    fun `exported detail link registers a named destination in the catalog name tree`() {
+        val pdf = createSourcePdf("link-names.pdf", pageCount = 2)
+        val drawing = PlanDrawing(
+            name = "Links.pdf",
+            sha256 = "d".repeat(64),
+            marks = listOf(
+                PlanMark(
+                    page = 0, kind = Kind.DETAIL_LINK,
+                    points = listOf(PlanPoint(100.0, 100.0)),
+                    text = "Detail sheet", width = 24.0, targetPage = 1,
+                ),
+            ),
+        )
+        val exported = export(drawing, pdf)
+        PDDocument.load(exported).use { doc ->
+            val catalog = doc.documentCatalog.cosObject
+            val dests = resolveDict(resolveDict(catalog.getDictionaryObject(COSName.getPDFName("Names")))
+                ?.getDictionaryObject(COSName.getPDFName("Dests")))
+            assertNotNull("expected /Root/Names/Dests", dests)
+            val array = dests!!.getCOSArray(COSName.getPDFName("Names"))
+            assertNotNull(array)
+            assertEquals(2, array.size())
+            assertEquals("Detail to page 2", (array.getObject(0) as COSString).string)
+            val dest = when (val value = array.get(1)) {
+                is COSArray -> value
+                is COSObject -> (value.getObject() as? COSArray)!!
+                else -> error("expected a destination array")
+            }
+            val pageRef = dest.getObject(0)
+            val pageDict = when (pageRef) {
+                is COSDictionary -> pageRef
+                is COSObject -> pageRef.getObject() as COSDictionary
+                else -> error("expected a page reference")
+            }
+            assertTrue(pageDict === doc.getPage(1).cosObject)
+        }
+        // Rewriting the action to the named form resolves through the name tree on import.
+        val rewritten = temp.newFile("link-names-rewritten.pdf")
+        PDDocument.load(exported).use { doc ->
+            val annot = doc.getPage(0).annotations.single()
+            val action = resolveDict(annot.cosObject.getDictionaryObject(COSName.getPDFName("A")))!!
+            action.setItem(COSName.getPDFName("D"), COSString("Detail to page 2"))
+            doc.save(rewritten)
+        }
+        val result = BluebeamPdfReader.read(rewritten)
+        assertEquals(1, result.marks.single { it.kind == Kind.DETAIL_LINK }.targetPage)
+    }
+
+    // --- Embedded images: filters, color spaces, bi-level ────────────────────
+
+    private fun imageFixture(
+        name: String,
+        width: Int,
+        height: Int,
+        bpc: Int,
+        filters: List<String>,
+        body: ByteArray,
+        colorSpace: com.tom_roush.pdfbox.cos.COSBase?,
+        decode: FloatArray? = null,
+    ): File {
+        val file = temp.newFile(name)
+        PDDocument().use { doc ->
+            val page = PDPage(PDRectangle(0f, 0f, 400f, 300f))
+            doc.addPage(page)
+            val image = COSStream()
+            image.createRawOutputStream().use { it.write(body) }
+            image.setItem(COSName.TYPE, COSName.getPDFName("XObject"))
+            image.setItem(COSName.SUBTYPE, COSName.getPDFName("Image"))
+            image.setInt(COSName.WIDTH, width)
+            image.setInt(COSName.HEIGHT, height)
+            image.setInt(COSName.getPDFName("BitsPerComponent"), bpc)
+            if (colorSpace != null) image.setItem(COSName.getPDFName("ColorSpace"), colorSpace)
+            if (filters.size == 1) {
+                image.setItem(COSName.getPDFName("Filter"), COSName.getPDFName(filters[0]))
+            } else {
+                image.setItem(COSName.getPDFName("Filter"), COSArray().apply {
+                    filters.forEach { add(COSName.getPDFName(it)) }
+                })
+            }
+            if (decode != null) {
+                image.setItem(COSName.getPDFName("Decode"), COSArray().apply { decode.forEach { add(COSFloat(it)) } })
+            }
+            val annot = COSDictionary().apply {
+                setName(COSName.TYPE, "Annot")
+                setName(COSName.SUBTYPE, "Square")
+                setName(COSName.getPDFName("IT"), "SquareImage")
+                setItem(COSName.RECT, floatArray(20f, 20f, 120f, 120f))
+                setString(COSName.getPDFName("Contents"), "image")
+                setInt(COSName.getPDFName("F"), 4)
+                setItem(COSName.getPDFName("Image"), image)
+            }
+            page.annotations = listOf(PDAnnotationUnknown(annot))
+            doc.save(file)
+        }
+        return file
+    }
+
+    private val testJpeg: ByteArray = Base64.getDecoder().decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAAIAAwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyyiiivzo/ss//2Q==",
+    )
+
+    private fun asciiHex(data: ByteArray): ByteArray {
+        val out = StringBuilder(data.size * 2 + 1)
+        for (b in data) out.append(String.format(java.util.Locale.US, "%02X", b.toInt() and 0xFF))
+        return (out.append('>').toString()).toByteArray(Charsets.US_ASCII)
+    }
+
+    private fun runLength(data: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        var i = 0
+        while (i < data.size) {
+            val n = minOf(128, data.size - i)
+            out.write(n - 1) // literal run of n bytes
+            out.write(data, i, n)
+            i += n
+        }
+        out.write(128) // EOD
+        return out.toByteArray()
+    }
+
+    @Test
+    fun `jpeg prefixed with an ASCIIHex filter imports`() {
+        val file = imageFixture(
+            "asciihex-jpeg.pdf", 12, 8, 8,
+            listOf("ASCIIHexDecode", "DCTDecode"), asciiHex(testJpeg), COSName.getPDFName("DeviceRGB"),
+        )
+        val result = BluebeamPdfReader.read(file)
+        val photo = result.photos.single()
+        assertArrayEquals(testJpeg, photo.data)
+    }
+
+    @Test
+    fun `jpeg prefixed with a RunLength filter imports`() {
+        val file = imageFixture(
+            "runlength-jpeg.pdf", 12, 8, 8,
+            listOf("RunLengthDecode", "DCTDecode"), runLength(testJpeg), COSName.getPDFName("DeviceRGB"),
+        )
+        val result = BluebeamPdfReader.read(file)
+        assertArrayEquals(testJpeg, result.photos.single().data)
+    }
+
+    private fun decodePng(png: ByteArray): Triple<Int, Int, IntArray> {
+        fun u32(o: Int) = ((png[o].toInt() and 0xFF) shl 24) or ((png[o + 1].toInt() and 0xFF) shl 16) or
+            ((png[o + 2].toInt() and 0xFF) shl 8) or (png[o + 3].toInt() and 0xFF)
+        assertTrue("PNG signature", png.copyOfRange(0, 8).contentEquals(
+            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+        ))
+        var offset = 8
+        var width = 0
+        var height = 0
+        var colorType = 2
+        val idat = ByteArrayOutputStream()
+        while (offset + 8 <= png.size) {
+            val length = u32(offset)
+            val type = String(png, offset + 4, 4, Charsets.US_ASCII)
+            val start = offset + 8
+            when (type) {
+                "IHDR" -> {
+                    width = u32(start)
+                    height = u32(start + 4)
+                    colorType = png[start + 9].toInt() and 0xFF
+                }
+                "IDAT" -> idat.write(png, start, length)
+                "IEND" -> break
+            }
+            offset = start + length + 4
+        }
+        val channels = when (colorType) { 0 -> 1; 2 -> 3; 4 -> 2; 6 -> 4; else -> error("unexpected color type $colorType") }
+        val inflater = java.util.zip.Inflater()
+        inflater.setInput(idat.toByteArray())
+        val raw = ByteArray(height * (width * channels + 1))
+        var filled = 0
+        val scratch = ByteArray(8192)
+        while (!inflater.finished() && filled < raw.size) {
+            val n = inflater.inflate(scratch)
+            if (n <= 0) break
+            System.arraycopy(scratch, 0, raw, filled, n)
+            filled += n
+        }
+        inflater.end()
+        val stride = width * channels
+        val pixels = IntArray(width * height * channels)
+        for (y in 0 until height) {
+            val src = y * (stride + 1)
+            assertEquals("filter type must be 0", 0, raw[src].toInt())
+            for (i in 0 until stride) pixels[y * stride + i] = raw[src + 1 + i].toInt() and 0xFF
+        }
+        return Triple(width, height, pixels)
+    }
+
+    @Test
+    fun `indexed color space expands through the palette into rgb`() {
+        val palette = byteArrayOf(
+            255.toByte(), 0, 0,       // 0: red
+            0, 255.toByte(), 0,       // 1: green
+            0, 0, 255.toByte(),       // 2: blue
+            255.toByte(), 255.toByte(), 0, // 3: yellow
+        )
+        val colorSpace = COSArray().apply {
+            add(COSName.getPDFName("Indexed"))
+            add(COSName.getPDFName("DeviceRGB"))
+            add(COSInteger.get(3)) // hival
+            add(COSString(palette))
+        }
+        val file = imageFixture(
+            "indexed.pdf", 2, 2, 8, listOf("FlateDecode"),
+            deflate(byteArrayOf(0, 1, 2, 3)),
+            colorSpace,
+        )
+        val result = BluebeamPdfReader.read(file)
+        val photo = result.photos.single()
+        val (width, height, pixels) = decodePng(photo.data)
+        assertEquals(2, width)
+        assertEquals(2, height)
+        assertArrayEquals(
+            intArrayOf(
+                255, 0, 0, 0, 255, 0,
+                0, 0, 255, 255, 255, 0,
+            ),
+            pixels,
+        )
+    }
+
+    @Test
+    fun `bi-level one bit image honors an inverted Decode array`() {
+        val file = imageFixture(
+            "bilevel.pdf", 8, 2, 1, listOf("FlateDecode"),
+            deflate(byteArrayOf(0x80.toByte(), 0x02)),
+            COSName.getPDFName("DeviceGray"),
+            decode = floatArrayOf(1f, 0f),
+        )
+        val result = BluebeamPdfReader.read(file)
+        val photo = result.photos.single()
+        val (width, height, pixels) = decodePng(photo.data)
+        assertEquals(8, width)
+        assertEquals(2, height)
+        // /Decode [1 0] inverts: set bits become black (0), clear bits white (255)
+        assertArrayEquals(
+            intArrayOf(
+                0, 255, 255, 255, 255, 255, 255, 255,
+                255, 255, 255, 255, 255, 255, 0, 255,
+            ),
+            pixels,
+        )
+    }
+
+    @Test
+    fun `eight-bit grayscale image honors an inverted Decode array`() {
+        val file = imageFixture(
+            "gray-decode.pdf", 2, 1, 8, listOf("FlateDecode"),
+            deflate(byteArrayOf(0, 255.toByte())),
+            COSName.getPDFName("DeviceGray"),
+            decode = floatArrayOf(1f, 0f),
+        )
+        val result = BluebeamPdfReader.read(file)
+        val photo = result.photos.single()
+        val (_, _, pixels) = decodePng(photo.data)
+        assertArrayEquals(intArrayOf(255, 0), pixels)
     }
 }
