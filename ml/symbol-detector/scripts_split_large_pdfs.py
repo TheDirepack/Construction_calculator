@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -122,6 +123,44 @@ def write_chunk(source: pymupdf.Document, first: int, last: int, workdir: Path) 
         return path.read_bytes()
 
 
+# --- pypdf fallback -----------------------------------------------------------
+# Some source PDFs are structurally broken in a way MuPDF cannot copy pages from
+# (FzErrorLimit "exception stack overflow"). pypdf's parser handles a subset of
+# those; the chunk layout, naming, manifest and verification stay identical.
+
+def _pypdf_reader(blob: bytes, workdir: Path):
+    import pypdf
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        path = Path(tmp) / "source.pdf"
+        path.write_bytes(blob)
+        return pypdf.PdfReader(str(path), strict=False)
+
+
+def measure_pages_pypdf(reader, workdir: Path) -> list[int]:
+    import pypdf
+    sizes = []
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        probe = Path(tmp) / "probe.pdf"
+        for index in range(len(reader.pages)):
+            writer = pypdf.PdfWriter()
+            writer.add_page(reader.pages[index])
+            with open(probe, "wb") as handle:
+                writer.write(handle)
+            sizes.append(probe.stat().st_size)
+    return sizes
+
+
+def write_chunk_pypdf(reader, first: int, last: int, workdir: Path) -> bytes:
+    import pypdf
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        path = Path(tmp) / "chunk.pdf"
+        writer = pypdf.PdfWriter()
+        writer.append(reader, pages=(first, last + 1))   # pypdf range end is exclusive
+        with open(path, "wb") as handle:
+            writer.write(handle)
+        return path.read_bytes()
+
+
 def split_source(remote: str, out_remote: str, src: dict, target: int,
                  workdir: Path) -> tuple[list[dict], dict[str, str]]:
     """(manifest entries, {chunk_file: md5 sent}) for one source PDF."""
@@ -130,11 +169,33 @@ def split_source(remote: str, out_remote: str, src: dict, target: int,
         raise ValueError(f"corrupt download: {src['path']}")
     source = pymupdf.open(stream=data, filetype="pdf")
     stem = src["name"][:-4]
-    page_sizes = measure_pages(source, workdir)
+    reader = None
+    use_pypdf = bool(os.environ.get("SPLIT_FORCE_PYPDF"))     # test hook
+    try:
+        if not use_pypdf:
+            page_sizes = measure_pages(source, workdir)
+        else:
+            raise RuntimeError("forced pypdf backend")
+    except Exception:
+        # MuPDF cannot copy pages from this source; redo it with pypdf.
+        use_pypdf = True
+        source.close()
+        source = None
+        print("  mupdf cannot copy pages; falling back to pypdf", file=sys.stderr)
+        reader = _pypdf_reader(data, workdir)
+        page_sizes = measure_pages_pypdf(reader, workdir)
     entries = []
     sent_md5: dict[str, str] = {}
     for number, (first, last) in enumerate(chunk_plan(page_sizes, target), start=1):
-        blob = write_chunk(source, first, last, workdir)
+        blob = backend = None
+        if not use_pypdf:
+            try:
+                blob, backend = write_chunk(source, first, last, workdir), "mupdf"
+            except Exception:
+                if reader is None:
+                    reader = _pypdf_reader(data, workdir)
+        if blob is None:
+            blob, backend = write_chunk_pypdf(reader, first, last, workdir), "pypdf"
         name = CHUNK_FMT.format(stem=stem, index=number, first=first + 1, last=last + 1)
         rclone_rcat(f"{out_remote}/{name}", blob)
         sent_md5[name] = hashlib.md5(blob).hexdigest()
@@ -149,10 +210,12 @@ def split_source(remote: str, out_remote: str, src: dict, target: int,
             "recompressed_pages": [],
             "electrical_only_filter": False,
             **({"single_page_over_target": True} if oversized else {}),
+            **({"backend": backend} if backend == "pypdf" else {}),
         })
-        print(f"  {name}: pages {first + 1}-{last + 1}, {len(blob) / MIB:.1f} MiB",
-              file=sys.stderr)
-    source.close()
+        print(f"  {name}: pages {first + 1}-{last + 1}, {len(blob) / MIB:.1f} MiB"
+              f"{' (pypdf)' if backend == 'pypdf' else ''}", file=sys.stderr)
+    if source is not None:
+        source.close()
     return entries, sent_md5
 
 
@@ -179,7 +242,15 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="stop after N sources (0 = all)")
     parser.add_argument("--state", type=Path, default=Path("work/split_state.json"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="clear the recorded per-source failures and try them again")
     args = parser.parse_args()
+
+    state_file = args.state
+    if args.retry_failed and state_file.is_file():
+        state = json.loads(state_file.read_text())
+        state["failed"] = {}
+        state_file.write_text(json.dumps(state))
 
     max_bytes, target_bytes = int(args.max_mb * MIB), int(args.target_mb * MIB)
     workdir = Path(tempfile.mkdtemp(prefix="splitpdf-", dir=Path.home()))
