@@ -47,7 +47,9 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -100,26 +102,96 @@ internal fun SheetBrowser(
         }
     }
     var textMatches by remember(file, query, includePdfText) { mutableStateOf<PdfTextMatches?>(null) }
-    LaunchedEffect(file, drawingSha256, query, includePdfText) {
-        if (!includePdfText || query.isEmpty()) return@LaunchedEffect
+    var textPages by remember(file, query, includePdfText) { mutableStateOf<Set<Int>>(emptySet()) }
+    var ocrRequested by rememberSaveable { mutableStateOf(false) }
+    var ocrMatches by remember(file, query) { mutableStateOf<Set<Int>>(emptySet()) }
+    var ocrScanning by remember(file, query, includePdfText) { mutableStateOf(false) }
+    var ocrProgress by remember(file, query, includePdfText) { mutableStateOf(0 to 0) }
+    var ocrStatus by remember(file, query, includePdfText) { mutableStateOf<String?>(null) }
+    LaunchedEffect(file, drawingSha256, query, includePdfText, ocrRequested, count) {
+        if (!includePdfText || query.isEmpty()) {
+            textPages = emptySet()
+            ocrMatches = emptySet()
+            ocrScanning = false
+            ocrProgress = 0 to 0
+            ocrStatus = null
+            return@LaunchedEffect
+        }
         delay(300)
-        textMatches = try {
-            searchPdfText(context.applicationContext, drawingSha256, file, query)
+        val detailed = try {
+            withContext(Dispatchers.IO) {
+                searchPdfTextDetailed(context.applicationContext, drawingSha256, file, query)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: OutOfMemoryError) {
-            PdfTextMatches(status = "Not enough memory to search text in this PDF.")
+            PdfTextSearchResult(PdfTextMatches(status = "Not enough memory to search text in this PDF."))
         } catch (_: Exception) {
-            PdfTextMatches(status = "PDF text could not be read.")
+            PdfTextSearchResult(PdfTextMatches(status = "PDF text could not be read."))
+        }
+        textMatches = detailed.matches
+        textPages = detailed.textPages
+        if (!ocrRequested) {
+            ocrMatches = emptySet()
+            ocrScanning = false
+            ocrProgress = 0 to 0
+            ocrStatus = null
+            return@LaunchedEffect
+        }
+        // OCR runs only on pages that have no embedded text layer, so integrated PDF text wins.
+        ocrScanning = true
+        ocrMatches = emptySet()
+        ocrStatus = null
+        val found = linkedSetOf<Int>()
+        var scanned = 0
+        var failed = 0
+        var outOfMemory = false
+        try {
+            for (index in 0 until count) {
+                if (index in detailed.textPages) continue
+                currentCoroutineContext().ensureActive()
+                ocrProgress = (index + 1) to count
+                try {
+                    val page = withContext(Dispatchers.IO) {
+                        ocrSheetPage(
+                            context.applicationContext,
+                            drawingSha256,
+                            file,
+                            index,
+                            context.applicationContext.cacheDir,
+                        )
+                    }
+                    scanned++
+                    if (findOcrTextHits(page, query).isNotEmpty()) {
+                        found.add(index)
+                        ocrMatches = found.toSet()
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    outOfMemory = true
+                    failed++
+                } catch (_: Exception) {
+                    failed++
+                }
+            }
+        } finally {
+            ocrScanning = false
+        }
+        ocrMatches = found.toSet()
+        ocrStatus = when {
+            outOfMemory -> "Not enough memory to scan every sheet."
+            failed > 0 -> "Scanned $scanned sheet(s); $failed could not be read."
+            else -> null
         }
     }
     val sheetLabels = remember(labels, customLabels) { labels + customLabels }
     val disciplines = remember(sheetLabels) { sheetLabels.mapValues { sheetDiscipline(it.value) } }
-    val pages = remember(count, scope, visits, disciplines, discipline, query, sheetLabels, textMatches) {
+    val pages = remember(count, scope, visits, disciplines, discipline, query, sheetLabels, textMatches, ocrMatches) {
         visits.pages(count, scope).filter { index ->
             (discipline == null || (disciplines[index] ?: SheetDiscipline.UNCLASSIFIED) == discipline) &&
                 (query.isEmpty() || (index + 1).toString() == query || sheetLabels[index]?.matches(query) == true ||
-                    textMatches?.pages?.contains(index) == true)
+                    textMatches?.pages?.contains(index) == true || ocrMatches.contains(index))
         }.toList()
     }
     val filteredOutlines = remember(outlines, query) {
@@ -216,11 +288,33 @@ internal fun SheetBrowser(
                 }
                 FilterChip(selected = includePdfText, onClick = {
                     includePdfText = !includePdfText
+                    if (!includePdfText) ocrRequested = false
                     listState.requestScrollToItem(0)
                 }, label = { Text("PDF text") })
             }
             if (searching) Text("Searching PDF text…", style = MaterialTheme.typography.labelSmall)
             textMatches?.status?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+            val scannedSheets = (count - textPages.size).coerceAtLeast(0)
+            if (includePdfText && query.isNotEmpty() && !searching && textMatches != null &&
+                !ocrRequested && scannedSheets > 0) {
+                TextButton(onClick = {
+                    ocrRequested = true
+                    listState.requestScrollToItem(0)
+                }) {
+                    Text("OCR $scannedSheets scanned sheet(s)")
+                }
+            }
+            if (ocrRequested && ocrScanning) {
+                Text(
+                    if (ocrProgress.second > 0) {
+                        "Scanning page ${ocrProgress.first} of ${ocrProgress.second} with OCR…"
+                    } else {
+                        "Scanning scanned sheets with OCR…"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            ocrStatus?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
             if (pages.isEmpty() && !searching) {
                 Text(when {
                     indexing && (query.isNotEmpty() || discipline != null) -> "Looking for sheet labels…"

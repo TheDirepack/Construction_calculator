@@ -104,6 +104,36 @@ through the Android share sheet. The file uses:
 Corrections are part of the Drawings tool backup, so a full app backup and restore keeps
 them.
 
+## Text search and offline OCR
+
+**Find in sheet** (the header search button) and **Sheets → PDF text** always prefer the text
+layer integrated in the PDF. PDFBox supplies the exact text and boxes, and pages that have any
+embedded text are never sent through OCR — a query miss on a vector sheet stays a miss rather
+than producing duplicate or stale scan text.
+
+Image-only pages fall back to on-device OCR:
+
+- **In-sheet search**: if the current page has no embedded text at all, the page is rendered
+  and recognized locally, and hits are highlighted on the canvas with the normal next/previous
+  controls. The bar notes when results came from scanned text (OCR).
+- **Sheets browser**: **PDF text** searches embedded text across all pages. When pages without
+  an embedded text layer exist, **OCR N scanned sheet(s)** explicitly scans those pages (and
+  only those pages); progress is shown while it runs, and matching scanned sheets join the
+  results.
+- OCR uses the bundled ML Kit Latin text recognizer (`com.google.mlkit:text-recognition`).
+  The model ships in the APK, requires no Google Play Services, needs no model download, and
+  recognition runs fully on-device. ML Kit may schedule its own non-blocking library telemetry,
+  which fails harmlessly offline.
+- Scanned recognition often drops or inserts spaces (for example `PANEL A1` can come back as
+  `PANELA1`); OCR hit matching therefore ignores whitespace differences.
+- Recognized lines are cached per PDF SHA-256 and page in the app cache (`sheet-ocr/`), so
+  repeated searches are instant and the cache can be cleared by the OS at any time.
+- Limits: Latin script recognition at bundled-model accuracy; small CAD text on very large
+  sheets is scaled up to a bounded render size (up to 4096 px / ~8M pixels with an OOM retry at
+  lower resolution), and the first OCR pass on a page takes a few seconds. Rotated scans rely
+  on the rendered page orientation. OCR results are for search/navigation only in this
+  version; they are not written back into exported PDFs.
+
 ## On-device runtimes and APK size
 
 The two model formats pull two runtimes, and the Qualcomm NPU pieces are large:

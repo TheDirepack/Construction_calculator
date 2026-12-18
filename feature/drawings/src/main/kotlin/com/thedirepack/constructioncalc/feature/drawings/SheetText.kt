@@ -335,15 +335,18 @@ private fun mapCropUserPointToDisplay(
     else -> ux to (cropHeight - uy)
 }
 
-internal fun findPageTextHits(
-    file: File,
-    pageIndex: Int,
-    query: String,
-    cacheDir: File? = null,
-): List<PdfTextHit> {
-    val normQuery = normalizeSheetText(query)
-    if (normQuery.isEmpty() || pageIndex < 0 || !file.isFile) return emptyList()
+internal class EmbeddedPageText(
+    val page: Int,
+    val text: String,
+    val positions: List<TextPosition?>,
+    val cropWidth: Double = 0.0,
+    val cropHeight: Double = 0.0,
+    val rotation: Int = 0,
+)
 
+/** Reads one page's embedded text layer and per-character positions, or null if the page is out of range. */
+internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = null): EmbeddedPageText? {
+    if (pageIndex < 0 || !file.isFile) return null
     val rawChars = StringBuilder()
     val charPositions = ArrayList<TextPosition?>()
     var cropWidth = 0.0
@@ -356,7 +359,7 @@ internal fun findPageTextHits(
         PDDocument.load(file)
     }
     doc.use { pdf ->
-        if (pageIndex !in 0 until pdf.numberOfPages) return emptyList()
+        if (pageIndex !in 0 until pdf.numberOfPages) return null
         val stripper = object : PDFTextStripper() {
             override fun processPage(page: PDPage) {
                 val box = page.cropBox ?: page.mediaBox ?: return
@@ -424,7 +427,9 @@ internal fun findPageTextHits(
         stripper.writeText(pdf, NullWriter)
     }
 
-    if (cropWidth <= 0.0 || cropHeight <= 0.0 || rawChars.isEmpty()) return emptyList()
+    if (cropWidth <= 0.0 || cropHeight <= 0.0 || rawChars.isEmpty()) {
+        return EmbeddedPageText(pageIndex, "", emptyList(), cropWidth, cropHeight, pageRotation)
+    }
 
     val normChars = StringBuilder(rawChars.length)
     val normPositions = ArrayList<TextPosition?>(rawChars.length)
@@ -443,10 +448,13 @@ internal fun findPageTextHits(
             normPositions.add(charPositions[i])
         }
     }
+    return EmbeddedPageText(pageIndex, normChars.toString(), normPositions, cropWidth, cropHeight, pageRotation)
+}
 
-    val normText = normChars.toString()
-    if (normText.length < normQuery.length) return emptyList()
-
+internal fun findEmbeddedTextHits(embedded: EmbeddedPageText, normQuery: String): List<PdfTextHit> {
+    val normText = embedded.text
+    if (normQuery.isEmpty() || normText.length < normQuery.length) return emptyList()
+    val normPositions = embedded.positions
     val hits = mutableListOf<PdfTextHit>()
     var searchFrom = 0
     while (searchFrom <= normText.length - normQuery.length) {
@@ -478,7 +486,7 @@ internal fun findPageTextHits(
                     (ex + ux * h) to (ey + uy * h),
                 )
                 for ((cx, cy) in corners) {
-                    val (dx, dy) = mapCropUserPointToDisplay(cx, cy, cropWidth, cropHeight, pageRotation)
+                    val (dx, dy) = mapCropUserPointToDisplay(cx, cy, embedded.cropWidth, embedded.cropHeight, embedded.rotation)
                     if (dx < minX) minX = dx
                     if (dy < minY) minY = dy
                     if (dx > maxX) maxX = dx
@@ -487,7 +495,7 @@ internal fun findPageTextHits(
             }
             if (minX.isFinite() && minY.isFinite() && maxX > minX && maxY > minY) {
                 hits += PdfTextHit(
-                    page = pageIndex,
+                    page = embedded.page,
                     left = minX,
                     top = minY,
                     right = maxX,
@@ -501,15 +509,36 @@ internal fun findPageTextHits(
     return hits
 }
 
+internal fun findPageTextHits(
+    file: File,
+    pageIndex: Int,
+    query: String,
+    cacheDir: File? = null,
+): List<PdfTextHit> {
+    val normQuery = normalizeSheetText(query)
+    if (normQuery.isEmpty() || pageIndex < 0 || !file.isFile) return emptyList()
+    val embedded = readEmbeddedPageText(file, pageIndex, cacheDir) ?: return emptyList()
+    return findEmbeddedTextHits(embedded, normQuery)
+}
+
 internal data class PdfTextMatches(val pages: Set<Int> = emptySet(), val status: String? = null)
 
-private const val NO_SEARCHABLE_TEXT = "This PDF has no searchable text. You can label scanned sheets manually."
+internal data class PdfTextSearchResult(
+    val matches: PdfTextMatches,
+    /** Pages that carry an embedded text layer (not OCR). Pages missing here are scans. */
+    val textPages: Set<Int> = emptySet(),
+)
+
+private const val NO_SEARCHABLE_TEXT = "This PDF has no searchable text. You can label scanned sheets or scan them with OCR."
 
 internal suspend fun searchPdfText(context: Context, sha256: String, file: File, query: String): PdfTextMatches =
+    searchPdfTextDetailed(context, sha256, file, query).matches
+
+internal suspend fun searchPdfTextDetailed(context: Context, sha256: String, file: File, query: String): PdfTextSearchResult =
     withContext(Dispatchers.IO) {
         cacheFile(context, sha256, "text.v1")?.takeIf { it.isFile }?.delete()
         val cache = cacheFile(context, sha256, "text.v2")
-        searchPdfTextWithCache(
+        searchPdfTextWithCacheDetailed(
             cache = cache,
             fileExists = { file.isFile },
             query = query,
@@ -528,35 +557,57 @@ internal suspend fun searchPdfTextWithCache(
     query: String,
     maxCacheChars: Int = MAX_CACHE_READ_CHARS,
     extractFromPage: suspend (startPageIndex: Int, onPage: (Int, String) -> Unit) -> Unit,
-): PdfTextMatches {
+): PdfTextMatches = searchPdfTextWithCacheDetailed(cache, fileExists, query, maxCacheChars, extractFromPage).matches
+
+internal suspend fun searchPdfTextWithCacheDetailed(
+    cache: File?,
+    fileExists: () -> Boolean,
+    query: String,
+    maxCacheChars: Int = MAX_CACHE_READ_CHARS,
+    extractFromPage: suspend (startPageIndex: Int, onPage: (Int, String) -> Unit) -> Unit,
+): PdfTextSearchResult {
     val cached = readCacheText(cache, maxCacheChars)?.let { decodePdfTextCache(it, maxCacheChars) }
     if (cached == null && cache != null && cache.isFile) cache.delete()
 
     if (cached != null) {
+        val textPages = cached.pages.filterValues { it.isNotBlank() }.keys.toMutableSet()
         val matches = cached.pages.mapNotNullTo(linkedSetOf()) { (page, normalized) ->
             if (normalized.contains(query, ignoreCase = true)) page else null
         }
         val nextUncached = cached.nextUncachedPage
-            ?: return PdfTextMatches(matches, if (cached.hasText) null else NO_SEARCHABLE_TEXT)
-        if (!fileExists()) return PdfTextMatches(matches, "The original PDF is missing.")
+            ?: return PdfTextSearchResult(
+                PdfTextMatches(matches, if (cached.hasText) null else NO_SEARCHABLE_TEXT),
+                textPages,
+            )
+        if (!fileExists()) {
+            return PdfTextSearchResult(PdfTextMatches(matches, "The original PDF is missing."), textPages)
+        }
         var hasText = cached.hasText
         try {
             extractFromPage(nextUncached) { page, text ->
                 if (page < nextUncached || text.isBlank()) return@extractFromPage
                 hasText = true
+                textPages.add(page)
                 val normalized = normalizeSheetText(text).take(MAX_PAGE_TEXT_CHARS)
                 if (normalized.contains(query, ignoreCase = true)) matches.add(page)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: OutOfMemoryError) {
-            return PdfTextMatches(status = "Not enough memory to search text in this PDF.")
+            return PdfTextSearchResult(
+                PdfTextMatches(status = "Not enough memory to search text in this PDF."),
+                textPages,
+            )
         }
-        return PdfTextMatches(matches, if (hasText) null else NO_SEARCHABLE_TEXT)
+        return PdfTextSearchResult(
+            PdfTextMatches(matches, if (hasText) null else NO_SEARCHABLE_TEXT),
+            textPages,
+        )
     }
 
-    if (!fileExists()) return PdfTextMatches(status = "The original PDF is missing.")
+    if (!fileExists()) return PdfTextSearchResult(PdfTextMatches(status = "The original PDF is missing."))
     val matches = linkedSetOf<Int>()
+    val textPages = linkedSetOf<Int>()
     val cachedPages = linkedMapOf<Int, String>()
     var hasText = false
     var nextUncachedPage: Int? = null
@@ -565,6 +616,7 @@ internal suspend fun searchPdfTextWithCache(
         extractFromPage(0) { page, text ->
             if (text.isBlank()) return@extractFromPage
             hasText = true
+            if (page >= 0) textPages.add(page)
             val normalized = normalizeSheetText(text).take(MAX_PAGE_TEXT_CHARS)
             if (normalized.contains(query, ignoreCase = true)) matches.add(page)
             if (nextUncachedPage == null && page >= 0) {
@@ -581,11 +633,17 @@ internal suspend fun searchPdfTextWithCache(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: OutOfMemoryError) {
-        return PdfTextMatches(status = "Not enough memory to search text in this PDF.")
+        return PdfTextSearchResult(
+            PdfTextMatches(status = "Not enough memory to search text in this PDF."),
+            textPages,
+        )
     }
     val built = CachedPdfText(hasText, cachedPages, nextUncachedPage)
     if (cache != null && (built.nextUncachedPage == null || built.pages.isNotEmpty())) {
         writeCacheAtomic(cache, encodePdfTextCache(built, maxCacheChars))
     }
-    return PdfTextMatches(matches, if (hasText) null else NO_SEARCHABLE_TEXT)
+    return PdfTextSearchResult(
+        PdfTextMatches(matches, if (hasText) null else NO_SEARCHABLE_TEXT),
+        textPages,
+    )
 }

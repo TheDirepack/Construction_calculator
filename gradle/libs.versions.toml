@@ -18,6 +18,8 @@ opencvDesktop = "4.9.0-0"
 # On-device YOLO runtimes: LiteRT NPU/GPU and ONNX Runtime QNN.
 litert = "2.4.2"
 onnxRuntimeQnn = "1.29.0"
+# Bundled Latin text recognition (no Play Services or model download needed).
+mlkitTextRecognition = "16.0.1"
 
 [libraries]
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfBoxAndroid" }
@@ -47,6 +49,7 @@ litert-android = { group = "com.google.ai.edge.litert", name = "litert", version
 litert-gpu = { group = "com.google.ai.edge.litert", name = "litert-gpu", version.ref = "litert" }
 litert-npu-qualcomm = { group = "com.google.ai.edge.litert", name = "litert-npu-runtime-qualcomm", version.ref = "litert" }
 onnxruntime-android-qnn = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android-qnn", version.ref = "onnxRuntimeQnn" }
+mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 
 # Build logic (convention plugins)
 android-gradlePlugin = { group = "com.android.tools.build", name = "gradle", version.ref = "agp" }

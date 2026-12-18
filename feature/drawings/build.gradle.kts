@@ -21,6 +21,8 @@ dependencies {
     implementation(libs.litert.gpu)
     implementation(libs.litert.npu.qualcomm)
     implementation(libs.onnxruntime.android.qnn)
+    // Offline OCR for scanned sheets with no embedded PDF text layer.
+    implementation(libs.mlkit.text.recognition)
 }
 
 afterEvaluate {

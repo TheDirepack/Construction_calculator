@@ -339,6 +339,9 @@ internal fun DrawingEditor(
     var sheetSearching by remember(file, session.page, sheetSearchQuery, sheetSearchOpen) {
         mutableStateOf(false)
     }
+    var sheetSearchStatus by remember(file, session.page, sheetSearchQuery, sheetSearchOpen) {
+        mutableStateOf<String?>(null)
+    }
     var editStatusNote by rememberSaveable(drawing.id) { mutableStateOf(false) }
 
     fun publish(measurement: PlanMeasurement, quantity: Quantity) {
@@ -379,27 +382,34 @@ internal fun DrawingEditor(
     LaunchedEffect(file, page, sheetSearchQuery, sheetSearchOpen) {
         if (!sheetSearchOpen || sheetSearchQuery.isBlank()) {
             sheetSearchHits = emptyList()
+            sheetSearchStatus = null
             sheetSearching = false
             return@LaunchedEffect
         }
         sheetSearching = true
+        sheetSearchStatus = null
         delay(200)
-        val hits = try {
+        val result = try {
             withContext(Dispatchers.IO) {
-                PDFBoxResourceLoader.init(context.applicationContext)
-                findPageTextHits(file, page, sheetSearchQuery, context.cacheDir)
+                searchSheetPageText(context.applicationContext, drawing.sha256, file, page, sheetSearchQuery)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: OutOfMemoryError) {
             trimDrawingsMemory(aggressive = true)
             host.showMessage("Not enough memory to search text on this sheet.")
-            emptyList()
+            PageTextSearch()
         } catch (_: Exception) {
-            emptyList()
+            PageTextSearch()
         }
-        sheetSearchHits = hits
-        sheetSearchIndex = if (hits.isEmpty()) 0 else sheetSearchIndex.coerceIn(0, hits.lastIndex)
+        sheetSearchHits = result.hits
+        sheetSearchStatus = result.status ?: when {
+            result.usedOcr && result.hits.isNotEmpty() ->
+                "Scanned text (OCR) · ${result.hits.size} match${if (result.hits.size == 1) "" else "es"}"
+            result.usedOcr -> "No match in scanned text (OCR)"
+            else -> null
+        }
+        sheetSearchIndex = if (result.hits.isEmpty()) 0 else sheetSearchIndex.coerceIn(0, result.hits.lastIndex)
         sheetSearching = false
     }
 
@@ -1884,6 +1894,7 @@ internal fun DrawingEditor(
                             activeIndex = sheetSearchIndex,
                             total = sheetSearchHits.size,
                             searching = sheetSearching,
+                            status = sheetSearchStatus,
                             onPrev = {
                                 if (sheetSearchHits.isNotEmpty()) {
                                     sheetSearchIndex = (sheetSearchIndex - 1 + sheetSearchHits.size) % sheetSearchHits.size
@@ -2844,6 +2855,7 @@ private fun SheetSearchBar(
     activeIndex: Int,
     total: Int,
     searching: Boolean,
+    status: String?,
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onClose: () -> Unit,
@@ -2855,66 +2867,78 @@ private fun SheetSearchBar(
         shape = MaterialTheme.shapes.medium,
         modifier = modifier.fillMaxWidth(),
     ) {
-        Row(
-            Modifier.padding(start = 10.dp, end = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                painterResource(R.drawable.ic_plan_search),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-            Box(
-                Modifier
-                    .weight(1f)
-                    .heightIn(min = MIN_TOUCH_TARGET)
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.CenterStart,
+        Column(Modifier.padding(bottom = if (status != null) 6.dp else 0.dp)) {
+            Row(
+                Modifier.padding(start = 10.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (query.isEmpty()) {
-                    Text(
-                        "Find in sheet…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                Icon(
+                    painterResource(R.drawable.ic_plan_search),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .heightIn(min = MIN_TOUCH_TARGET)
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (query.isEmpty()) {
+                        Text(
+                            "Find in sheet…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { onQueryChange(it.take(120)) },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { onNext() }),
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                BasicTextField(
-                    value = query,
-                    onValueChange = { onQueryChange(it.take(120)) },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { onNext() }),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                val countText = when {
+                    searching -> "…"
+                    query.isBlank() -> ""
+                    total == 0 -> "0 / 0"
+                    else -> "${activeIndex + 1} / $total"
+                }
+                if (countText.isNotEmpty()) {
+                    Text(
+                        countText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (total == 0 && !searching) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+                IconButton(onClick = onPrev, enabled = total > 0) {
+                    Icon(painterResource(R.drawable.ic_plan_prev), contentDescription = "Previous match")
+                }
+                IconButton(onClick = onNext, enabled = total > 0) {
+                    Icon(painterResource(R.drawable.ic_plan_next), contentDescription = "Next match")
+                }
+                IconButton(onClick = onClose) {
+                    Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Close search")
+                }
             }
-            val countText = when {
-                searching -> "…"
-                query.isBlank() -> ""
-                total == 0 -> "0 / 0"
-                else -> "${activeIndex + 1} / $total"
-            }
-            if (countText.isNotEmpty()) {
+            if (status != null) {
                 Text(
-                    countText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (total == 0 && !searching) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 4.dp),
+                    status,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp),
                 )
-            }
-            IconButton(onClick = onPrev, enabled = total > 0) {
-                Icon(painterResource(R.drawable.ic_plan_prev), contentDescription = "Previous match")
-            }
-            IconButton(onClick = onNext, enabled = total > 0) {
-                Icon(painterResource(R.drawable.ic_plan_next), contentDescription = "Next match")
-            }
-            IconButton(onClick = onClose) {
-                Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Close search")
             }
         }
     }
