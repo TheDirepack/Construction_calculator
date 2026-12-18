@@ -22,15 +22,21 @@ import com.tom_roush.pdfbox.cos.COSFloat
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.cos.COSNumber
 import com.tom_roush.pdfbox.cos.COSObject
+import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.cos.COSString
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.common.PDStream
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceGray
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
 import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotation
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationUnknown
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -39,6 +45,9 @@ import java.util.Calendar
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.TimeZone
+import java.util.zip.CRC32
+import java.util.zip.Deflater
+import java.util.zip.InflaterInputStream
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -88,6 +97,9 @@ data class ImportedDimension(
     val area: Boolean = false,
 )
 
+/** An embedded image annotation recovered from a PDF (JPEG or PNG bytes, keyed by SHA-256). */
+class ImportedBluebeamPhoto(val sha256: String, val data: ByteArray)
+
 data class ImportedBluebeamResult(
     /** Every imported markup, in page and annotation order. */
     val marks: List<PlanMark>,
@@ -106,6 +118,8 @@ data class ImportedBluebeamResult(
     val lines: List<PlanMark> = emptyList(),
     val arrows: List<PlanMark> = emptyList(),
     val cloudCallouts: List<PlanMark> = emptyList(),
+    /** Embedded image payloads referenced by imported PHOTO marks. */
+    val photos: List<ImportedBluebeamPhoto> = emptyList(),
 ) {
     val isEmpty: Boolean get() = marks.isEmpty()
 
@@ -235,6 +249,11 @@ private fun resolveIndirect(base: COSBase?): COSDictionary? = when (base) {
 
 /** Dictionaries read back from a saved file come back wrapped in [COSObject] indirect references. */
 private fun asDict(base: COSBase?): COSDictionary? = resolveIndirect(base)
+
+private fun resolveBase(base: COSBase?): COSBase? = when (base) {
+    is COSObject -> base.getObject()
+    else -> base
+}
 
 
 /** `D:YYYYMMDDHHmmSSOHH'mm'` → epoch millis, or null when unparseable. */
@@ -394,6 +413,7 @@ object BluebeamPdfReader {
         val arrows = mutableListOf<PlanMark>()
         val cloudCallouts = mutableListOf<PlanMark>()
         val customSymbols = linkedMapOf<String, PlanCustomSymbol>()
+        val photosBySha = linkedMapOf<String, ImportedBluebeamPhoto>()
         val warnings = mutableListOf<String>()
 
         fun warn(message: String) {
@@ -415,12 +435,14 @@ object BluebeamPdfReader {
             lines = lines.toList(),
             arrows = arrows.toList(),
             cloudCallouts = cloudCallouts.toList(),
+            photos = photosBySha.values.toList(),
         )
     }
 
     private class PageContext(
         val pageIndex: Int,
         val geometry: PageGeometry,
+        val document: PDDocument,
         val dicts: List<COSDictionary>,
         val indexOf: IdentityHashMap<COSDictionary, Int>,
         val byNm: Map<String, Int>,
@@ -489,6 +511,7 @@ object BluebeamPdfReader {
         val ctx = PageContext(
             pageIndex = pageIndex,
             geometry = geometry,
+            document = document,
             dicts = dicts,
             indexOf = indexOf,
             byNm = byNm,
@@ -527,6 +550,9 @@ object BluebeamPdfReader {
                     "Square" -> readSquare(ctx, acc, i)
                     "Ink" -> readInk(ctx, acc, i)
                     "Text" -> readStickyNote(ctx, acc, i)
+                    "Highlight", "Underline", "StrikeOut", "Squiggly" -> readTextMarkup(ctx, acc, i)
+                    "Stamp" -> readStamp(ctx, acc, i)
+                    "Link" -> readLink(ctx, acc, i)
                     else -> Unit // Unsupported annotation types are ignored.
                 }
             } catch (error: Exception) {
@@ -1064,7 +1090,7 @@ object BluebeamPdfReader {
     private fun readSquare(ctx: PageContext, acc: Accumulator, index: Int) {
         val d = ctx.dicts[index]
         if (ctx.intentOf(index) == "SquareImage") {
-            acc.warn("Page ${ctx.pageIndex + 1}: skipped an embedded image stamp (/SquareImage).")
+            readImageStamp(ctx, acc, index, d, "SquareImage")
             return
         }
         val rect = dictFloatArray(d, "Rect") ?: return
@@ -1130,6 +1156,396 @@ object BluebeamPdfReader {
         readTextBox(ctx, acc, index)
     }
 
+    // --- Embedded images, stamps, text markup and links (ISO 32000-1 §12.5) ---
+
+    private fun displayRectBounds(ctx: PageContext, rect: FloatArray): FloatArray? {
+        if (rect.size < 4) return null
+        val corners = listOf(
+            ctx.geometry.toDisplay(rect[0], rect[1]),
+            ctx.geometry.toDisplay(rect[2], rect[1]),
+            ctx.geometry.toDisplay(rect[2], rect[3]),
+            ctx.geometry.toDisplay(rect[0], rect[3]),
+        )
+        return floatArrayOf(
+            corners.minOf { it.x }.toFloat(), corners.minOf { it.y }.toFloat(),
+            corners.maxOf { it.x }.toFloat(), corners.maxOf { it.y }.toFloat(),
+        )
+    }
+
+    private fun readImageStamp(
+        ctx: PageContext,
+        acc: Accumulator,
+        index: Int,
+        d: COSDictionary,
+        intent: String,
+        extracted: ExtractedAnnotationImage? = null,
+    ) {
+        val rect = dictFloatArray(d, "Rect")
+        val bounds = rect?.let { displayRectBounds(ctx, it) }
+        if (bounds == null) {
+            acc.warn("Page ${ctx.pageIndex + 1}: /$intent annotation without a usable /Rect.")
+            return
+        }
+        val image = extracted ?: extractAnnotationImage(d)
+        if (image == null) {
+            acc.warn("Page ${ctx.pageIndex + 1}: could not decode the embedded image in /$intent.")
+            return
+        }
+        if (image.bytes.size > PlanPhotos.MAX_PHOTO_BYTES) {
+            acc.warn("Page ${ctx.pageIndex + 1}: embedded image in /$intent is too large to import.")
+            return
+        }
+        acc.photosBySha.putIfAbsent(image.sha256, ImportedBluebeamPhoto(image.sha256, image.bytes))
+        val (status, statusTime) = ctx.statusOf(index)
+        val caption = annotationText(d).take(2_000)
+        val mark = PlanMark(
+            page = ctx.pageIndex,
+            kind = PlanMarkKind.PHOTO,
+            points = listOf(PlanPoint((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0)),
+            text = caption,
+            width = 24.0,
+            color = cosColorToLong(dictFloatArray(d, "C")),
+            photoSha256 = image.sha256,
+            status = status,
+            statusUpdatedAtEpochMs = statusTime,
+        )
+        acc.marks += mark
+    }
+
+    private fun readStamp(ctx: PageContext, acc: Accumulator, index: Int) {
+        val d = ctx.dicts[index]
+        // Image stamps can expose the image through /AP /N resources (standard) or /Image.
+        val image = extractAnnotationImage(d)
+        if (image != null) {
+            readImageStamp(ctx, acc, index, d, "Stamp", image)
+            return
+        }
+        val rect = dictFloatArray(d, "Rect") ?: return
+        val bounds = displayRectBounds(ctx, rect) ?: return
+        val text = annotationText(d).ifBlank {
+            dictString(d, "Name") ?: dictString(d, "Subj") ?: "Stamp"
+        }.take(2_000)
+        val (status, statusTime) = ctx.statusOf(index)
+        val mark = PlanMark(
+            page = ctx.pageIndex,
+            kind = PlanMarkKind.TEXT,
+            points = listOf(PlanPoint(bounds[0].toDouble(), bounds[1].toDouble())),
+            text = text,
+            width = 12.0,
+            color = cosColorToLong(dictFloatArray(d, "C")),
+            status = status,
+            statusUpdatedAtEpochMs = statusTime,
+        )
+        acc.marks += mark
+        acc.textBoxes += mark
+    }
+
+    private fun readTextMarkup(ctx: PageContext, acc: Accumulator, index: Int) {
+        val d = ctx.dicts[index]
+        val subtype = ctx.subtypeOf(index)
+        val quads = dictFloatArray(d, "QuadPoints")
+        if (quads == null || quads.size < 8 || quads.size % 8 != 0) {
+            acc.warn("Page ${ctx.pageIndex + 1}: /$subtype annotation without usable /QuadPoints.")
+            return
+        }
+        val color = cosColorToLong(dictFloatArray(d, "C"))
+        val borderWidth = readBorderStyle(d).first.toFloat()
+        val ca = (dictFloat(d, "CA") ?: 1f).coerceIn(0.05f, 1f)
+        val text = annotationText(d)
+        val (status, statusTime) = ctx.statusOf(index)
+        for (q in 0 until quads.size / 8) {
+            val base = q * 8
+            val ul = floatArrayOf(quads[base], quads[base + 1])
+            val ur = floatArrayOf(quads[base + 2], quads[base + 3])
+            val ll = floatArrayOf(quads[base + 4], quads[base + 5])
+            val lr = floatArrayOf(quads[base + 6], quads[base + 7])
+            val ulD = ctx.geometry.toDisplay(ul[0], ul[1])
+            val urD = ctx.geometry.toDisplay(ur[0], ur[1])
+            val llD = ctx.geometry.toDisplay(ll[0], ll[1])
+            val lrD = ctx.geometry.toDisplay(lr[0], lr[1])
+            val middleLeft = PlanPoint((ulD.x + llD.x) / 2.0, (ulD.y + llD.y) / 2.0)
+            val middleRight = PlanPoint((urD.x + lrD.x) / 2.0, (urD.y + lrD.y) / 2.0)
+            when (subtype) {
+                "Highlight" -> {
+                    val height = maxOf(2.0, hypot(ulD.x - llD.x, ulD.y - llD.y))
+                    if (hypot(middleRight.x - middleLeft.x, middleRight.y - middleLeft.y) < 0.5) continue
+                    val mark = PlanMark(
+                        page = ctx.pageIndex,
+                        kind = PlanMarkKind.HIGHLIGHT,
+                        points = listOf(middleLeft, middleRight),
+                        text = text,
+                        width = height,
+                        color = color,
+                        opacity = if (ca >= 0.95f) 0.35f else ca,
+                        status = status,
+                        statusUpdatedAtEpochMs = statusTime,
+                    )
+                    acc.marks += mark
+                    acc.highlights += mark
+                }
+                else -> {
+                    val bottomLeft = when (subtype) {
+                        "StrikeOut" -> PlanPoint((ulD.x + llD.x) / 2.0, (ulD.y + llD.y) / 2.0)
+                        else -> llD
+                    }
+                    val bottomRight = when (subtype) {
+                        "StrikeOut" -> PlanPoint((urD.x + lrD.x) / 2.0, (urD.y + lrD.y) / 2.0)
+                        else -> lrD
+                    }
+                    if (hypot(bottomRight.x - bottomLeft.x, bottomRight.y - bottomLeft.y) < 0.5) continue
+                    val mark = PlanMark(
+                        page = ctx.pageIndex,
+                        kind = PlanMarkKind.LINE,
+                        points = listOf(bottomLeft, bottomRight),
+                        text = text,
+                        width = maxOf(1.5f, borderWidth).toDouble(),
+                        color = color,
+                        opacity = ca,
+                        dash = if (subtype == "Squiggly") PlanDashStyle.DOTTED else PlanDashStyle.SOLID,
+                        arrowStyle = PlanArrowStyle.NONE,
+                        status = status,
+                        statusUpdatedAtEpochMs = statusTime,
+                    )
+                    acc.marks += mark
+                    acc.lines += mark
+                }
+            }
+        }
+    }
+
+    private fun readLink(ctx: PageContext, acc: Accumulator, index: Int) {
+        val d = ctx.dicts[index]
+        val rect = dictFloatArray(d, "Rect") ?: return
+        val bounds = displayRectBounds(ctx, rect) ?: return
+        val destValue = resolveLinkDestination(d) ?: return
+        val targetPage = when (destValue) {
+            is COSNumber -> destValue.intValue()
+            is COSArray -> destinationArrayPage(ctx.document, destValue) ?: return
+            else -> null
+        } ?: return
+        if (targetPage !in 0 until ctx.document.numberOfPages) return
+        val (status, statusTime) = ctx.statusOf(index)
+        val mark = PlanMark(
+            page = ctx.pageIndex,
+            kind = PlanMarkKind.DETAIL_LINK,
+            points = listOf(PlanPoint((bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0)),
+            text = annotationText(d).take(2_000),
+            width = 24.0,
+            color = cosColorToLong(dictFloatArray(d, "C")),
+            targetPage = targetPage,
+            status = status,
+            statusUpdatedAtEpochMs = statusTime,
+        )
+        acc.marks += mark
+    }
+
+    private fun resolveLinkDestination(d: COSDictionary): COSBase? {
+        val direct = d.getDictionaryObject(name("Dest"))
+        if (direct != null) {
+            val resolved = resolveBase(direct)
+            if (resolved is COSName || resolved is COSString) {
+                // Named destinations need the catalog /Dests tree; unsupported without a name index.
+                return null
+            }
+            return resolved
+        }
+        val action = asDict(d.getDictionaryObject(name("A"))) ?: return null
+        val actionType = (action.getDictionaryObject(name("S")) as? COSName)?.name ?: return null
+        if (actionType != "GoTo") return null
+        return resolveBase(action.getDictionaryObject(name("D")))
+    }
+
+    private fun destinationArrayPage(document: PDDocument, array: COSArray): Int? {
+        if (array.size() == 0) return null
+        val first = array.getObject(0)
+        if (first is COSNumber) return first.intValue()
+        val dict = asDict(first) ?: return null
+        for (i in 0 until document.numberOfPages) {
+            if (document.getPage(i).cosObject === dict) return i
+        }
+        return null
+    }
+
+    // --- Embedded image decoding ---------------------------------------------
+
+    private class ExtractedAnnotationImage(val sha256: String, val bytes: ByteArray)
+
+    private fun extractAnnotationImage(d: COSDictionary): ExtractedAnnotationImage? {
+        val stream = annotationImageStream(d) ?: return null
+        val bytes = jpegStreamBytes(stream) ?: pngStreamBytes(stream) ?: return null
+        if (PlanPhotos.imageHeaderProblem(bytes) != null) return null
+        return ExtractedAnnotationImage(sha256Hex(bytes), bytes)
+    }
+
+    private fun annotationImageStream(d: COSDictionary): COSStream? {
+        (resolveBase(d.getDictionaryObject(name("Image"))) as? COSStream)?.let { return it }
+        val ap = asDict(d.getDictionaryObject(name("AP"))) ?: return null
+        val normal = resolveBase(ap.getDictionaryObject(COSName.N))
+        if (normal is COSStream && (normal.getDictionaryObject(name("Subtype")) as? COSName)?.name == "Image") {
+            return normal
+        }
+        val form = asDict(normal) ?: return null
+        val resources = asDict(form.getDictionaryObject(COSName.RESOURCES)) ?: return null
+        val xObjects = asDict(resources.getDictionaryObject(name("XObject"))) ?: return null
+        for (key in xObjects.keySet()) {
+            val candidate = resolveBase(xObjects.getDictionaryObject(key))
+            if (candidate is COSStream) {
+                val subtype = (candidate.getDictionaryObject(name("Subtype")) as? COSName)?.name
+                val width = (candidate.getDictionaryObject(name("Width")) as? COSNumber)?.intValue() ?: 0
+                if ((subtype == null || subtype == "Image") && width > 0) return candidate
+            }
+        }
+        return null
+    }
+
+    private fun jpegStreamBytes(stream: COSStream): ByteArray? {
+        if (stream.getDictionaryObject(name("SMask")) != null) return null
+        val filter = resolveBase(stream.getDictionaryObject(name("Filter")))
+        val isDct = when (filter) {
+            is COSName -> filter.name == "DCTDecode"
+            is COSArray -> filter.size() == 1 &&
+                (resolveBase(filter.get(0)) as? COSName)?.name == "DCTDecode"
+            else -> false
+        }
+        if (!isDct) return null
+        val raw = runCatching {
+            stream.createRawInputStream().use { it.readBounded(PlanPhotos.MAX_PHOTO_BYTES.toInt()) }
+        }.getOrNull() ?: return null
+        if (raw.size < 3 || raw[0] != 0xFF.toByte() || raw[1] != 0xD8.toByte() || raw[2] != 0xFF.toByte()) {
+            return null
+        }
+        return raw
+    }
+
+    private fun pngStreamBytes(stream: COSStream): ByteArray? {
+        val width = (stream.getDictionaryObject(name("Width")) as? COSNumber)?.intValue() ?: return null
+        val height = (stream.getDictionaryObject(name("Height")) as? COSNumber)?.intValue() ?: return null
+        val bpc = (stream.getDictionaryObject(name("BitsPerComponent")) as? COSNumber)?.intValue() ?: 8
+        if (width <= 0 || height <= 0 || bpc != 8) return null
+        if (width.toLong() * height.toLong() > 16_000_000L) return null
+        val channels = colorChannels(stream.getDictionaryObject(name("ColorSpace")))
+            ?.takeIf { it == 1 || it == 3 || it == 4 } ?: return null
+        val needed = width.toLong() * height.toLong() * channels
+        if (needed > Int.MAX_VALUE) return null
+        val pixels = runCatching {
+            stream.createInputStream().use { it.readBounded(needed.toInt()) }
+        }.getOrNull() ?: return null
+        if (pixels.size.toLong() != needed) return null
+        val alpha = (resolveBase(stream.getDictionaryObject(name("SMask"))) as? COSStream)?.let { smask ->
+            runCatching { smask.createInputStream().use { it.readBounded(width * height) } }.getOrNull()
+                ?: return null
+        }
+        if (alpha != null && alpha.size != width * height) return null
+        return encodePng(width, height, channels, pixels, alpha)
+    }
+
+    private fun colorChannels(base: COSBase?): Int? {
+        val cs = resolveBase(base) ?: return null
+        return when (cs) {
+            is COSName -> when (cs.name) {
+                "DeviceGray", "G", "CalGray" -> 1
+                "DeviceRGB", "RGB", "CalRGB" -> 3
+                "DeviceCMYK", "CMYK" -> 4
+                else -> null
+            }
+            is COSArray -> when ((resolveBase(cs.getObject(0)) as? COSName)?.name) {
+                "DeviceGray", "G", "CalGray" -> 1
+                "DeviceRGB", "RGB", "CalRGB" -> 3
+                "DeviceCMYK", "CMYK" -> 4
+                "ICCBased" -> (resolveBase(cs.getObject(1)) as? COSDictionary)?.let { dictInt(it, "N") }
+                else -> null
+            }
+            is COSDictionary -> dictInt(cs, "N")
+            else -> null
+        }
+    }
+
+    private fun encodePng(
+        width: Int,
+        height: Int,
+        channels: Int,
+        pixels: ByteArray,
+        alpha: ByteArray?,
+    ): ByteArray {
+        val gray = channels == 1
+        val hasAlpha = alpha != null
+        val colorType = when {
+            gray && hasAlpha -> 4
+            gray -> 0
+            hasAlpha -> 6
+            else -> 2
+        }
+        val bpp = (if (gray) 1 else 3) + (if (hasAlpha) 1 else 0)
+        val rowBytes = width * bpp
+        val raw = ByteArray((rowBytes + 1) * height)
+        var dst = 0
+        for (y in 0 until height) {
+            raw[dst++] = 0 // filter type None
+            val rowStart = y * width
+            for (x in 0 until width) {
+                val px = rowStart + x
+                val i = px * channels
+                if (gray) {
+                    raw[dst++] = pixels[i]
+                } else {
+                    val c0 = pixels[i].toInt() and 0xFF
+                    val c1 = pixels[i + 1].toInt() and 0xFF
+                    val c2 = pixels[i + 2].toInt() and 0xFF
+                    if (channels == 3) {
+                        raw[dst++] = c0.toByte()
+                        raw[dst++] = c1.toByte()
+                        raw[dst++] = c2.toByte()
+                    } else {
+                        val k = pixels[i + 3].toInt() and 0xFF
+                        raw[dst++] = ((255 - c0) * (255 - k) / 255).toByte()
+                        raw[dst++] = ((255 - c1) * (255 - k) / 255).toByte()
+                        raw[dst++] = ((255 - c2) * (255 - k) / 255).toByte()
+                    }
+                }
+                if (alpha != null) raw[dst++] = alpha[px]
+            }
+        }
+        check(dst == raw.size) { "PNG row encoding size mismatch." }
+        val compressed = deflateBytes(raw)
+        val out = ByteArrayOutputStream(compressed.size + 64)
+        out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        val ihdr = ByteArray(13)
+        fun putInt(dest: ByteArray, offset: Int, value: Int) {
+            dest[offset] = (value ushr 24).toByte()
+            dest[offset + 1] = (value ushr 16).toByte()
+            dest[offset + 2] = (value ushr 8).toByte()
+            dest[offset + 3] = value.toByte()
+        }
+        putInt(ihdr, 0, width)
+        putInt(ihdr, 4, height)
+        ihdr[8] = 8 // bit depth
+        ihdr[9] = colorType.toByte()
+        ihdr[10] = 0
+        ihdr[11] = 0
+        ihdr[12] = 0
+        fun chunk(type: String, data: ByteArray) {
+            val typeBytes = type.toByteArray(Charsets.US_ASCII)
+            val length = ByteArray(4)
+            putInt(length, 0, data.size)
+            out.write(length)
+            out.write(typeBytes)
+            out.write(data)
+            val crc = CRC32()
+            crc.update(typeBytes)
+            crc.update(data)
+            val crcBytes = ByteArray(4)
+            putInt(crcBytes, 0, crc.value.toInt())
+            out.write(crcBytes)
+        }
+        chunk("IHDR", ihdr)
+        chunk("IDAT", compressed)
+        chunk("IEND", ByteArray(0))
+        return out.toByteArray()
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
     /** /Contents, with CRLF normalized; falls back to stripping the /RC XHTML when blank. */
     private fun annotationText(d: COSDictionary): String {
         val contents = normalizeNewlines(dictString(d, "Contents") ?: "").trim()
@@ -1182,6 +1598,7 @@ internal object BluebeamPdfWriter {
         drawing: PlanDrawing,
         formatLength: (Quantity) -> String,
         pageIndex: Int? = null,
+        loadPhoto: ((String) -> ByteArray?)? = null,
     ) {
         val pageCount = document.numberOfPages
         val pagesToProcess = if (pageIndex != null) {
@@ -1244,7 +1661,8 @@ internal object BluebeamPdfWriter {
                     PlanMarkKind.CLOUD_CALLOUT -> writeCloud(document, geo, mark, isCallout = true, now, ::newName, annots, replyTargets)
                     PlanMarkKind.RECTANGLE -> writeRectangle(document, geo, mark, now, ::newName, annots, replyTargets)
                     PlanMarkKind.TEXT -> writeTextBox(document, geo, mark, now, ::newName, annots, replyTargets)
-                    PlanMarkKind.PHOTO, PlanMarkKind.DETAIL_LINK -> Unit // App-only links/photos have no ISO 32000 markup equivalent.
+                    PlanMarkKind.PHOTO -> writePhoto(document, geo, mark, now, ::newName, annots, replyTargets, loadPhoto)
+                    PlanMarkKind.DETAIL_LINK -> writeDetailLink(document, geo, p, drawing, mark, now, ::newName, annots, replyTargets)
                 }
             }
 
@@ -1259,6 +1677,13 @@ internal object BluebeamPdfWriter {
             writeCalibratedZones(page, drawing, p, geo)
 
             if (annots.isNotEmpty()) {
+                val pageRef = indirectReference(document, page.cosObject)
+                if (pageRef != null) {
+                    for (annot in annots) {
+                        val d = annot.cosObject
+                        if (!d.containsKey(name("P"))) d.setItem(name("P"), pageRef)
+                    }
+                }
                 page.annotations = page.annotations + annots
             }
         }
@@ -1289,6 +1714,25 @@ internal object BluebeamPdfWriter {
 
     private fun setColor(dict: COSDictionary, key: String, color: Long?) {
         if (color != null) dict.setItem(name(key), floatArray(longToRgbFloats(color)))
+    }
+
+    /** Returns the indirect object cookie for [base] when it already lives in the source PDF. */
+    private fun indirectReference(document: PDDocument, base: COSBase): COSBase? {
+        val key = document.document.getKey(base) ?: return null
+        return runCatching { document.document.getObjectFromPool(key) }.getOrNull()
+    }
+
+    /** CSS-like default style string (/DS) Bluebeam writes for FreeText and text-bearing markups. */
+    private fun dsStyle(
+        color: Long,
+        align: String = "left",
+        withMargin: Boolean = false,
+        fontSize: Float = 12f,
+        lineHeight: Float = fontSize * 1.15f,
+    ): String {
+        val margin = if (withMargin) "margin:0pt; " else ""
+        return "font: Helvetica ${fmtNum(fontSize.coerceIn(6f, 72f))}pt; text-align:${align}; " +
+            "${margin}line-height:${fmtNum(lineHeight.coerceIn(7f, 90f))}pt; color:#${colorHex(color)}"
     }
 
     private fun setVertices(dict: COSDictionary, points: List<FloatArray>) {
@@ -1336,11 +1780,16 @@ internal object BluebeamPdfWriter {
                 setName(name("Type"), "Font")
                 setName(name("Subtype"), "Type1")
                 setName(name("BaseFont"), "Helvetica-Bold")
+                setName(name("Encoding"), "WinAnsiEncoding")
             }
             val fonts = COSDictionary()
-            fonts.setItem(name("F1"), font)
+            fonts.setItem(name("Helv"), font)
             resources.cosObject.setItem(COSName.FONT, fonts)
         }
+        resources.cosObject.setItem(name("ProcSet"), COSArray().apply {
+            add(name("PDF"))
+            if (withFont) add(name("Text"))
+        })
         if (extGStates.isNotEmpty()) {
             val gsDict = COSDictionary()
             for ((gsName, spec) in extGStates) {
@@ -1460,6 +1909,7 @@ internal object BluebeamPdfWriter {
             setColor(d, "IC", color)
             borderStyle(d, 0f)
             setVertices(d, vertices)
+            d.setString(name("DS"), dsStyle(color, align = "center"))
             d
         }
         for (d in dicts) d.setName(name("CountStyle"), "Checkmark")
@@ -1569,8 +2019,14 @@ internal object BluebeamPdfWriter {
         d.setInt(name("MeasurementTypes"), 130)
         d.setName(name("IT"), "LineDimension")
         d.setString(name("Contents"), contents.replace("\n", "\r"))
+        d.setString(name("Label"), "")
+        d.setInt(name("PitchRun"), 12)
+        d.setInt(name("SlopeType"), 0)
         d.setItem(name("Measure"), rectilinearMeasure(measureConstant))
+        d.setString(name("DS"), dsStyle(color, align = "center"))
+        d.setString(name("RC"), rcDocument(listOf(contents), r, g, b))
         setColor(d, "C", color)
+        setColor(d, "IC", color)
         borderStyle(d, mark.width.toFloat().coerceIn(0.5f, 10f))
 
         val (right, down) = geo.displayAxes()
@@ -1839,6 +2295,8 @@ internal object BluebeamPdfWriter {
         setColor(d, "C", DEFAULT_PATH_COLOR)
         borderStyle(d, 2f)
         d.setString(name("Contents"), contents.replace("\n", "\r"))
+        d.setString(name("DS"), dsStyle(DEFAULT_PATH_COLOR, align = "center"))
+        d.setString(name("RC"), rcDocument(listOf(contents), r, g, b))
         d.setItem(name("Measure"), rectilinearMeasure(cxFtPerPt, cyFtPerPt))
 
         val local = userPoints.map { floatArrayOf(it[0] - rect[0], it[1] - rect[1]) }
@@ -2053,6 +2511,7 @@ internal object BluebeamPdfWriter {
         d.setItem(name("RD"), floatArray(floatArrayOf(pad, pad, pad, pad)))
         d.setString(name("Contents"), normalizeNewlines(mark.text).replace("\n", "\r"))
         d.setString(name("DA"), "${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} rg /Helv ${fmtNum(fontSize)} Tf")
+        d.setString(name("DS"), dsStyle(color, align = "left", withMargin = true, fontSize = fontSize))
         d.setString(name("RC"), rcDocument(lines, r, g, b))
         setColor(d, "C", color)
         borderStyle(d, mark.width.toFloat().coerceIn(0.5f, 10f))
@@ -2175,8 +2634,9 @@ internal object BluebeamPdfWriter {
         if (isCallout || content.isNotEmpty()) {
             val lines = content.split('\n')
             d.setString(name("Contents"), content.replace("\n", "\r"))
+            d.setString(name("DS"), dsStyle(color, align = "center", fontSize = fontSize))
             d.setString(name("RC"), rcDocument(lines, r, g, b))
-            if (isCallout) {
+            if (isCallout || content.isNotEmpty()) {
                 d.setString(name("DA"), "${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} rg /Helv ${fmtNum(fontSize)} Tf")
             }
         }
@@ -2261,7 +2721,11 @@ internal object BluebeamPdfWriter {
         d.setItem(name("RD"), floatArray(floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f)))
         setColor(d, "C", color)
         if (mark.fillColor != null) setColor(d, "IC", mark.fillColor)
-        if (mark.text.isNotBlank()) d.setString(name("Contents"), mark.text.replace("\n", "\r"))
+        if (mark.text.isNotBlank()) {
+            d.setString(name("Contents"), mark.text.replace("\n", "\r"))
+            d.setString(name("DS"), dsStyle(color, align = "left", withMargin = true))
+            d.setString(name("RC"), rcDocument(normalizeNewlines(mark.text).split('\n'), r, g, b2))
+        }
         borderStyle(d, mark.width.toFloat().coerceIn(0.5f, 10f))
         val local = floatArrayOf(0f, 0f, rect[2] - rect[0], rect[3] - rect[1])
         attachAppearance(document, d, rect, withFont = false) { canvas ->
@@ -2314,6 +2778,7 @@ internal object BluebeamPdfWriter {
         val d = baseDictionary("FreeText", "Text Box", rect, now, newName())
         d.setString(name("Contents"), text.replace("\n", "\r"))
         d.setString(name("DA"), "${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} rg /Helv ${fmtNum(fontSize)} Tf")
+        d.setString(name("DS"), dsStyle(color, align = "left", withMargin = true, fontSize = fontSize))
         d.setString(name("RC"), rcDocument(lines, r, g, b))
         setColor(d, "C", color)
         borderStyle(d, mark.width.toFloat().coerceIn(0.5f, 10f))
@@ -2342,6 +2807,195 @@ internal object BluebeamPdfWriter {
 
     private fun fontSizeOf(mark: PlanMark, default: Float): Float =
         if (mark.width >= 6.0) mark.width.toFloat() else default
+
+    // --- Embedded image stamps (/Square + /IT /SquareImage + /Image) ────────
+
+    private fun writePhoto(
+        document: PDDocument,
+        geo: PageGeometry,
+        mark: PlanMark,
+        now: String,
+        newName: () -> String,
+        out: MutableList<PDAnnotation>,
+        replyTargets: MutableList<Pair<COSDictionary, PlanMarkStatus>>,
+        loadPhoto: ((String) -> ByteArray?)?,
+    ) {
+        val sha = mark.photoSha256 ?: return
+        val bytes = loadPhoto?.invoke(sha) ?: return
+        val image = createPdfImage(document, bytes) ?: return
+        val imgW = image.width.coerceAtLeast(1)
+        val imgH = image.height.coerceAtLeast(1)
+        val center = mark.points.firstOrNull() ?: return
+        // Show a 2-inch thumbnail (aspect preserved) so other PDF apps render the photo itself.
+        val scale = 144f / maxOf(imgW, imgH).toFloat()
+        val dispW = (imgW * scale).coerceAtLeast(12f)
+        val dispH = (imgH * scale).coerceAtLeast(12f)
+        val left = center.x.toFloat() - dispW / 2f
+        val top = center.y.toFloat() - dispH / 2f
+        val rightEdge = left + dispW
+        val bottom = top + dispH
+        val corners = listOf(
+            geo.toUserSpace(left, top),
+            geo.toUserSpace(rightEdge, top),
+            geo.toUserSpace(rightEdge, bottom),
+            geo.toUserSpace(left, bottom),
+        )
+        val rect = unionPoints(corners)
+        val rectW = (rect[2] - rect[0]).coerceAtLeast(1f)
+        val rectH = (rect[3] - rect[1]).coerceAtLeast(1f)
+        val color = mark.color ?: DEFAULT_COUNT_COLOR
+        val (r, g, b) = longToRgbFloats(color)
+        val d = baseDictionary("Square", "Image", rect, now, newName())
+        d.setName(name("IT"), "SquareImage")
+        setColor(d, "C", color)
+        borderStyle(d, 0f)
+        d.setItem(name("RD"), floatArray(floatArrayOf(0f, 0f, 0f, 0f)))
+        d.setItem(name("Image"), image)
+        val caption = normalizeNewlines(mark.text).trim()
+        if (caption.isNotEmpty()) {
+            d.setString(name("Contents"), caption.replace("\n", "\r"))
+            d.setString(name("DS"), dsStyle(color, align = "left", withMargin = true))
+            d.setString(name("RC"), rcDocument(caption.split('\n'), r, g, b))
+            d.setString(name("DA"), "${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} rg /Helv 12 Tf")
+        }
+
+        val (displayRight, displayDown) = geo.displayAxes()
+        val displayUp = floatArrayOf(-displayDown[0], -displayDown[1])
+        val origin = geo.toUserSpace(left, bottom)
+        val localX = origin[0] - rect[0]
+        val localY = origin[1] - rect[1]
+        val a = displayRight[0] * dispW
+        val bb = displayRight[1] * dispW
+        val c = displayUp[0] * dispH
+        val dd = displayUp[1] * dispH
+        val content = "q ${fmtNum(a)} ${fmtNum(bb)} ${fmtNum(c)} ${fmtNum(dd)} ${fmtNum(localX)} ${fmtNum(localY)} cm /Image Do Q\n"
+        val stream = PDStream(document)
+        stream.createOutputStream().use { it.write(content.toByteArray(Charsets.US_ASCII)) }
+        val form = PDFormXObject(stream)
+        form.bBox = PDRectangle(0f, 0f, rectW, rectH)
+        val resources = PDResources()
+        val xObjects = COSDictionary()
+        xObjects.setItem(name("Image"), image)
+        resources.cosObject.setItem(COSName.XOBJECT, xObjects)
+        val procSet = COSArray()
+        procSet.add(name("PDF"))
+        if (caption.isNotEmpty()) procSet.add(name("Text"))
+        procSet.add(name("ImageC"))
+        procSet.add(name("ImageB"))
+        resources.cosObject.setItem(name("ProcSet"), procSet)
+        if (caption.isNotEmpty()) {
+            val font = COSDictionary().apply {
+                setName(name("Type"), "Font")
+                setName(name("Subtype"), "Type1")
+                setName(name("BaseFont"), "Helvetica-Bold")
+                setName(name("Encoding"), "WinAnsiEncoding")
+            }
+            val fonts = COSDictionary()
+            fonts.setItem(name("Helv"), font)
+            resources.cosObject.setItem(COSName.FONT, fonts)
+        }
+        form.resources = resources
+        d.setItem(name("AP"), COSDictionary().apply { setItem(COSName.N, form) })
+        out += PDAnnotationUnknown(d)
+        if (mark.status != PlanMarkStatus.OPEN) replyTargets += d to mark.status
+    }
+
+    /** Builds a PDF image XObject from stored JPEG or PNG bytes without Android bitmap APIs. */
+    private fun createPdfImage(document: PDDocument, bytes: ByteArray): PDImageXObject? {
+        if (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) {
+            val jpeg = jpegImageInfo(bytes) ?: return null
+            val colorSpace = when (jpeg.components) {
+                1 -> PDDeviceGray.INSTANCE
+                3 -> PDDeviceRGB.INSTANCE
+                else -> return null
+            }
+            return try {
+                PDImageXObject(
+                    document,
+                    ByteArrayInputStream(bytes),
+                    COSName.DCT_DECODE,
+                    jpeg.width,
+                    jpeg.height,
+                    8,
+                    colorSpace,
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val png = decodePng(bytes) ?: return null
+        return try {
+            val colorSpace = if (png.gray) PDDeviceGray.INSTANCE else PDDeviceRGB.INSTANCE
+            val image = PDImageXObject(
+                document,
+                ByteArrayInputStream(deflateBytes(png.pixels)),
+                COSName.FLATE_DECODE,
+                png.width,
+                png.height,
+                8,
+                colorSpace,
+            )
+            if (png.alpha != null) {
+                val mask = PDImageXObject(
+                    document,
+                    ByteArrayInputStream(deflateBytes(png.alpha)),
+                    COSName.FLATE_DECODE,
+                    png.width,
+                    png.height,
+                    8,
+                    PDDeviceGray.INSTANCE,
+                )
+                image.cosObject.setItem(name("SMask"), mask)
+            }
+            image
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // --- Detail links (/Link GoTo action) ─────────────────────────────────
+
+    private fun writeDetailLink(
+        document: PDDocument,
+        geo: PageGeometry,
+        pageIndex: Int,
+        drawing: PlanDrawing,
+        mark: PlanMark,
+        now: String,
+        newName: () -> String,
+        out: MutableList<PDAnnotation>,
+        replyTargets: MutableList<Pair<COSDictionary, PlanMarkStatus>>,
+    ) {
+        val targetDrawingId = mark.targetDrawingId
+        if (targetDrawingId != null && targetDrawingId != drawing.id) return
+        val targetPage = mark.targetPage ?: pageIndex
+        if (targetPage !in 0 until document.numberOfPages) return
+        val center = mark.points.firstOrNull() ?: return
+        val half = maxOf(9f, minOf(mark.width.toFloat().coerceAtLeast(18f), 48f) * 0.5f)
+        val rect = annotRectFromDisplayBox(
+            geo,
+            center.x.toFloat() - half, center.y.toFloat() - half,
+            center.x.toFloat() + half, center.y.toFloat() + half,
+        )
+        val destPageRef = indirectReference(document, document.getPage(targetPage).cosObject) ?: return
+        val dest = COSArray()
+        dest.add(destPageRef)
+        dest.add(COSName.getPDFName("Fit"))
+        val action = COSDictionary().apply {
+            setName(name("Type"), "Action")
+            setName(name("S"), "GoTo")
+            setItem(name("D"), dest)
+        }
+        val d = baseDictionary("Link", mark.text.ifBlank { "Detail link" }, rect, now, newName())
+        d.setItem(name("Border"), floatArray(floatArrayOf(0f, 0f, 0f)))
+        setColor(d, "C", mark.color ?: DEFAULT_STROKE)
+        d.setItem(name("A"), action)
+        val label = normalizeNewlines(mark.text).trim()
+        if (label.isNotEmpty()) d.setString(name("Contents"), label.replace("\n", "\r"))
+        out += PDAnnotationUnknown(d)
+        if (mark.status != PlanMarkStatus.OPEN) replyTargets += d to mark.status
+    }
+
 
     private fun pdfSafeText(text: String): String = buildString(text.length) {
         for (ch in text) {
@@ -2519,7 +3173,7 @@ internal class PdfCanvas {
     fun text(x: Float, y: Float, right: FloatArray, up: FloatArray, value: String, size: Float, r: Float, g: Float, b: Float) {
         val escaped = pdfEscapeLiteral(value)
         sb.append("BT\n")
-        sb.append("/F1 ${fmtNum(size)} Tf\n")
+        sb.append("/Helv ${fmtNum(size)} Tf\n")
         sb.append("${fmtColor(r)} ${fmtColor(g)} ${fmtColor(b)} rg\n")
         sb.append("${num(right[0])} ${num(right[1])} ${num(up[0])} ${num(up[1])} ${num(x)} ${num(y)} Tm\n")
         sb.append("($escaped) Tj\n")
@@ -2548,5 +3202,180 @@ private fun pdfEscapeLiteral(text: String): String = buildString(text.length) {
                 if (code in 32..126) append(ch) else append('?')
             }
         }
+    }
+}
+
+private class JpegImageInfo(val width: Int, val height: Int, val components: Int)
+
+/** Reads SOF dimensions so JPEGs can be embedded as DCTDecode without BitmapFactory. */
+private fun jpegImageInfo(bytes: ByteArray): JpegImageInfo? {
+    if (bytes.size < 4 || bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) return null
+    var pos = 2
+    while (pos + 3 < bytes.size) {
+        while (pos < bytes.size && bytes[pos] != 0xFF.toByte()) pos++
+        while (pos < bytes.size && bytes[pos] == 0xFF.toByte()) pos++
+        if (pos >= bytes.size) break
+        val marker = bytes[pos++].toInt() and 0xFF
+        if (marker == 0xD9) break
+        if (marker == 0x01 || marker in 0xD0..0xD7 || marker == 0x00) continue
+        if (pos + 1 >= bytes.size) return null
+        val length = ((bytes[pos].toInt() and 0xFF) shl 8) or (bytes[pos + 1].toInt() and 0xFF)
+        if (length < 2 || pos.toLong() + length > bytes.size) return null
+        val isSof = (marker in 0xC0..0xC3 || marker in 0xC5..0xC7 ||
+            marker in 0xC9..0xCB || marker in 0xCD..0xCF) && marker != 0xC8
+        if (isSof) {
+            if (length < 8) return null
+            val precision = bytes[pos + 2].toInt() and 0xFF
+            val height = ((bytes[pos + 3].toInt() and 0xFF) shl 8) or (bytes[pos + 4].toInt() and 0xFF)
+            val width = ((bytes[pos + 5].toInt() and 0xFF) shl 8) or (bytes[pos + 6].toInt() and 0xFF)
+            val components = bytes[pos + 7].toInt() and 0xFF
+            if (precision != 8 || width <= 0 || height <= 0 || components <= 0) return null
+            return JpegImageInfo(width, height, components)
+        }
+        pos += length
+    }
+    return null
+}
+
+private class DecodedPng(
+    val width: Int,
+    val height: Int,
+    val gray: Boolean,
+    val pixels: ByteArray,
+    val alpha: ByteArray?,
+)
+
+/** Decodes non-interlaced 8-bit grayscale/RGB/RGBA PNGs (used for embedded PDF images). */
+private fun decodePng(bytes: ByteArray): DecodedPng? {
+    if (bytes.size < 8 ||
+        bytes[0] != 0x89.toByte() || bytes[1] != 0x50.toByte() ||
+        bytes[2] != 0x4E.toByte() || bytes[3] != 0x47.toByte() ||
+        bytes[4] != 0x0D.toByte() || bytes[5] != 0x0A.toByte() ||
+        bytes[6] != 0x1A.toByte() || bytes[7] != 0x0A.toByte()
+    ) return null
+    fun readInt(offset: Int): Int =
+        ((bytes[offset].toInt() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 3].toInt() and 0xFF)
+    var pos = 8
+    var width = 0
+    var height = 0
+    var bitDepth = 0
+    var colorType = -1
+    val idat = ByteArrayOutputStream()
+    while (pos + 12 <= bytes.size) {
+        val length = readInt(pos)
+        if (length < 0 || pos.toLong() + 12L + length > bytes.size) return null
+        val type = String(bytes, pos + 4, 4, Charsets.US_ASCII)
+        val dataStart = pos + 8
+        when (type) {
+            "IHDR" -> {
+                if (length < 13) return null
+                width = readInt(dataStart)
+                height = readInt(dataStart + 4)
+                bitDepth = bytes[dataStart + 8].toInt() and 0xFF
+                colorType = bytes[dataStart + 9].toInt() and 0xFF
+                val compression = bytes[dataStart + 10].toInt() and 0xFF
+                val filterMethod = bytes[dataStart + 11].toInt() and 0xFF
+                val interlace = bytes[dataStart + 12].toInt() and 0xFF
+                if (compression != 0 || filterMethod != 0 || interlace != 0) return null
+            }
+            "IDAT" -> idat.write(bytes, dataStart, length)
+            "IEND" -> break
+        }
+        pos += 12 + length
+    }
+    if (width <= 0 || height <= 0 || bitDepth != 8) return null
+    val channels = when (colorType) {
+        0 -> 1
+        2 -> 3
+        4 -> 2
+        6 -> 4
+        else -> return null
+    }
+    val gray = colorType == 0 || colorType == 4
+    if (width.toLong() * height.toLong() > 16_000_000L) return null
+    val rowBytesLong = width.toLong() * channels
+    val expectedLong = (rowBytesLong + 1L) * height
+    if (rowBytesLong > Int.MAX_VALUE || expectedLong > 80_000_000L) return null
+    val rowBytes = rowBytesLong.toInt()
+    val filtered = ByteArray(expectedLong.toInt())
+    var total = 0
+    val inflated = runCatching {
+        InflaterInputStream(ByteArrayInputStream(idat.toByteArray())).use { input ->
+            while (total < filtered.size) {
+                val read = input.read(filtered, total, filtered.size - total)
+                if (read < 0) break
+                total += read
+            }
+        }
+    }.isSuccess
+    if (!inflated || total != filtered.size) return null
+
+    val raw = ByteArray(rowBytes * height)
+    val previous = ByteArray(rowBytes)
+    val current = ByteArray(rowBytes)
+    for (y in 0 until height) {
+        val rowStart = y * (rowBytes + 1)
+        val filterType = filtered[rowStart].toInt() and 0xFF
+        for (i in 0 until rowBytes) {
+            val value = filtered[rowStart + 1 + i].toInt() and 0xFF
+            val left = if (i >= channels) current[i - channels].toInt() and 0xFF else 0
+            val up = previous[i].toInt() and 0xFF
+            val upLeft = if (i >= channels) previous[i - channels].toInt() and 0xFF else 0
+            val unfiltered = when (filterType) {
+                0 -> value
+                1 -> (value + left) and 0xFF
+                2 -> (value + up) and 0xFF
+                3 -> (value + ((left + up) ushr 1)) and 0xFF
+                4 -> (value + paethPredictor(left, up, upLeft)) and 0xFF
+                else -> return null
+            }
+            current[i] = unfiltered.toByte()
+        }
+        System.arraycopy(current, 0, raw, y * rowBytes, rowBytes)
+        System.arraycopy(current, 0, previous, 0, rowBytes)
+    }
+    if (colorType == 0 || colorType == 2) return DecodedPng(width, height, gray, raw, null)
+    val baseChannels = if (gray) 1 else 3
+    val pixels = ByteArray(width * height * baseChannels)
+    val alpha = ByteArray(width * height)
+    val pixelCount = width * height
+    var pixelDst = 0
+    for (pixel in 0 until pixelCount) {
+        val src = pixel * channels
+        for (c in 0 until baseChannels) pixels[pixelDst++] = raw[src + c]
+        alpha[pixel] = raw[src + baseChannels]
+    }
+    return DecodedPng(width, height, gray, pixels, alpha)
+}
+
+private fun paethPredictor(a: Int, b: Int, c: Int): Int {
+    val p = a + b - c
+    val pa = abs(p - a)
+    val pb = abs(p - b)
+    val pc = abs(p - c)
+    return when {
+        pa <= pb && pa <= pc -> a
+        pb <= pc -> b
+        else -> c
+    }
+}
+
+private fun deflateBytes(data: ByteArray): ByteArray {
+    val deflater = Deflater(Deflater.DEFAULT_COMPRESSION)
+    try {
+        deflater.setInput(data)
+        deflater.finish()
+        val out = ByteArrayOutputStream(data.size / 4 + 64)
+        val buffer = ByteArray(16 * 1024)
+        while (!deflater.finished()) {
+            val count = deflater.deflate(buffer)
+            if (count > 0) out.write(buffer, 0, count)
+        }
+        return out.toByteArray()
+    } finally {
+        deflater.end()
     }
 }

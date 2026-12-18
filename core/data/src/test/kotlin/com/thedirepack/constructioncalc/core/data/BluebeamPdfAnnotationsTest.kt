@@ -28,8 +28,15 @@ import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceGray
+import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationUnknown
+import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.util.Base64
+import java.util.zip.Deflater
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -48,6 +55,29 @@ class BluebeamPdfAnnotationsTest {
 
     private fun sha256(file: File): String =
         MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun floatArray(vararg values: Float): COSArray =
+        COSArray().apply { values.forEach { add(COSFloat(it)) } }
+
+    private fun deflate(bytes: ByteArray): ByteArray {
+        val deflater = Deflater()
+        val out = ByteArrayOutputStream()
+        try {
+            deflater.setInput(bytes)
+            deflater.finish()
+            val buffer = ByteArray(1024)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buffer)
+                if (n > 0) out.write(buffer, 0, n)
+            }
+        } finally {
+            deflater.end()
+        }
+        return out.toByteArray()
+    }
 
     private fun createSourcePdf(
         name: String,
@@ -92,7 +122,12 @@ class BluebeamPdfAnnotationsTest {
         status = status,
     )
 
-    private fun export(drawing: PlanDrawing, source: File, pageIndex: Int? = null): File {
+    private fun export(
+        drawing: PlanDrawing,
+        source: File,
+        pageIndex: Int? = null,
+        loadPhoto: ((String) -> ByteArray?)? = null,
+    ): File {
         val out = ByteArrayOutputStream()
         PlanExports.writeBluebeamPdf(
             source = source,
@@ -101,6 +136,7 @@ class BluebeamPdfAnnotationsTest {
             formatLength = { q -> String.format(java.util.Locale.US, "%.2f in", q.value.toDouble()) },
             cacheDir = temp.root,
             pageIndex = pageIndex,
+            loadPhoto = loadPhoto,
         )
         val exported = temp.newFile("exported-${java.util.UUID.randomUUID()}-${source.name}")
         exported.writeBytes(out.toByteArray())
@@ -1364,5 +1400,298 @@ class BluebeamPdfAnnotationsTest {
             val expectedAreaSqFt = (0.5 * (dispW * 0.2 * scaleInPerPt) * (dispH * 0.2 * scaleInPerPt)) / 144.0
             assertEquals("rot=$rotation polygon area", expectedAreaSqFt, areaDim.measured!!, 1e-3)
         }
+    }
+
+    @Test
+    fun `writer embeds standard fields appearance resources and page references`() {
+        val pdf = createSourcePdf("standard-fields.pdf")
+        val drawing = PlanDrawing(
+            name = "Standard.pdf",
+            sha256 = "1".repeat(64),
+            marks = listOf(
+                PlanMark(
+                    page = 0, kind = Kind.CALLOUT,
+                    points = listOf(PlanPoint(90.0, 320.0), PlanPoint(200.0, 380.0)),
+                    text = "Panel note", width = 12.0, color = 0xFFFF0000,
+                ),
+                PlanMark(
+                    page = 0, kind = Kind.TEXT,
+                    points = listOf(PlanPoint(420.0, 120.0)),
+                    text = "Verify torque", width = 14.0, color = 0xFF0000FF,
+                ),
+                PlanMark(
+                    page = 0, kind = Kind.CLOUD_CALLOUT,
+                    points = listOf(PlanPoint(300.0, 200.0), PlanPoint(450.0, 280.0)),
+                    text = "Rev 2", width = 12.0, color = 0xFFCC3300,
+                ),
+                PlanMark(
+                    page = 0, kind = Kind.DIMENSION,
+                    points = listOf(PlanPoint(100.0, 500.0), PlanPoint(400.0, 500.0)),
+                    text = "25'-0\"", color = 0xFF08765D,
+                ),
+            ),
+        )
+        val exported = export(drawing, pdf)
+        PDDocument.load(exported).use { doc ->
+            val page = doc.getPage(0)
+            val n = { key: String -> COSName.getPDFName(key) }
+            val annots = page.annotations.map { it.cosObject }
+            assertTrue("export should create annotation objects", annots.isNotEmpty())
+            for (dict in annots) {
+                val pageRef = resolveDict(dict.getDictionaryObject(n("P")))
+                assertNotNull("/P should be serialized on every annotation", pageRef)
+                assertTrue("/P must point at the owning page", pageRef === page.cosObject)
+            }
+
+            val callout = annots.single { it.getNameAsString(n("IT")) == "FreeTextCallout" }
+            val calloutDs = callout.getString(n("DS"))!!
+            assertTrue(calloutDs.startsWith("font: Helvetica 12pt; text-align:left; margin:0pt; line-height:13.8pt;"))
+            assertTrue(calloutDs.endsWith("color:#FF0000"))
+            assertTrue(callout.getString(n("RC"))!!.contains("<p>Panel note</p>"))
+            assertTrue(callout.getString(n("DA"))!!.contains("/Helv 12 Tf"))
+            assertEquals(4, callout.getCOSArray(n("RD"))!!.size())
+
+            val textBox = annots.single { it.getNameAsString(n("Subj")) == "Text Box" }
+            assertTrue(textBox.getString(n("DS"))!!.contains("font: Helvetica 14pt; text-align:left; margin:0pt;"))
+            assertTrue(textBox.getString(n("DS"))!!.endsWith("color:#0000FF"))
+            assertTrue(textBox.getString(n("RC"))!!.contains("Verify torque"))
+
+            val cloud = annots.single { it.getNameAsString(n("Subj")) == "Cloud+" }
+            assertTrue(cloud.getString(n("DS"))!!.contains("text-align:center"))
+            assertTrue(cloud.getString(n("DA"))!!.contains("/Helv 12 Tf"))
+            assertTrue(cloud.getString(n("RC"))!!.contains("Rev 2"))
+
+            val dimension = annots.single { it.getNameAsString(n("IT")) == "LineDimension" }
+            assertTrue(dimension.getString(n("DS"))!!.contains("color:#08765D"))
+            assertTrue(dimension.getString(n("RC"))!!.contains("25"))
+            assertEquals(12, (dimension.getDictionaryObject(n("PitchRun")) as COSNumber).intValue())
+            assertEquals(0, (dimension.getDictionaryObject(n("SlopeType")) as COSNumber).intValue())
+            assertNotNull(dimension.getDictionaryObject(n("Label")))
+            assertNotNull(dimension.getCOSArray(n("IC")))
+            assertTrue(dimension.getString(n("Contents"))!!.contains("25"))
+
+            for (dict in listOf(callout, textBox, cloud)) {
+                val ap = resolveDict(dict.getDictionaryObject(n("AP")))!!
+                val form = resolveDict(ap.getDictionaryObject(n("N")))!!
+                val resources = resolveDict(form.getDictionaryObject(n("Resources")))!!
+                val procSet = resources.getCOSArray(n("ProcSet"))
+                assertNotNull(procSet)
+                val procNames = (0 until procSet!!.size()).map { (procSet.getObject(it) as COSName).name }
+                assertTrue(procNames.contains("PDF"))
+                assertTrue(procNames.contains("Text"))
+                val fonts = resolveDict(resources.getDictionaryObject(n("Font")))!!
+                val helv = resolveDict(fonts.getDictionaryObject("Helv"))!!
+                assertEquals("Font", helv.getNameAsString(n("Type")))
+                assertEquals("WinAnsiEncoding", helv.getNameAsString(n("Encoding")))
+                val content = (form as COSStream).createInputStream().use { it.readBytes().toString(Charsets.US_ASCII) }
+                assertTrue(content.contains("/Helv 12 Tf") || content.contains("/Helv 14 Tf"))
+            }
+        }
+    }
+
+    @Test
+    fun `embedded jpeg photo stamp round trips through writer and reader`() {
+        val jpeg = Base64.getDecoder().decode(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAAIAAwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyyiiivzo/ss//2Q==",
+        )
+        val hash = sha256(jpeg)
+        val pdf = createSourcePdf("photo.pdf")
+        val drawing = PlanDrawing(
+            name = "Photo.pdf",
+            sha256 = "2".repeat(64),
+            marks = listOf(
+                PlanMark(
+                    page = 0, kind = Kind.PHOTO,
+                    points = listOf(PlanPoint(300.0, 240.0)),
+                    text = "Panel photo", width = 24.0, color = 0xFFFF0000,
+                    photoSha256 = hash,
+                ),
+            ),
+        )
+        val exported = export(drawing, pdf, loadPhoto = { sha -> if (sha == hash) jpeg else null })
+        PDDocument.load(exported).use { doc ->
+            val n = { key: String -> COSName.getPDFName(key) }
+            val annot = doc.getPage(0).annotations.single().cosObject
+            assertEquals("Square", annot.getNameAsString(COSName.SUBTYPE))
+            assertEquals("SquareImage", annot.getNameAsString(n("IT")))
+            assertEquals("Image", annot.getNameAsString(n("Subj")))
+            assertEquals(4, (annot.getDictionaryObject(n("F")) as COSNumber).intValue())
+            val image = resolveDict(annot.getDictionaryObject(n("Image"))) as COSStream
+            assertEquals("DCTDecode", image.getNameAsString(COSName.FILTER))
+            assertEquals(12, (image.getDictionaryObject(COSName.WIDTH) as COSNumber).intValue())
+            assertEquals(8, (image.getDictionaryObject(COSName.HEIGHT) as COSNumber).intValue())
+            assertArrayEquals(jpeg, image.createRawInputStream().use { it.readBytes() })
+
+            val ap = resolveDict(annot.getDictionaryObject(n("AP")))!!
+            val form = resolveDict(ap.getDictionaryObject(COSName.N)) as COSStream
+            val content = form.createInputStream().use { it.readBytes().toString(Charsets.US_ASCII) }
+            assertTrue(content.contains("/Image Do"))
+            val resources = resolveDict(form.getDictionaryObject(n("Resources")))!!
+            val xObjects = resolveDict(resources.getDictionaryObject(n("XObject")))!!
+            assertNotNull(xObjects.getDictionaryObject("Image"))
+            val rect = (annot.getDictionaryObject(n("Rect")) as COSArray).toFloatArray()
+            assertEquals(12f / 8f, (rect[2] - rect[0]) / (rect[3] - rect[1]), 0.05f)
+            assertTrue(annot.getString(n("Contents"))!!.contains("Panel photo"))
+            assertTrue(annot.getString(n("DS"))!!.contains("color:#FF0000"))
+        }
+        val result = BluebeamPdfReader.read(exported)
+        assertTrue("unexpected warnings: ${result.warnings}", result.warnings.isEmpty())
+        val mark = result.marks.single()
+        assertEquals(Kind.PHOTO, mark.kind)
+        assertEquals("Panel photo", mark.text)
+        assertEquals(hash, mark.photoSha256)
+        assertEquals(300.0, mark.points.single().x, 1.0)
+        assertEquals(240.0, mark.points.single().y, 1.0)
+        assertEquals(0xFFFF0000, mark.color)
+        val photo = result.photos.single()
+        assertEquals(hash, photo.sha256)
+        assertArrayEquals(jpeg, photo.data)
+    }
+
+    @Test
+    fun `flate images with soft masks import as png and survive a write read cycle`() {
+        val file = temp.newFile("flate-photo.pdf")
+        PDDocument().use { doc ->
+            val page = PDPage(PDRectangle(0f, 0f, 400f, 300f))
+            doc.addPage(page)
+            val rgbRaw = byteArrayOf(255.toByte(), 0, 0, 0, 255.toByte(), 0)
+            val image = PDImageXObject(
+                doc,
+                ByteArrayInputStream(deflate(rgbRaw)),
+                COSName.FLATE_DECODE,
+                2, 1, 8, PDDeviceRGB.INSTANCE,
+            )
+            val mask = PDImageXObject(
+                doc,
+                ByteArrayInputStream(deflate(byteArrayOf(255.toByte(), 64))),
+                COSName.FLATE_DECODE,
+                2, 1, 8, PDDeviceGray.INSTANCE,
+            )
+            image.cosObject.setItem(COSName.getPDFName("SMask"), mask)
+            val annot = COSDictionary().apply {
+                setName(COSName.TYPE, "Annot")
+                setName(COSName.SUBTYPE, "Square")
+                setName(COSName.getPDFName("IT"), "SquareImage")
+                setItem(COSName.RECT, floatArray(100f, 100f, 180f, 140f))
+                setString(COSName.getPDFName("Contents"), "Flate photo")
+                setInt(COSName.getPDFName("F"), 4)
+                setItem(COSName.getPDFName("Image"), image)
+            }
+            page.annotations = listOf(PDAnnotationUnknown(annot))
+            doc.save(file)
+        }
+        val imported = BluebeamPdfReader.read(file)
+        val mark = imported.marks.single()
+        assertEquals(Kind.PHOTO, mark.kind)
+        val payload = imported.photos.single()
+        assertEquals(sha256(payload.data), mark.photoSha256)
+        assertArrayEquals(
+            byteArrayOf(0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte()),
+            payload.data.copyOfRange(0, 4),
+        )
+
+        val source = createSourcePdf("flate-target.pdf")
+        val drawing = PlanDrawing(
+            name = "Flate.pdf",
+            sha256 = "3".repeat(64),
+            marks = listOf(mark),
+        )
+        val exported = export(drawing, source, loadPhoto = { sha -> if (sha == payload.sha256) payload.data else null })
+        PDDocument.load(exported).use { doc ->
+            val n = { key: String -> COSName.getPDFName(key) }
+            val annot = doc.getPage(0).annotations.single().cosObject
+            val image = resolveDict(annot.getDictionaryObject(n("Image"))) as COSStream
+            assertEquals("FlateDecode", image.getNameAsString(COSName.FILTER))
+            assertNotNull(resolveDict(image.getDictionaryObject(n("SMask"))))
+        }
+        val roundTripped = BluebeamPdfReader.read(exported)
+        assertTrue("unexpected warnings: ${roundTripped.warnings}", roundTripped.warnings.isEmpty())
+        val roundMark = roundTripped.marks.single()
+        assertEquals(Kind.PHOTO, roundMark.kind)
+        assertEquals("Flate photo", roundMark.text)
+        val roundPayload = roundTripped.photos.single()
+        assertEquals(payload.sha256, roundMark.photoSha256)
+        assertArrayEquals(payload.data, roundPayload.data)
+    }
+
+    @Test
+    fun `standard highlight and link annotations import and detail links export as GoTo links`() {
+        val file = temp.newFile("standard-subtypes.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle(0f, 0f, 400f, 300f)))
+            doc.addPage(PDPage(PDRectangle(0f, 0f, 400f, 300f)))
+            doc.save(file)
+        }
+        PDDocument.load(file).use { doc ->
+            val p1 = doc.getPage(0)
+            val p2 = doc.getPage(1)
+            val highlight = COSDictionary().apply {
+                setName(COSName.TYPE, "Annot")
+                setName(COSName.SUBTYPE, "Highlight")
+                setItem(COSName.RECT, floatArray(50f, 180f, 150f, 200f))
+                setItem(COSName.getPDFName("QuadPoints"), floatArray(50f, 200f, 150f, 200f, 50f, 180f, 150f, 180f))
+                setItem(COSName.getPDFName("C"), floatArray(1f, 1f, 0f))
+                setFloat(COSName.getPDFName("CA"), 0.5f)
+                setString(COSName.getPDFName("Contents"), "Highlight note")
+            }
+            val p2Key = doc.document.getKey(p2.cosObject)!!
+            val p2Ref = doc.document.getObjectFromPool(p2Key)
+            val link = COSDictionary().apply {
+                setName(COSName.TYPE, "Annot")
+                setName(COSName.SUBTYPE, "Link")
+                setItem(COSName.RECT, floatArray(200f, 100f, 260f, 130f))
+                setString(COSName.getPDFName("Contents"), "Go to sheet 2")
+                setItem(COSName.getPDFName("A"), COSDictionary().apply {
+                    setName(COSName.getPDFName("S"), "GoTo")
+                    setItem(COSName.getPDFName("D"), COSArray().apply {
+                        add(p2Ref)
+                        add(COSName.getPDFName("Fit"))
+                    })
+                })
+            }
+            p1.annotations = listOf(PDAnnotationUnknown(highlight), PDAnnotationUnknown(link))
+            doc.save(file)
+        }
+        val result = BluebeamPdfReader.read(file)
+        val highlight = result.highlights.single()
+        assertEquals("Highlight note", highlight.text)
+        assertEquals(50.0, highlight.points.first().x, 0.1)
+        assertEquals(110.0, highlight.points.first().y, 0.1)
+        assertEquals(150.0, highlight.points.last().x, 0.1)
+        assertEquals(20.0, highlight.width, 0.1)
+        assertEquals(0.5f, highlight.opacity, 0.001f)
+        assertEquals(0xFFFFFF00, highlight.color)
+        val linkMark = result.marks.single { it.kind == Kind.DETAIL_LINK }
+        assertEquals(1, linkMark.targetPage)
+        assertEquals("Go to sheet 2", linkMark.text)
+
+        val source = createSourcePdf("link-export.pdf", pageCount = 2)
+        val drawing = PlanDrawing(
+            name = "Links.pdf",
+            sha256 = "4".repeat(64),
+            marks = listOf(
+                PlanMark(
+                    page = 0, kind = Kind.DETAIL_LINK,
+                    points = listOf(PlanPoint(120.0, 120.0)),
+                    text = "Detail sheet", width = 24.0, targetPage = 1,
+                ),
+            ),
+        )
+        val exported = export(drawing, source)
+        PDDocument.load(exported).use { doc ->
+            val n = { key: String -> COSName.getPDFName(key) }
+            val annot = doc.getPage(0).annotations.single().cosObject
+            assertEquals("Link", annot.getNameAsString(COSName.SUBTYPE))
+            val action = resolveDict(annot.getDictionaryObject(n("A")))!!
+            assertEquals("GoTo", action.getNameAsString(n("S")))
+            val dest = action.getDictionaryObject(n("D")) as COSArray
+            val destPage = resolveDict(dest.getObject(0))
+            assertTrue(destPage === doc.getPage(1).cosObject)
+            assertNotNull(resolveDict(annot.getDictionaryObject(n("P"))))
+        }
+        val roundTripped = BluebeamPdfReader.read(exported)
+        val roundLink = roundTripped.marks.single { it.kind == Kind.DETAIL_LINK }
+        assertEquals(1, roundLink.targetPage)
+        assertEquals("Detail sheet", roundLink.text)
     }
 }

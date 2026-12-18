@@ -142,12 +142,19 @@ object PlanExports {
         cacheDir: File = File(System.getProperty("java.io.tmpdir") ?: "."),
         initPdfBox: () -> Unit = {},
         pageIndex: Int? = null,
+        loadPhoto: ((String) -> ByteArray?)? = null,
     ) {
         validateSourcePdf(source)
         initPdfBox()
         PDDocument.load(source, pdfBoxMemory(cacheDir, source.length())).use { original ->
             original.isAllSecurityToBeRemoved = true
-            BluebeamPdfWriter.annotate(original, drawing, formatLength, pageIndex = pageIndex)
+            BluebeamPdfWriter.annotate(
+                original,
+                drawing,
+                formatLength,
+                pageIndex = pageIndex,
+                loadPhoto = loadPhoto,
+            )
             if (pageIndex != null) {
                 for (i in original.numberOfPages - 1 downTo 0) {
                     if (i != pageIndex) original.removePage(i)

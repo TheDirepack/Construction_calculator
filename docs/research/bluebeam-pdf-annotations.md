@@ -289,6 +289,7 @@ Key fields:
   `/Subtype /FreeText`, no `/IT`, `/Subj (Text Box)`, `/Contents`, `/RC`, `/DA`, `/DS`.
 - **Embedded Image Markup** (Page 17 `#0`, Object 931):
   `/Subtype /Square`, `/IT /SquareImage`, `/Subj (Image)`, `/Image <indirect ref to Image XObject>` (here `526×93` RGB `FlateDecode` with alpha `/SMask`), plus `/AP /N` drawing the XObject across `/Rect` via `w 0 0 h x y cm /Image Do`.
+- **Other ISO 32000 annotation inputs:** `/Highlight`, `/Underline`, `/StrikeOut`, and `/Squiggly` carry their geometry in `/QuadPoints`; `/Stamp` can carry the same image XObject pattern as `/SquareImage`; internal `/Link` annotations use `/A << /S /GoTo /D [<page ref> /Fit] >>` (or an equivalent `/Dest` array).
 
 ---
 
@@ -332,7 +333,8 @@ To read Bluebeam and ISO 32000 markup/takeoff data reliably on every page:
 6. **Extract Callouts, Clouds, Text Boxes, Rectangles, and Images**
    - Read `/Contents` (normalizing `\r` → `\n`); fall back to stripping XML tags from `/RC` if `/Contents` is empty.
    - For `/FreeTextCallout`, extract leader points from `/CL` (anchor = last pair, tip = first pair).
-   - For `/SquareImage`, extract the `/Image` XObject (falling back to `/AP /N /Resources /XObject`).
+   - For `/SquareImage` and image-bearing `/Stamp`, resolve `/Image` first, then `/AP /N /Resources /XObject`. Preserve `DCTDecode` JPEG bytes verbatim; decode 8-bit `FlateDecode` DeviceGray/RGB/CMYK images (including an optional `/SMask`) into a PNG. Import those bytes into `PlanPhotos` by SHA-256 and create a `PHOTO` pin at the annotation's displayed `/Rect` center, preserving caption, color, and review status.
+   - For `/Highlight`, `/Underline`, `/StrikeOut`, and `/Squiggly`, convert each 8-number `/QuadPoints` quadrilateral to a displayed-space stroke/highlight; for `/Link`, resolve a same-document `/GoTo` destination to a `DETAIL_LINK` target page.
 
 7. **Coordinate Normalization**
    - All PDF annotation coordinates (`/Rect`, `/Vertices`, `/L`, `/CL`) are in **unrotated PDF user space** (origin bottom-left, +Y up, in points).
@@ -386,6 +388,8 @@ When Construction Calc exports annotated PDFs (e.g., via `PdfBox-Android` on And
    cos.setInt(COSName.getPDFName("MeasurementTypes"), 128)
    cos.setInt(COSName.getPDFName("Version"), 1)
    ```
+6. **Populate the standard interchange fields too:** every new annotation gets an indirect `/P` reference to its owning page. Text-bearing annotations get `/Contents`, `/DA`, `/DS` (the Bluebeam CSS-like default style), and `/RC`; appearance resources use `/Font << /Helv ... /Encoding /WinAnsiEncoding >>` and `/ProcSet [/PDF /Text]` so `/DA` and the appearance stream use the same font resource name.
+7. **Embed photos and links as standard PDF objects:** a `PHOTO` pin becomes `/Square` + `/IT /SquareImage` with an `/Image` XObject and an `/AP /N` stream that executes `/Image Do`. JPEG bytes are embedded directly as `/DCTDecode`; stored PNGs are decoded and written as `/FlateDecode` RGB/gray plus `/SMask` when alpha is present. Captions remain in `/Contents`, `/DS`, and `/RC`. Same-document detail links become `/Link` annotations with `/Border [0 0 0]` and `/A << /S /GoTo /D [<target page> /Fit] >>`.
 
 ### 5.2 Emitting a Count Group
 
@@ -423,8 +427,8 @@ For a takeoff group with label `L`, color `(r, g, b)`, and `N` pin positions `p_
 
 ### 5.4 Interoperability Boundary with Construction Calc's Native Model
 
-- **What round-trips natively in PDF annotations:** Counts (groups, pin coordinates, labels, colors, `Marked`/review states), calibrated lengths/polylines/areas (`/Measure` + `/VP`), callouts, text boxes, rectangles, clouds, and sheet labels/outlines.
-- **What stays in Construction Calc JSON / Project ZIP:** Conduit bend geometry, elevations/risers, pull-point topology, circuit assignments, wire sizing, and project revision history (see [PDF editor workflows](pdf-editor-workflows.md)). Keep stable `/NM` IDs on exported annotations so re-importing an annotated PDF can match markups back to existing project items.
+- **What round-trips natively in PDF annotations:** Counts (groups, pin coordinates, labels, colors, all four review states), calibrated lengths/polylines/areas (`/Measure` + `/VP`), callouts, text boxes, rectangles, clouds, ink/highlights/lines/arrows, embedded image pins and captions, and same-document detail links. Standard `/Highlight`, `/Underline`, `/StrikeOut`, `/Squiggly`, and image `/Stamp` annotations are also imported.
+- **What stays in Construction Calc JSON / Project ZIP:** Conduit bend geometry, elevations/risers, pull-point topology, circuit assignments, wire sizing, and project revision history (see [PDF editor workflows](pdf-editor-workflows.md)). Keep stable `/NM` IDs on exported annotations so re-importing an annotated PDF can match markups back to existing project items. Named destinations, external URI links, `/Circle`/`/Popup`, and uncommon image encodings remain outside the current import bridge and are skipped without aborting the rest of the import.
 
 ---
 

@@ -96,6 +96,7 @@ import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.PlanExportCrop
 import com.thedirepack.constructioncalc.core.data.PlanExports
 import com.thedirepack.constructioncalc.core.data.PlanFiles
+import com.thedirepack.constructioncalc.core.data.PlanPhotos
 import com.thedirepack.constructioncalc.core.data.PlanSheetExportMode
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
 import com.thedirepack.constructioncalc.core.math.Rational
@@ -1038,6 +1039,7 @@ internal fun DrawingEditor(
                             cacheDir = context.cacheDir,
                             initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
                             pageIndex = pageIndex,
+                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
                         )
                         stream.flush()
                         runCatching { stream.fd.sync() }
@@ -1085,6 +1087,7 @@ internal fun DrawingEditor(
                             cacheDir = context.cacheDir,
                             initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
                             pageIndex = pageIndex,
+                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
                         )
                     }
                 }
@@ -1117,6 +1120,12 @@ internal fun DrawingEditor(
                     host.showMessage("No Bluebeam markups were found in this PDF.")
                     return@launch
                 }
+                if (result.photos.isNotEmpty()) {
+                    val photos = PlanPhotos(context)
+                    withContext(Dispatchers.IO) {
+                        result.photos.forEach { photo -> photos.importBytes(photo.data, expectedHash = photo.sha256) }
+                    }
+                }
                 editDrawing { d ->
                     val known = d.customSymbols.mapTo(HashSet()) { it.id }
                     d.copy(
@@ -1134,6 +1143,7 @@ internal fun DrawingEditor(
                 if (result.clouds.isNotEmpty()) counts += "${result.clouds.size} cloud(s)"
                 if (result.textBoxes.isNotEmpty()) counts += "${result.textBoxes.size} text box(es)"
                 if (result.rectangles.isNotEmpty()) counts += "${result.rectangles.size} rectangle(s)"
+                if (result.photos.isNotEmpty()) counts += "${result.photos.size} embedded photo(s)"
                 val summary = counts.joinToString(", ")
                 val warningSuffix = if (result.warnings.isEmpty()) "" else " (${result.warnings.size} warning(s) logged)"
                 host.showMessage("Imported ${result.marks.size} markups ($summary)$warningSuffix.")
