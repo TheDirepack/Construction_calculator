@@ -106,8 +106,14 @@ object EquipmentGroundingConductor {
 
     /**
      * 250.122(B): when ungrounded conductors are made larger than the minimum (e.g. for voltage
-     * drop), the EGC is increased in proportion to their circular-mil area. Never smaller than
-     * the table size, never larger than the ungrounded conductor.
+     * drop), the EGC is the first size whose circular-mil area meets the proportional area, and is
+     * never larger than the ungrounded conductor.
+     *
+     * With a real [minimumUngrounded] — the size the OCPD already requires — the proportional area
+     * is at least the table row, so the result is never below it. That bound comes from the inputs,
+     * not from this function: if the proportional area exceeds every conductor size, the verified
+     * kernel returns the ungrounded conductor, which can be smaller than the table row. The test
+     * that pins that fallback says so explicitly, so it is not read as a defect later.
      */
     fun sizeWithUpsize(
         ocpdAmps: Int,
