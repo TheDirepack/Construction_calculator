@@ -112,7 +112,7 @@ object DrawingsTool : ToolModule {
             }
 
             override fun clear() {
-                symbols.clearAll()
+                symbols.clear()
                 feedback.clear()
             }
         }

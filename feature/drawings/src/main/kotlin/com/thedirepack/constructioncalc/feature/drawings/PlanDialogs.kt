@@ -40,7 +40,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.text.TextRange
@@ -339,7 +338,6 @@ internal fun CalibrationDialog(
     onDrawScaleZone: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
-    val locale = LocalConfiguration.current.locales[0]
     val settings = rememberAppSettings()
     val locale = LocalLocale.current.platformLocale
     val summary = remember(calibration, page) { CalibrationDiagnostics.evaluate(calibration, page) }
@@ -650,7 +648,6 @@ internal fun StagedCalibrationListDialog(
     onSubmit: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val locale = LocalConfiguration.current.locales[0]
     val settings = rememberAppSettings()
     val locale = LocalLocale.current.platformLocale
     val docSummary = remember(previewDrawing.calibration, page) {
@@ -794,7 +791,6 @@ internal fun PageItemsDialog(
     onMarkDelete: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val locale = LocalConfiguration.current.locales[0]
     val settings = rememberAppSettings()
     val locale = LocalLocale.current.platformLocale
     val canEditScale = editable && !scaleLocked
