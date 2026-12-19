@@ -136,6 +136,42 @@ def _pypdf_reader(blob: bytes, workdir: Path):
         return pypdf.PdfReader(str(path), strict=False)
 
 
+# --- pikepdf fallback ---------------------------------------------------------
+# usmodernist-style files open fine in some readers and fail in others; qpdf's
+# recovery mode handles a subset of those.
+
+def _pikepdf_doc(blob: bytes, workdir: Path):
+    import pikepdf
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        path = Path(tmp) / "source.pdf"
+        path.write_bytes(blob)
+        return pikepdf.open(str(path), attempt_recovery=True)
+
+
+def measure_pages_pikepdf(doc, workdir: Path) -> list[int]:
+    import pikepdf
+    sizes = []
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        probe = Path(tmp) / "probe.pdf"
+        for index in range(len(doc.pages)):
+            dst = pikepdf.new()
+            dst.pages.append(doc.pages[index])
+            dst.save(str(probe))
+            sizes.append(probe.stat().st_size)
+    return sizes
+
+
+def write_chunk_pikepdf(doc, first: int, last: int, workdir: Path) -> bytes:
+    import pikepdf
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        path = Path(tmp) / "chunk.pdf"
+        dst = pikepdf.new()
+        for index in range(first, last + 1):
+            dst.pages.append(doc.pages[index])
+        dst.save(str(path))
+        return path.read_bytes()
+
+
 def measure_pages_pypdf(reader, workdir: Path) -> list[int]:
     import pypdf
     sizes = []
@@ -167,35 +203,55 @@ def split_source(remote: str, out_remote: str, src: dict, target: int,
     data = rclone_cat(f"{remote}/{src['path']}")
     if hashlib.md5(data).hexdigest() != src["md5"]:
         raise ValueError(f"corrupt download: {src['path']}")
-    source = pymupdf.open(stream=data, filetype="pdf")
     stem = src["name"][:-4]
-    reader = None
-    use_pypdf = bool(os.environ.get("SPLIT_FORCE_PYPDF"))     # test hook
-    try:
-        if not use_pypdf:
+    backend = "mupdf"
+    if not os.environ.get("SPLIT_FORCE_PYPDF"):
+        source = pymupdf.open(stream=data, filetype="pdf")
+        try:
             page_sizes = measure_pages(source, workdir)
-        else:
-            raise RuntimeError("forced pypdf backend")
-    except Exception:
-        # MuPDF cannot copy pages from this source; redo it with pypdf.
-        use_pypdf = True
-        source.close()
+        except Exception:
+            backend = "pypdf"
+            source.close()
+            source = None
+            print("  mupdf cannot copy pages; falling back to pypdf", file=sys.stderr)
+    else:
         source = None
-        print("  mupdf cannot copy pages; falling back to pypdf", file=sys.stderr)
-        reader = _pypdf_reader(data, workdir)
-        page_sizes = measure_pages_pypdf(reader, workdir)
+        backend = "pypdf"
+    if backend != "mupdf":
+        try:
+            reader = _pypdf_reader(data, workdir)
+            page_sizes = measure_pages_pypdf(reader, workdir)
+        except Exception as exc:
+            print(f"  pypdf cannot copy pages either ({exc}); trying pikepdf", file=sys.stderr)
+            backend = "pikepdf"
+            reader = _pikepdf_doc(data, workdir)
+            page_sizes = measure_pages_pikepdf(reader, workdir)
     entries = []
     sent_md5: dict[str, str] = {}
     for number, (first, last) in enumerate(chunk_plan(page_sizes, target), start=1):
-        blob = backend = None
-        if not use_pypdf:
+        blob = None
+        if backend == "mupdf":
             try:
-                blob, backend = write_chunk(source, first, last, workdir), "mupdf"
+                blob = write_chunk(source, first, last, workdir)
             except Exception:
-                if reader is None:
-                    reader = _pypdf_reader(data, workdir)
-        if blob is None:
-            blob, backend = write_chunk_pypdf(reader, first, last, workdir), "pypdf"
+                backend = "pypdf"
+                reader = None
+                if source is not None:
+                    source.close()
+                    source = None
+        if backend == "pypdf":
+            if reader is None:
+                reader = _pypdf_reader(data, workdir)
+            try:
+                blob = write_chunk_pypdf(reader, first, last, workdir)
+            except Exception:
+                backend = "pikepdf"
+                reader = _pikepdf_doc(data, workdir)
+                blob = write_chunk_pikepdf(reader, first, last, workdir)
+        elif backend == "pikepdf":
+            if reader is None:
+                reader = _pikepdf_doc(data, workdir)
+            blob = write_chunk_pikepdf(reader, first, last, workdir)
         name = CHUNK_FMT.format(stem=stem, index=number, first=first + 1, last=last + 1)
         rclone_rcat(f"{out_remote}/{name}", blob)
         sent_md5[name] = hashlib.md5(blob).hexdigest()
@@ -210,10 +266,10 @@ def split_source(remote: str, out_remote: str, src: dict, target: int,
             "recompressed_pages": [],
             "electrical_only_filter": False,
             **({"single_page_over_target": True} if oversized else {}),
-            **({"backend": backend} if backend == "pypdf" else {}),
+            **({"backend": backend} if backend != "mupdf" else {}),
         })
         print(f"  {name}: pages {first + 1}-{last + 1}, {len(blob) / MIB:.1f} MiB"
-              f"{' (pypdf)' if backend == 'pypdf' else ''}", file=sys.stderr)
+              f"{' (' + backend + ')' if backend != 'mupdf' else ''}", file=sys.stderr)
     if source is not None:
         source.close()
     return entries, sent_md5
