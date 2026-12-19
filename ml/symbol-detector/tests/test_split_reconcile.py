@@ -34,6 +34,15 @@ def run(script: Path, *args: str) -> dict:
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
+def run_env(script: Path, env_extra: dict, *args: str) -> dict:
+    import os
+    env = {**os.environ, **env_extra}
+    out = subprocess.run([sys.executable, str(script), *args],
+                         capture_output=True, text=True, env=env)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
 def test_split_and_reconcile(tmp_path: Path) -> None:
     src = tmp_path / "src"
     out = tmp_path / "chunks"
@@ -90,3 +99,23 @@ def test_split_and_reconcile(tmp_path: Path) -> None:
     assert merged["devices"][0]["from_chunk"].startswith("sample__part")
     box = next(d for d in merged["devices"] if d["pdf_page"] == original[1])
     assert box["box_px_tl"] == [100.0, 100.0, 140.0, 120.0]   # 1:1 geometry
+
+
+def test_pypdf_backend(tmp_path: Path) -> None:
+    src = tmp_path / "src2"
+    out = tmp_path / "chunks2"
+    src.mkdir()
+    make_pdf(src / "sample.pdf", pages=12)
+    report = run_env(SPLIT, {"SPLIT_FORCE_PYPDF": "1"},
+                     "--remote", str(src), "--out-remote", str(out),
+                     "--max-mb", "0.001", "--target-mb", "0.03",
+                     "--state", str(tmp_path / "state2.json"))
+    assert report["split_this_run"] == 1
+    manifest = json.loads((out / "split_manifest.json").read_text())
+    entries = manifest["chunks"]
+    assert sum(len(e["original_pages"]) for e in entries) == 12
+    assert all(e.get("backend") == "pypdf" for e in entries)
+    for entry in entries:
+        chunk = pymupdf.open(out / entry["chunk_file"])
+        assert chunk.page_count == len(entry["original_pages"])
+        chunk.close()

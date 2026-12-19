@@ -110,6 +110,11 @@ object DrawingsTool : ToolModule {
                     feedback.importDocument(it, replace)
                 }
             }
+
+            override fun clear() {
+                symbols.clearAll()
+                feedback.clear()
+            }
         }
     }
 
