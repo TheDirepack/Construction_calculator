@@ -42,16 +42,19 @@ def discover(patterns: list[str]) -> list[Path]:
     return sorted(set(results))
 
 
-def label_store_pages(stores: list[Path], *, data_root: Path | None = None) -> dict[str, list[str]]:
+def label_store_pages(stores: list[Path], *, data_root: Path | None = None,
+                      index=None) -> dict[str, list[str]]:
     """Usable pages of label stores (annotator, agents, model review), split by
     where each drawing's PDF is now: ``1_blueprints/*.pdf`` -> ``train``,
     ``1_blueprints/evaluation/*.pdf`` -> ``evaluation`` (blueprint_sets).
     Evaluation pages only ever become validation/test. 1 in 4 verified pages
-    of each training drawing is ``holdout``: the real-page test, never trained."""
+    of each training drawing is ``holdout``: the real-page test, never trained.
+    ``index``: an optional page near-duplicate skip index (the env index by
+    default) leaving duplicate_of pages out of every role."""
     from annotator import label_store
     out: dict[str, list[str]] = {"train": [], "holdout": [], "evaluation": []}
     for store in stores:
-        for role, pages in label_store.labeled_pages(store, data_root=data_root).items():
+        for role, pages in label_store.labeled_pages(store, data_root=data_root, index=index).items():
             out[role] += [str(p) for p in pages]
     return out
 
@@ -85,6 +88,16 @@ def complete_pages(paths: list[str]) -> list[str]:
     return out
 
 
+def _duplicate_index(path: Path | None):
+    """The page near-duplicate skip index for this run: the explicit
+    ``--duplicate-index``, else ``$DUPLICATE_PAGE_INDEX``, else None (no
+    filtering, exactly as before)."""
+    from blueprint_symbols.duplicate_page_index import DuplicatePageIndex, from_env
+    if path is not None:
+        return DuplicatePageIndex.load(path)
+    return from_env()
+
+
 def prepare(patterns: list[str], destination: Path, *, train_tiles_per_page: int = 32,
             train_variants: int = 3, seed: int = 2026, val_fraction: float = .15,
             test_fraction: float = .15, stress_val: bool = True,
@@ -102,7 +115,8 @@ def prepare(patterns: list[str], destination: Path, *, train_tiles_per_page: int
             train_only_files: list[str] | None = None,
             holdout_files: list[str] | None = None,
             pseudo_files: list[Path] | None = None,
-            require_independent_test: bool = False) -> dict:
+            require_independent_test: bool = False,
+            duplicate_index=None) -> dict:
     if destination.exists() and any(destination.iterdir()):
         raise FileExistsError(f'refusing to overwrite existing directory: {destination}')
     paths = discover(list(patterns) + list(evaluation_files or []))
@@ -115,7 +129,8 @@ def prepare(patterns: list[str], destination: Path, *, train_tiles_per_page: int
                               train_only_files=train_only_files,
                               holdout_files=holdout_files,
                               pseudo_files=pseudo_files,
-                              require_independent_test=require_independent_test)
+                              require_independent_test=require_independent_test,
+                              duplicate_index=duplicate_index)
     destination.mkdir(parents=True, exist_ok=True)
     mpath = destination / 'source_manifest.json'
     mpath.write_text(json.dumps(manifest, indent=2))
@@ -199,10 +214,14 @@ def main():
     p.add_argument('--require-independent-test', action='store_true',
                    help='fail when validation and test are the same drawings (only one evaluation '
                         'project); without it the manifest records val_test_independent: false')
+    p.add_argument('--duplicate-index', type=Path, default=None,
+                   help='page near-duplicate skip index (scripts_dedup_pages.py) excluding '
+                        'duplicate_of pages; default $DUPLICATE_PAGE_INDEX, else no filtering')
     a = p.parse_args()
     if a.pseudo_labels and not a.allow_partial_training:
         p.error('--pseudo-labels requires --allow-partial-training')
-    store_pages = label_store_pages(a.label_store, data_root=a.data_root)
+    duplicate_index = _duplicate_index(a.duplicate_index)
+    store_pages = label_store_pages(a.label_store, data_root=a.data_root, index=duplicate_index)
     evaluation = complete_pages(store_pages['evaluation'])
     if store_pages['evaluation']:
         print(json.dumps({'evaluation_pages': len(store_pages['evaluation']),
@@ -238,7 +257,8 @@ def main():
                      train_only_files=store_pages['train'] if not evaluation else None,
                      holdout_files=store_pages['holdout'],
                      pseudo_files=discover_inkling_labels(a.pseudo_labels),
-                     require_independent_test=a.require_independent_test)
+                     require_independent_test=a.require_independent_test,
+                     duplicate_index=duplicate_index)
     print(json.dumps(result, indent=2))
     if result.get('val_test_independent') is False:
         print('WARNING: val_test_independent = false: validation and test are the SAME drawings',

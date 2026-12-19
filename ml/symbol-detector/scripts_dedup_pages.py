@@ -115,7 +115,8 @@ import json
 import os
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -123,68 +124,10 @@ import numpy as np
 
 from blueprint_symbols.label_schema import SAME_PAGE_MAX_BITS, page_fingerprint
 
-
-class _SeenPages:
-    """The kept fingerprints with candidate matching.
-
-    label_schema.PageFingerprints matches one candidate within
-    SAME_PAGE_MAX_BITS; clustering needs every kept page within an explicit
-    threshold (ordered by distance) plus the same-page-number preference, so
-    the pass keeps its own small index instead of forking the core module.
-
-    Fingerprints are stored packed (512 bytes per page) and distances are
-    computed in chunks: a 35k-page corpus must not materialize a
-    35k x 4096 bool temporary per page (that is what OOM-killed the first
-    full-corpus run).
-    """
-
-    CHUNK = 2048
-
-    def __init__(self) -> None:
-        import numpy as np
-
-        self._np = np
-        self._packed = np.zeros((0, 512), dtype=np.uint8)
-        self._names: list[str] = []
-
-    @staticmethod
-    def _unpack(fingerprint: str):
-        import numpy as np
-
-        return np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8)).astype(bool)
-
-    def _packed_bits(self) -> np.ndarray:
-        return self._packed if self._packed.shape[0] else self._np.zeros((0, 512), np.uint8)
-
-    def matches_within(self, fingerprint: str, *, threshold: int | None = None):
-        threshold = SAME_PAGE_MAX_BITS if threshold is None else int(threshold)
-        bits = self._unpack(fingerprint)
-        if not self._names:
-            return []
-        np = self._np
-        found: list[tuple[str, int]] = []
-        for start in range(0, len(self._names), self.CHUNK):
-            chunk = self._packed_bits()[start:start + self.CHUNK]
-            distance = np.unpackbits(chunk, axis=1).astype(bool)
-            gap = (distance != bits).sum(axis=1)
-            for local in np.flatnonzero(gap <= threshold):
-                found.append((self._names[start + int(local)], int(gap[local])))
-        found.sort(key=lambda item: item[1])
-        return found
-
-    def add(self, fingerprint: str) -> None:
-        import numpy as np
-
-        self._packed = np.vstack([self._packed,
-                                  np.packbits(self._unpack(fingerprint))[None]])
-        self._names.append("")
-
-    def name_last(self, key: str) -> None:
-        self._names[-1] = key
-
 CACHE_FORMAT_VERSION = 4          # bump when the render/fingerprint recipe changes
 INDEX_FILENAME = "duplicate_page_skip_index.json"
 LONG_SIDE_PX = 64                 # normalized render: longest page side in pixels
+MAX_SCAN_BYTES = 45 * 1024 * 1024  # files above this are recorded as skipped_too_large
 # Text gate: an estimated word-set Jaccard at or above this (with at least
 # MIN_TEXT_WORDS distinct words on both sides) accepts a fingerprint match.
 # 0.9 is the documented near-copy default for text deduplication
@@ -193,10 +136,13 @@ LONG_SIDE_PX = 64                 # normalized render: longest page side in pixe
 # image hash alone.
 TEXT_JACCARD_MIN = 0.9
 TEXT_MIN_WORDS = 8
+TEXT_MINHASH_K = 32                # 16-shingle minhash signal: small enough to keep the
+                                   # whole-page table in RAM (the gate's estimator stays
+                                   # unbiased at any k), replaces the 96-word recipe
 # Bottom-k one-permutation MinHash over the page's distinct words: a compact
 # text signature (the KB near-duplicate study found text hashing alone
 # perfect on text-rich documents; MinHash is its standard estimator).
-TEXT_MINHASH_K = 96
+TEXT_MINHASH_K = 32
 # Default near-duplicate threshold for this pass, measured with page_fingerprint
 # (4096 bits) on this corpus and on controlled re-render probes:
 #   * true duplicates in two real smoke batches (WisDOT/CDOT/ODOT standard
@@ -334,7 +280,7 @@ def page_rows_for_pdf(pdf: Path, *, long_side: int = LONG_SIDE_PX) -> list[dict]
                 "ink_fraction": round(float((image < 200).mean()), 5),
                 "featureless": bool(float(image.std()) < 3.0),
                 "has_text": bool(text),
-                "text_minhash": text_minhash(text) if text else [],
+                "text_minhash": text_minhash(text, k=TEXT_MINHASH_K) if text else [],
             })
     return rows
 
@@ -497,57 +443,191 @@ def _text_gate(kept: dict | None, entry: dict) -> bool:
     return text_jaccard_estimate(a, b) >= TEXT_JACCARD_MIN
 
 
-def cluster(entries: list[dict], *, threshold: int) -> dict[str, dict]:
-    """Keep-first near-duplicate clustering.
+def _render_task(args: tuple[str, int]) -> dict:
+    """Worker process: render one PDF's page rows under the shared per-PDF timeout."""
+    pdf, long_side = args
+    return _render_task_timeout(pdf, long_side)
 
-    ``entries`` carry the page key path (``rel``), page number, render SHA,
-    fingerprint and text digest. Deterministic: pages are visited in (path,
-    page) order, the first occurrence of a cluster is kept, later duplicates
-    point at it with the exact method and Hamming distance. Ties in distance
-    resolve to the earlier page (``argmin`` over the kept set). Fingerprint
-    matches must pass the text gate (``_text_gate``); exact-SHA matches are
-    identical renders and need no second signal."""
-    ordered = sorted(entries, key=lambda e: (e["rel"].casefold(), e["page"]))
-    exact: dict[str, str] = {}                   # render SHA -> kept page key
-    seen = _SeenPages()
-    kept_meta: dict[str, dict] = {}
-    rows: dict[str, dict] = {}
-    for entry in ordered:
-        key = f"{entry['rel']}#p{entry['page']}"
-        row = {"pdf": entry["rel"], "page": int(entry["page"]),
-               "kept": True, "duplicate_of": None, "distance": None, "method": None,
-               "render_sha256": entry["render_sha256"], "fingerprint": entry["fingerprint"],
-               "page_width_pt": entry.get("page_width_pt"), "page_height_pt": entry.get("page_height_pt"),
-               "featureless": bool(entry.get("featureless")),
-               "verified_no_symbols_derived_from": None}
-        kept_key = exact.get(entry["render_sha256"])
-        if kept_key is not None:
-            row.update(kept=False, duplicate_of=kept_key, distance=0, method="exact_sha")
-        else:
-            # Every kept page within the threshold; the text gate decides which
-            # candidate (if any) this page is a duplicate of. The candidate on
-            # the same page number is preferred when it qualifies: that keeps a
-            # page-for-page mapping between identical documents, which the
-            # whole-document check relies on. All candidates rejected: the page
-            # becomes its own reference.
-            candidates = seen.matches_within(entry["fingerprint"], threshold=threshold)
-            same_page = [c for c in candidates if _key_target(c[0])[1] == entry["page"]]
-            chosen = None
-            for name, distance in same_page + [c for c in candidates if c not in same_page]:
-                if _text_gate(kept_meta.get(name), entry):
-                    chosen = (name, distance)
-                    break
-            if chosen is not None:
-                row.update(kept=False, duplicate_of=chosen[0], distance=int(chosen[1]),
-                           method="fingerprint")
+
+class _SeenPages:
+    """The kept fingerprints with candidate matching.
+
+    label_schema.PageFingerprints matches one candidate within
+    SAME_PAGE_MAX_BITS; clustering needs every kept page within an explicit
+    threshold (ordered by distance) plus the same-page-number preference, so
+    the pass keeps its own small index instead of forking the core module.
+
+    Fingerprints are stored packed (512 bytes per page) and distances are
+    computed in chunks: a 35k-page corpus must not materialize a
+    35k x 4096 bool temporary per page (that is what OOM-killed the first
+    full-corpus run).
+    """
+
+    CHUNK = 2048
+
+    def __init__(self) -> None:
+        import numpy as np
+
+        self._np = np
+        self._packed = np.zeros((0, 512), dtype=np.uint8)
+        self._names: list[str] = []
+
+    @staticmethod
+    def _unpack(fingerprint: str):
+        import numpy as np
+
+        return np.unpackbits(np.frombuffer(bytes.fromhex(fingerprint), np.uint8)).astype(bool)
+
+    def _packed_bits(self) -> np.ndarray:
+        return self._packed if self._packed.shape[0] else self._np.zeros((0, 512), np.uint8)
+
+    def matches_within(self, fingerprint: str, *, threshold: int | None = None):
+        threshold = SAME_PAGE_MAX_BITS if threshold is None else int(threshold)
+        bits = self._unpack(fingerprint)
+        if not self._names:
+            return []
+        np = self._np
+        found: list[tuple[str, int]] = []
+        for start in range(0, len(self._names), self.CHUNK):
+            chunk = self._packed_bits()[start:start + self.CHUNK]
+            distance = np.unpackbits(chunk, axis=1).astype(bool)
+            gap = (distance != bits).sum(axis=1)
+            for local in np.flatnonzero(gap <= threshold):
+                found.append((self._names[start + int(local)], int(gap[local])))
+        found.sort(key=lambda item: item[1])
+        return found
+
+    def add(self, fingerprint: str) -> None:
+        import numpy as np
+
+        self._packed = np.vstack([self._packed,
+                                  np.packbits(self._unpack(fingerprint))[None]])
+        self._names.append("")
+
+    def name_last(self, key: str) -> None:
+        self._names[-1] = key
+
+CACHE_FORMAT_VERSION = 4          # bump when the render/fingerprint recipe changes
+INDEX_FILENAME = "duplicate_page_skip_index.json"
+LONG_SIDE_PX = 64                 # normalized render: longest page side in pixels
+# Text gate: an estimated word-set Jaccard at or above this (with at least
+# MIN_TEXT_WORDS distinct words on both sides) accepts a fingerprint match.
+# 0.9 is the documented near-copy default for text deduplication
+# (https://getinterlock.ai/docs/data-management/dataset-deduplication); pages
+# with less text than that carry too little evidence and are matched on the
+# image hash alone.
+TEXT_JACCARD_MIN = 0.9
+TEXT_MIN_WORDS = 8
+# Bottom-k one-permutation MinHash over the page's distinct words: a compact
+# text signature (the KB near-duplicate study found text hashing alone
+# perfect on text-rich documents; MinHash is its standard estimator).
+TEXT_MINHASH_K = 96
+# Default near-duplicate threshold for this pass, measured with page_fingerprint
+# (4096 bits) on this corpus and on controlled re-render probes:
+#   * true duplicates in two real smoke batches (WisDOT/CDOT/ODOT standard
+#     sheets re-bound into other contracts, canadabuys/usac re-issued
+#     documents): 0-93 bits, median 7;
+#   * a rescan of an already-rasterized sheet at other JPEG quality and page
+#     size (the corpus' rescan pattern): 3-8 bits;
+#   * a vector sheet re-issued as a JPEG raster (letter-reduced re-issues):
+#     ~161-180 bits, whatever the quality or page size — the vector-vs-raster
+#     render difference, not the rescale, dominates;
+#   * DISTINCT text-poor (scanned) pages: closest pair measured 196 bits;
+#   * distinct text-rich pages can sit at 7-15 bits (a shared template) and are
+#     separated by the text gate, not by this threshold.
+# 128 keeps ~37% headroom over the observed true duplicates and stays ~35%
+# below the measured distinct-sheet floor. Use --threshold 192 to also catch
+# the vector->raster re-issue band, or SAME_PAGE_MAX_BITS (64) for strict
+# matching; the threshold is the pass' precision/recall knob.
+DEFAULT_MAX_DISTANCE = 128
+
+
+# --------------------------------------------------------------------------- data root
+
+
+class ClusterState:
+    """Streaming keep-first near-duplicate state: add one PDF's page rows at a
+    time and duplicates are emitted immediately. No page list is ever held for
+    the whole corpus — see ``from_cache``/``add_entries``."""
+
+    def __init__(self, *, threshold: int):
+        self.threshold = threshold
+        self.exact: dict[str, str] = {}          # render SHA -> kept page key
+        self.seen = _SeenPages()
+        self.kept_meta: dict[str, dict] = {}
+        self.rows: dict[str, dict] = {}
+
+    def to_cache(self) -> dict:
+        """The full streaming state, so a later chunk resumes instead of
+        re-clustering every already-indexed page from scratch."""
+        return {"threshold": self.threshold, "rows": self.rows,
+                "exact": self.exact, "kept_meta": self.kept_meta}
+
+    def load_cache(self, payload: dict) -> None:
+        """Restore state written by ``to_cache`` and rebuild the fingerprint
+        index in one bulk numpy operation (a per-page vstack would be O(n^2)).
+
+        Only a seed produced under the SAME threshold is usable: decisions are
+        threshold-dependent, so a changed threshold forces a full re-cluster
+        (the caller treats a rejected seed as absent)."""
+        import numpy as np
+        if payload.get("threshold") != self.threshold:
+            raise ValueError("cluster seed threshold mismatch")
+        self.rows = dict(payload.get("rows") or {})
+        self.exact = dict(payload.get("exact") or {})
+        self.kept_meta = dict(payload.get("kept_meta") or {})
+        kept_keys = [key for key, row in self.rows.items() if row.get("kept")]
+        kept_rows = [self.rows[key] for key in kept_keys]
+        if kept_rows:
+            packed = np.frombuffer(b"".join(bytes.fromhex(row["fingerprint"]) for row in kept_rows),
+                                   dtype=np.uint8).reshape(-1, 512)
+            self.seen = _SeenPages()
+            self.seen._packed = packed
+            self.seen._names = list(kept_keys)
+
+    def add_entries(self, entries: list[dict]) -> None:
+        """Cluster one PDF's (or the cache's) page entries, in (rel, page) order."""
+        ordered = sorted(entries, key=lambda e: (e["rel"].casefold(), e["page"]))
+        exact, seen, kept_meta = self.exact, self.seen, self.kept_meta
+        threshold = self.threshold
+        for entry in ordered:
+            key = f"{entry['rel']}#p{entry['page']}"
+            row = {"pdf": entry["rel"], "page": int(entry["page"]),
+                   "kept": True, "duplicate_of": None, "distance": None, "method": None,
+                   "render_sha256": entry["render_sha256"], "fingerprint": entry["fingerprint"],
+                   "page_width_pt": entry.get("page_width_pt"), "page_height_pt": entry.get("page_height_pt"),
+                   "featureless": bool(entry.get("featureless")),
+                   "verified_no_symbols_derived_from": None}
+            kept_key = exact.get(entry["render_sha256"])
+            if kept_key is not None:
+                row.update(kept=False, duplicate_of=kept_key, distance=0, method="exact_sha")
             else:
-                seen.add(entry["fingerprint"])
-                seen.name_last(key)
-                exact.setdefault(entry["render_sha256"], key)
-                kept_meta[key] = {"has_text": entry.get("has_text"),
-                                  "text_minhash": entry.get("text_minhash")}
-        rows[key] = row
-    return rows
+                candidates = seen.matches_within(entry["fingerprint"], threshold=threshold)
+                same_page = [c for c in candidates if _key_target(c[0])[1] == entry["page"]]
+                chosen = None
+                for name, distance in same_page + [c for c in candidates if c not in same_page]:
+                    if _text_gate(kept_meta.get(name), entry):
+                        chosen = (name, distance)
+                        break
+                if chosen is not None:
+                    row.update(kept=False, duplicate_of=chosen[0], distance=int(chosen[1]),
+                               method="fingerprint")
+                else:
+                    seen.add(entry["fingerprint"])
+                    seen.name_last(key)
+                    exact.setdefault(entry["render_sha256"], key)
+                    kept_meta[key] = {"has_text": entry.get("has_text"),
+                                      "text_minhash": entry.get("text_minhash")}
+            self.rows[key] = row
+
+
+def cluster(entries: list[dict], *, threshold: int) -> dict[str, dict]:
+    """Compatibility wrapper over ClusterState (single-shot callers/tests)."""
+    state = ClusterState(threshold=threshold)
+    state.add_entries(entries)
+    return state.rows
+
+
 
 
 def _key_target(key: str) -> tuple[str, int]:
@@ -663,65 +743,176 @@ def _with_pdf_timeout(fn, pdf: Path, *, long_side: int, timeout_s: int = 300):
         signal.signal(signal.SIGALRM, previous)
 
 
-def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold: int,
+def _render_task_timeout(pdf: str, long_side: int) -> dict:
+    """Worker-side render with the same timeout as the serial path."""
+    try:
+        rows = _with_pdf_timeout(page_rows_for_pdf, Path(pdf), long_side=long_side)
+        return {"ok": True, "rows": rows}
+    except Exception as exc:  # noqa: BLE001 - workers never propagate
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold: int, jobs: int = 1,
                 cache_path: Path, label_store: Path | None,
                 progress: bool = False) -> dict:
     cache = load_cache(cache_path)
     cached_pdfs = cache["pdfs"]
-    entries: list[dict] = []
     failures: list[dict] = []
     page_counts: dict[str, int] = {}
     shas: dict[str, str] = {}
     abs_paths: dict[str, str] = {}
     scanned = from_cache = failed = 0
+    skipped_large: list[dict] = []
+    # First pass: rel + digest for every PDF (streaming SHA256), so the cluster
+    # state can be seeded from the cache before any rendering happens.
+    digest_by_rel: dict[str, str] = {}
+    digest_errors: list[dict] = []
     for pdf in pdfs:
         rel = _relative_key(pdf, data_root)
         abs_paths[rel] = str(pdf)
         try:
             digest = file_sha256(pdf)
         except OSError as exc:
-            failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
-            failed += 1
+            digest_errors.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
             continue
         shas[rel] = digest
-        cached = cached_pdfs.get(digest)
-        if cached is not None and isinstance(cached.get("pages"), list):
-            pages = cached["pages"]
-            from_cache += 1
-        else:
-            try:
-                pages = _with_pdf_timeout(page_rows_for_pdf, pdf, long_side=long_side)
-            except _PdfTimeout as exc:
-                failures.append({"pdf": rel, "error": f"timeout after {exc.args[0]}s: skipped"})
-                failed += 1
-                continue
-            except Exception as exc:
-                failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
-                failed += 1
-                continue
-            cached_pdfs[digest] = {"page_count": len(pages), "pages": pages}
-            scanned += 1
-            write_json_atomic(cache_path, cache)   # survive a hung or killed run
+        digest_by_rel[rel] = digest
+    failures.extend(digest_errors)
+    # Pages are streamed per PDF, each PDF by its own rel: byte-identical files
+    # share a digest (one render, one cache entry) but each still gets its own
+    # cluster row, so a copy stays a duplicate of the original, never of itself.
+    state = ClusterState(threshold=threshold)
+    seed = cache.get("cluster")
+    if isinstance(seed, dict) and seed.get("rows"):
+        try:
+            state.load_cache(seed)
+            print(f"[dedup] cluster state resumed: {len(state.rows)} pages "
+                  f"({sum(1 for r in state.rows.values() if r.get('kept'))} kept)", file=sys.stderr)
+        except (ValueError, KeyError, TypeError) as exc:
+            state = ClusterState(threshold=threshold)
+            print(f"[dedup] cluster seed rejected ({exc}); re-clustering", file=sys.stderr)
+    indexed_rels = {key.rsplit("#p", 1)[0] for key in state.rows}
+    rendered: dict[str, list] = {}      # digest -> page rows (shared by identical files)
+    ordered = sorted(pdfs, key=lambda p: _relative_key(p, data_root).casefold())
+    # Parallel rendering pipeline (jobs > 1): worker processes render ahead
+    # while this process clusters. Results are consumed strictly in sorted
+    # order, so the output is identical to a serial run.
+    pool = (ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None)
+    pending: deque = deque()          # (index, pdf, future), submitted in order
+
+    def handle(pdf: Path, rel: str, digest: str, pages: list, source: str) -> None:
+        """Cluster one PDF's rows now (streaming: the list is released after)."""
         if progress:
-            print(f"[dedup] {'cached' if cached is not None else 'scanned'} {rel} "
-                  f"({len(pages)} pages)", file=sys.stderr)
+            print(f"[dedup] {source} {rel} ({len(pages)} pages)", file=sys.stderr)
+        if not pages:
+            return
         for row in pages:
             if "error" in row:
                 failures.append({"pdf": rel, "page": row["page"], "error": row["error"]})
                 continue
             page_counts[rel] = page_counts.get(rel, 0) + 1
-            entries.append({"rel": rel, **{k: row[k] for k in (
+        if rel in indexed_rels:
+            # The seed already carries this PDF's pages and decisions.
+            pass
+        else:
+            entries = [{"rel": rel, **{k: row[k] for k in (
                 "page", "render_sha256", "fingerprint", "page_width_pt", "page_height_pt",
-                "featureless", "has_text", "text_minhash")}})
-    rows = cluster(entries, threshold=threshold)
+                "featureless", "has_text", "text_minhash")}}
+                       for row in pages if "error" not in row]
+            state.add_entries(entries)
+            indexed_rels.add(rel)
+            del entries
+        if source == "scanned":
+            rendered[digest] = pages
+            cached_pdfs[digest] = {"page_count": len(pages), "pages": pages}
+
+    def take_future(future_pdf: Path, future) -> None:
+        """Consume one pipeline result in order (cluster or record the failure)."""
+        nonlocal scanned, failed
+        rel = _relative_key(future_pdf, data_root)
+        result = future.result()
+        digest = digest_by_rel.get(rel)
+        if result.get("ok") and digest is not None:
+            handle(future_pdf, rel, digest, result["rows"] or [], "scanned")
+            scanned += 1
+        elif not result.get("ok"):
+            failures.append({"pdf": rel, "error": result.get("error", "render failed")})
+            failed += 1
+
+    for index, pdf in enumerate(ordered):
+        handled_here = False
+        # Drain earlier-submitted futures in submission order (strict order),
+        # including this index's own future if it was submitted already.
+        while pending and pending[0][0] <= index:
+            future_index, future_pdf, future = pending.popleft()
+            take_future(future_pdf, future)
+            if future_index == index:
+                handled_here = True
+        if handled_here:
+            continue
+        rel = _relative_key(pdf, data_root)
+        digest = digest_by_rel.get(rel)
+        if digest is None:
+            continue                    # hashing failed in the pre-pass
+        cached = cached_pdfs.get(digest)
+        if isinstance(cached, dict) and cached.get("skipped_too_large"):
+            continue                    # already recorded as un-scannable here
+        if cached is not None and isinstance(cached.get("pages"), list):
+            handle(pdf, rel, digest, cached["pages"], "cached")
+            from_cache += 1
+            continue
+        if digest in rendered:
+            handle(pdf, rel, digest, rendered[digest], "rendered")
+            continue
+        try:
+            too_big = pdf.stat().st_size > MAX_SCAN_BYTES
+        except OSError:
+            too_big = False
+        if too_big:
+            # Memory ceiling: a >45 MiB scan OOM-kills the pass on this machine.
+            # Recorded as skipped so a bigger machine can scan them later; never cached.
+            size = pdf.stat().st_size
+            skipped_large.append({"pdf": rel, "bytes": size})
+            # Record the skip in the cache so the run's --limit selection moves
+            # past it: an unrecorded skip would be re-picked (and re-skipped) by
+            # every later chunk, freezing the queue.
+            cached_pdfs[digest] = {"skipped_too_large": True, "bytes": size}
+            print(f"[dedup] skip-large {rel} ({size/1048576:.0f} MiB)", file=sys.stderr)
+            continue
+        if pool is not None:
+            pending.append((index, pdf, pool.submit(_render_task, (str(pdf), long_side))))
+            continue
+        try:
+            pages = _with_pdf_timeout(page_rows_for_pdf, pdf, long_side=long_side)
+        except _PdfTimeout as exc:
+            failures.append({"pdf": rel, "error": f"timeout after {exc.args[0]}s: skipped"})
+            failed += 1
+            continue
+        except Exception as exc:
+            failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
+            failed += 1
+            continue
+        handle(pdf, rel, digest, pages, "scanned")
+        scanned += 1
+        del pages
+
+    while pending:                     # drain the tail in submission order
+        _index, future_pdf, future = pending.popleft()
+        take_future(future_pdf, future)
+    if pool is not None:
+        pool.shutdown(wait=True)
+
+    rows = state.rows
     states = (label_states(label_store, only_pdfs={Path(p) for p in abs_paths.values()})
               if label_store is not None else {})
     warnings = annotate_label_alignment(rows, states, abs_paths)
     documents = fully_duplicate_documents(rows, page_counts, shas)
+    cache["cluster"] = state.to_cache()
     write_json_atomic(cache_path, cache)
     return {
         "data_root": str(data_root),
         "rows": rows, "documents": documents, "warnings": warnings, "failures": failures,
+        "skipped_too_large": skipped_large, "scanned": scanned, "from_cache": from_cache,
         "page_counts": page_counts, "shas": shas, "abs_paths": abs_paths,
         "scanned": scanned, "from_cache": from_cache, "failed": failed,
         "states": states,
@@ -834,6 +1025,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--long-side", type=int, default=LONG_SIDE_PX,
                         help=f"normalized render long side in pixels (default: {LONG_SIDE_PX})")
     parser.add_argument("--progress", action="store_true", help="print each PDF as it is handled")
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="parallel render workers (default 1; output identical)")
     args = parser.parse_args(argv)
 
     data_root = (args.data_root or default_data_root()).expanduser().resolve()
@@ -871,7 +1064,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     built = build_index(data_root, pdfs, long_side=args.long_side, threshold=args.threshold,
-                        cache_path=cache_path, label_store=store, progress=args.progress)
+                        cache_path=cache_path, label_store=store, progress=args.progress,
+                        jobs=args.jobs)
     payload = index_payload(data_root, pdfs, built, long_side=args.long_side,
                             threshold=args.threshold, args=args)
     write_json_atomic(output, payload)

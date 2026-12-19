@@ -248,11 +248,21 @@ def _is_lan_host(host_name: str) -> bool:
     return "." not in host_name or host_name.endswith(LAN_NAME_SUFFIXES)
 
 
-def openable_pdfs(blueprints_dir: Path) -> list[Path]:
+def openable_pdfs(blueprints_dir: Path, *, index=None) -> list[Path]:
     """The drawings the labeler shows: training PDFs directly in ``1_blueprints``
     and evaluation PDFs directly in ``1_blueprints/evaluation``. Other
-    subfolders (new downloads, archives) belong to neither set and stay hidden."""
+    subfolders (new downloads, archives) belong to neither set and stay hidden.
+
+    With a duplicate-page skip index (``$DUPLICATE_PAGE_INDEX`` or ``index=``),
+    PDFs it lists as fully duplicate documents are hidden too: every page of
+    such a drawing already exists in another PDF, so nothing is left to label.
+    No index: unchanged."""
     from blueprint_symbols.blueprint_sets import EVALUATION_DIR
+    from blueprint_symbols.duplicate_page_index import from_env
+    if index is None:
+        index = from_env()
+    elif index is False:
+        index = None
     found = []
     for folder in (Path(blueprints_dir), Path(blueprints_dir) / EVALUATION_DIR):
         if not folder.is_dir():
@@ -264,6 +274,8 @@ def openable_pdfs(blueprints_dir: Path) -> list[Path]:
                 if entry.name.lower().endswith(".pdf") and entry.is_file():
                     paths.append(Path(entry.path).resolve() if entry.is_symlink() else (rfolder / entry.name))
         paths.sort()
+        if index is not None:
+            paths = [p for p in paths if index.document_skip(p) is None]
         found += paths
     return found
 
@@ -1235,6 +1247,7 @@ class LabelingSession:
         detector_weights: Path | None = None,
         source_sha256: str | None = None, auto_proposals: bool = True,
         token: str | None = None, lock: threading.RLock | None = None,
+        duplicate_index=None,
     ) -> None:
         if (pdf is None) == (edit is None):
             raise LabelingError("specify exactly one of --pdf or --edit")
@@ -1284,6 +1297,15 @@ class LabelingSession:
         # with size and mtime) skip re-reading a large drawing set per command.
         self.source_hash = (source_sha256 or cached_sha256(self.pdf)) if self.pdf else None
         self.source_stat = self.pdf.stat() if self.pdf else None
+        # Optional page near-duplicate skip index ($DUPLICATE_PAGE_INDEX or an
+        # explicit index): duplicate pages are not offered for labeling, and
+        # a duplicate of a verified-empty page shows as auto-resolved empty.
+        from blueprint_symbols.duplicate_page_index import from_env
+        if duplicate_index is None:
+            duplicate_index = from_env()
+        elif duplicate_index is False:
+            duplicate_index = None                       # explicitly unfiltered
+        self.duplicate_index = duplicate_index
         self.walls = _load_walls(walls)
         self.variants_by_family = _load_neca_subtypes(neca_catalog)
         self.device_catalog = load_electrical_device_catalog()
@@ -2170,6 +2192,8 @@ class LabelingSession:
             if self.pdf:
                 from annotator import document_labels
                 self._sync_proposals()
+                duplicates = {index: info for index in range(self.page_count)
+                              if (info := self._duplicate_info(index)) is not None}
                 raw_doc = document_labels.read(self.out_dir, self.json_prefix)
                 if (self.proposals_sha is not None and self._saved_overview_cache is not None
                         and self._saved_overview_cache[0] is raw_doc
@@ -2197,6 +2221,12 @@ class LabelingSession:
                     if number - 1 not in rows:
                         rows[number - 1] = {"page": number - 1, "saved": False, "pending": count,
                                             "verified": 0, "complete": False, "no_symbols": False}
+                for index, info in duplicates.items():
+                    row = rows.setdefault(index, {"page": index, "saved": False, "pending": 0,
+                                                  "verified": 0, "complete": False, "no_symbols": False})
+                    row["duplicate_of"] = info["duplicate_of"]
+                    # A duplicate of a verified-empty page is effectively empty.
+                    row["derived_no_symbols"] = info["verified_no_symbols_derived_from"] is not None
                 pages_list = [rows[k] for k in sorted(rows)]
                 if self.proposals_sha is not None:
                     self._saved_overview_cache = (raw_doc, self.proposals_sha, self.proposals, pages_list)
@@ -2388,6 +2418,23 @@ class LabelingSession:
         with self.lock:
             return self._load(index)
 
+    def _duplicate_info(self, index: int) -> dict | None:
+        """The duplicate-page index verdict for a 0-based page of the open PDF,
+        or None (no index, not a duplicate, or a kept page). Never written to
+        any label file: it is a read-only hint for the labeling UI."""
+        if self.duplicate_index is None or not self.pdf:
+            return None
+        row = self.duplicate_index.page_skip(self.pdf, index + 1)
+        if row is None:
+            return None
+        return {
+            "duplicate_of": row.get("duplicate_of"),
+            "distance": row.get("distance"),
+            "method": row.get("method"),
+            "verified_no_symbols_derived_from":
+                self.duplicate_index.derived_no_symbols(self.pdf, index + 1),
+        }
+
     def page_state(self, index: int) -> dict:
         with self.lock:
             data, revision, _ = self._load(index)
@@ -2411,6 +2458,7 @@ class LabelingSession:
                 "proposals_version": self.proposals_sha,
                 "training_ready": self.is_training_ready(),
                 "page_presence_suggestion": self.page_presence.get(index),
+                "duplicate": self._duplicate_info(index),
                 "triage": self.inkling_page_hint(index) or self.triage_targets().get(index),
                 "mode": "edit" if self.edit else "pdf",
                 "json_filename": json_path.name if self.edit else f"{json_path.name} (page {index + 1})",
@@ -2472,7 +2520,7 @@ class LabelingSession:
                 }]
             return []
 
-        pdf_paths = openable_pdfs(bp_dir)
+        pdf_paths = openable_pdfs(bp_dir, index=self.duplicate_index)
         docs = []
         current_resolved = self.pdf.resolve() if self.pdf else None
         labeled = self._labeled_stems()
@@ -3330,6 +3378,10 @@ def main() -> None:
     parser.add_argument("--proposals", type=Path)
     parser.add_argument("--page-presence", type=Path,
                         help="Read-only page candidates from scripts_triage_pdf_symbol_pages.py")
+    parser.add_argument("--duplicate-index", type=Path, default=None,
+                        help="Page near-duplicate skip index (scripts_dedup_pages.py): pages marked "
+                             "duplicate_of are not offered for labeling, duplicates of a verified-empty "
+                             "page show as auto-resolved empty. Default $DUPLICATE_PAGE_INDEX, else off")
     parser.add_argument("--walls", type=Path, help="Optional JSON file with verified wall centerlines for snap guidance")
     parser.add_argument("--neca-catalog", type=Path, help="Optional NECA symbol library directory to populate live subtypes")
     parser.add_argument("--detector-weights", type=Path,
@@ -3350,6 +3402,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--open-browser", action="store_true")
     args = parser.parse_args()
+    from blueprint_symbols.duplicate_page_index import DuplicatePageIndex
     if args.store:
         os.environ["BPS_LABELS_DIR"] = str(args.store.expanduser().resolve())
 
@@ -3377,6 +3430,8 @@ def main() -> None:
         dpi=args.dpi, proposals=args.proposals, walls=args.walls,
         neca_catalog=args.neca_catalog, page_presence=args.page_presence,
         detector_weights=args.detector_weights,
+        duplicate_index=(DuplicatePageIndex.load(args.duplicate_index)
+                         if args.duplicate_index else None),
     )
     if not 0.0 < args.sheet_gate_confidence < 1.0:
         raise SystemExit("--sheet-gate-confidence must be between 0 and 1")

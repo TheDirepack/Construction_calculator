@@ -1642,7 +1642,17 @@ function refreshControls() {
   $("verifiedNoSymbols").checked = state.doc?.verified_no_symbols === true;
   const triageHint = $("triageHint");
   if (triageHint) {
-    const text = state.doc ? formatTriage(state.triage) : "";
+    let text = state.doc ? formatTriage(state.triage) : "";
+    if (state.duplicate) {
+      const dup = `Near-duplicate of ${state.duplicate.duplicate_of} ` +
+        `(${state.duplicate.method || "fingerprint"} match, ${state.duplicate.distance ?? "?"} bits): ` +
+        "this sheet is already in the corpus and is not offered for labeling.";
+      const derived = state.duplicate.verified_no_symbols_derived_from
+        ? ` Verified no target symbols from ${state.duplicate.verified_no_symbols_derived_from} ` +
+          "(derived, not a hand attestation): you can still inspect and label this page."
+        : "";
+      text = text ? `${text}\n${dup}${derived}` : `${dup}${derived}`;
+    }
     triageHint.hidden = !text;
     triageHint.textContent = text;
   }
@@ -3572,7 +3582,11 @@ async function nextReviewPage() {
     }
     if (state.currentDocPath !== docAtStart) return;
     const pendingIn = (doc) => (doc?.instances || []).filter(x => x.review_status !== "accepted").length;
-    const pending = new Map((overview.pages || []).map(row => [row.page, row.pending]));
+    // Pages the duplicate index marked as duplicates are never offered for
+    // review: the first occurrence of the sheet is the one to label.
+    const pending = new Map((overview.pages || [])
+      .filter(row => !row.duplicate_of)
+      .map(row => [row.page, row.pending]));
     for (const [p, cached] of Object.entries(state.pageCache)) {
       if (cached?.dirty) pending.set(Number(p), pendingIn(cached.doc));
     }
@@ -3642,7 +3656,8 @@ async function nextFlaggedPage() {
       return;
     }
     if (state.currentDocPath !== docAtStart) return;
-    const done = new Set((overview.pages || []).filter(r => r.complete || r.no_symbols).map(r => r.page));
+    const done = new Set((overview.pages || [])
+      .filter(r => r.complete || r.no_symbols || r.duplicate_of).map(r => r.page));
     if (state.doc && (state.doc.page_complete === true || state.doc.verified_no_symbols === true)) done.add(state.page);
     const triage = overview.triage || {};
     const strength = reason => {
@@ -4025,6 +4040,7 @@ async function loadPage(page, force = false) {
     state.siblingFiles = result.sibling_files || [];
     state.walls = Array.isArray(result.walls) ? result.walls : [];
     state.triage = typeof result.triage === "string" ? result.triage : null;
+    state.duplicate = result.duplicate || null;
     const trainingBox = $("trainingReady");
     if (trainingBox) {
       trainingBox.checked = Boolean(result.training_ready);
@@ -4608,6 +4624,7 @@ async function switchDocument(path) {
     state.redo = [];
     state.selectedIds = new Set();
     state.selectedId = null;
+    state.duplicate = null;
     const wanted = rememberedPage(path);
     if (!(await loadPage(wanted, true)) && !(wanted !== 0 && await loadPage(0, true))) {
       throw new Error(state.lastLoadError || "the PDF could not be opened");
