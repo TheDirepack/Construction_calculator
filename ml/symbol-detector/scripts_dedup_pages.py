@@ -643,6 +643,26 @@ def fully_duplicate_documents(rows: dict[str, dict], page_counts: dict[str, int]
 
 # --------------------------------------------------------------------------- pass
 
+class _PdfTimeout(Exception):
+    """One PDF took too long to render; it is skipped, not fatal."""
+
+
+def _with_pdf_timeout(fn, pdf: Path, *, long_side: int, timeout_s: int = 300):
+    """Run fn(pdf) under an alarm; a hung render raises _PdfTimeout."""
+    import signal
+
+    def _raise(signum, frame):
+        raise _PdfTimeout(timeout_s)
+
+    previous = signal.signal(signal.SIGALRM, _raise)
+    signal.alarm(timeout_s)
+    try:
+        return fn(pdf, long_side=long_side)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold: int,
                 cache_path: Path, label_store: Path | None,
                 progress: bool = False) -> dict:
@@ -670,13 +690,18 @@ def build_index(data_root: Path, pdfs: list[Path], *, long_side: int, threshold:
             from_cache += 1
         else:
             try:
-                pages = page_rows_for_pdf(pdf, long_side=long_side)
+                pages = _with_pdf_timeout(page_rows_for_pdf, pdf, long_side=long_side)
+            except _PdfTimeout as exc:
+                failures.append({"pdf": rel, "error": f"timeout after {exc.args[0]}s: skipped"})
+                failed += 1
+                continue
             except Exception as exc:
                 failures.append({"pdf": rel, "error": f"{type(exc).__name__}: {exc}"})
                 failed += 1
                 continue
             cached_pdfs[digest] = {"page_count": len(pages), "pages": pages}
             scanned += 1
+            write_json_atomic(cache_path, cache)   # survive a hung or killed run
         if progress:
             print(f"[dedup] {'cached' if cached is not None else 'scanned'} {rel} "
                   f"({len(pages)} pages)", file=sys.stderr)
@@ -795,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
                              "propagation (default: <data-root>/1_blueprints)")
     parser.add_argument("--no-label-store", action="store_true",
                         help="skip reading the label stores (no warnings, no derived-empty)")
+    parser.add_argument("--list", type=Path, default=None,
+                        help="file with one PDF path per line: index exactly those (parallel shards)")
     parser.add_argument("--pdfs", type=Path, nargs="*", default=None,
                         help="index exactly these PDFs (partial run)")
     parser.add_argument("--limit", type=int, default=None,
@@ -820,7 +847,10 @@ def main(argv: list[str] | None = None) -> int:
     if store is not None:
         store = store.resolve()
 
-    pdfs = discover_pdfs(data_root, only=args.pdfs)
+    only = args.pdfs
+    if only is None and args.list:
+        only = [line.strip() for line in args.list.read_text().splitlines() if line.strip()]
+    pdfs = discover_pdfs(data_root, only=only)
     if args.limit is not None and args.pdfs is None:
         # Every already-cached PDF is free this run (its hashes are reused);
         # only not-yet-cached PDFs count against --limit.
