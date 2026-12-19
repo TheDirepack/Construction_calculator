@@ -1,6 +1,8 @@
 package com.thedirepack.constructioncalc.feature.drawings
 
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.PointerType
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import org.junit.Assert.assertEquals
@@ -171,6 +173,222 @@ class CanvasGesturesTest {
         val icons = DrawingMode.entries.map { it.iconRes() }
         assertEquals(DrawingMode.entries.size, icons.toSet().size)
         assertTrue(icons.all { it != 0 })
+    }
+
+    @Test fun viewportResizeKeepsTheCentredPagePointCentredOnRotation() {
+        // Portrait -> landscape, at fit and zoomed, for every rotation: the page point that sat at
+        // the viewport centre is still at the centre afterwards, so the reader keeps their place.
+        for (turns in 0..3) {
+            for (current in listOf(
+                ViewportState(zoom = FIT_CANVAS_ZOOM, scroll = Offset.Zero),
+                ViewportState(zoom = 2.5f, scroll = Offset(37f, -18f)),
+            )) {
+                val before = computePageTransform(current, pageWidth = 600f, pageHeight = 900f, quarterTurns = turns, viewportWidth = 900f, viewportHeight = 1600f)
+                val focal = before.toPage(Offset(450f, 800f))
+
+                val resized = computeViewportResize(
+                    current = current,
+                    pageWidth = 600f,
+                    pageHeight = 900f,
+                    quarterTurns = turns,
+                    viewportWidth = 900f,
+                    viewportHeight = 1600f,
+                    newViewportWidth = 1600f,
+                    newViewportHeight = 900f,
+                )
+
+                val after = computePageTransform(resized, pageWidth = 600f, pageHeight = 900f, quarterTurns = turns, viewportWidth = 1600f, viewportHeight = 900f)
+                val screen = after.toScreen(focal)
+                assertEquals("rotation $turns keeps the focal x centred", 800f, screen.x, 0.5f)
+                assertEquals("rotation $turns keeps the focal y centred", 450f, screen.y, 0.5f)
+                assertEquals("rotation $turns keeps the zoom", current.zoom, resized.zoom, 1e-4f)
+            }
+        }
+    }
+
+    @Test fun viewportResizeKeepsThePagePointUnderTheOldCentreAtTheNewCentre() {
+        // Panned and zoomed, both directions and every rotation: the page point that was under the
+        // old viewport centre is under the new viewport centre afterwards, so what the reader was
+        // looking at stays put when the sheet is re-fitted to the rotated viewport.
+        for (turns in 0..3) {
+            for (current in listOf(
+                ViewportState(zoom = FIT_CANVAS_ZOOM, scroll = Offset.Zero),
+                ViewportState(zoom = 2.6f, scroll = Offset(-140f, 88f)),
+            )) {
+                val before = computePageTransform(current, pageWidth = 800f, pageHeight = 600f, quarterTurns = turns, viewportWidth = 1000f, viewportHeight = 900f)
+                val focal = before.toPage(Offset(500f, 450f))
+
+                val resized = computeViewportResize(
+                    current = current,
+                    pageWidth = 800f,
+                    pageHeight = 600f,
+                    quarterTurns = turns,
+                    viewportWidth = 1000f,
+                    viewportHeight = 900f,
+                    newViewportWidth = 1400f,
+                    newViewportHeight = 700f,
+                )
+
+                val after = computePageTransform(resized, pageWidth = 800f, pageHeight = 600f, quarterTurns = turns, viewportWidth = 1400f, viewportHeight = 700f)
+                assertEquals("rotation $turns focal x", 700f, after.toScreen(focal).x, 0.5f)
+                assertEquals("rotation $turns focal y", 350f, after.toScreen(focal).y, 0.5f)
+            }
+        }
+    }
+
+    @Test fun viewportResizeLeavesACentredViewportCentred() {
+        // Zoomed in but centred: the page centre stays centred through any resize.
+        for (turns in 0..3) {
+            val current = ViewportState(zoom = 3f, scroll = Offset.Zero)
+            val before = computePageTransform(current, 800f, 600f, turns, 1000f, 900f)
+            val focal = before.toPage(Offset(500f, 450f))
+            val resized = computeViewportResize(current, 800f, 600f, turns, 1000f, 900f, 1400f, 700f)
+            val after = computePageTransform(resized, 800f, 600f, turns, 1400f, 700f)
+            assertEquals("rotation $turns x", 700f, after.toScreen(focal).x, 0.5f)
+            assertEquals("rotation $turns y", 350f, after.toScreen(focal).y, 0.5f)
+        }
+    }
+
+    @Test fun viewportResizeClampsTheScrollAndToleratesFirstLayout() {
+        val current = ViewportState(zoom = 6f, scroll = Offset(900f, -900f))
+        val clamped = computeViewportResize(
+            current = current,
+            pageWidth = 400f,
+            pageHeight = 300f,
+            quarterTurns = 1,
+            viewportWidth = 1000f,
+            viewportHeight = 900f,
+            newViewportWidth = 1200f,
+            newViewportHeight = 500f,
+        )
+        assertTrue(clamped.scroll.x.isFinite() && clamped.scroll.y.isFinite())
+        val maxX = ((300f * minOf(1200f / 300f, 500f / 400f) * 6f - 1200f) / 2f + 1200f * 0.25f)
+        assertTrue("scroll x ${clamped.scroll.x} clamped to $maxX", clamped.scroll.x <= maxX + 0.01f)
+
+        // First layout (no previous size): the restored zoom and scroll pass through, clamped.
+        val firstLayout = computeViewportResize(
+            current = ViewportState(2f, Offset(50f, 50f)),
+            pageWidth = 800f,
+            pageHeight = 600f,
+            quarterTurns = 0,
+            viewportWidth = 0f,
+            viewportHeight = 0f,
+            newViewportWidth = 1000f,
+            newViewportHeight = 800f,
+        )
+        assertEquals(2f, firstLayout.zoom, 1e-5f)
+        assertEquals(50f, firstLayout.scroll.x, 1e-5f)
+
+        // A zero or invalid page/viewport degrades to a zero scroll rather than NaN.
+        val degenerate = computeViewportResize(
+            current = ViewportState(2f, Offset(50f, 50f)),
+            pageWidth = 0f,
+            pageHeight = 0f,
+            quarterTurns = 0,
+            viewportWidth = 100f,
+            viewportHeight = 100f,
+            newViewportWidth = 100f,
+            newViewportHeight = 100f,
+        )
+        assertEquals(Offset.Zero, degenerate.scroll)
+    }
+
+    @Test fun orthoLockSnapsToEveryCardinalAndDiagonalAngle() {
+        val origin = PlanPoint(10.0, 20.0)
+        val targets = listOf(
+            PlanPoint(110.0, 20.0),
+            PlanPoint(110.0, 120.0),
+            PlanPoint(10.0, 120.0),
+            PlanPoint(-90.0, 120.0),
+            PlanPoint(-90.0, 20.0),
+            PlanPoint(-90.0, -80.0),
+            PlanPoint(10.0, -80.0),
+            PlanPoint(110.0, -80.0),
+        )
+        targets.forEach { target ->
+            val actual = constrainOrtho(origin, target)
+            assertEquals(target.x, actual.x, 1e-6)
+            assertEquals(target.y, actual.y, 1e-6)
+        }
+    }
+
+    @Test fun orthoLockChoosesTheNearest45DegreeIncrementAndPreservesLength() {
+        val horizontal = constrainOrtho(PlanPoint(0.0, 0.0), PlanPoint(100.0, 10.0))
+        assertEquals(100.498756, horizontal.x, 1e-5)
+        assertEquals(0.0, horizontal.y, 1e-6)
+
+        val vertical = constrainOrtho(PlanPoint(4.0, -3.0), PlanPoint(5.0, 97.0))
+        assertEquals(4.0, vertical.x, 1e-6)
+        assertEquals(97.005, vertical.y, 1e-3)
+
+        val negative = constrainOrtho(PlanPoint(0.0, 0.0), PlanPoint(-100.0, -10.0))
+        assertEquals(-100.498756, negative.x, 1e-5)
+        assertEquals(0.0, negative.y, 1e-6)
+    }
+
+    @Test fun orthoLockReturnsTheOriginForAZeroLengthSpan() {
+        val origin = PlanPoint(-12.0, 42.0)
+        assertEquals(origin, constrainOrtho(origin, origin))
+    }
+
+    @Test fun loupePrefersTopLeftThenAvoidsTheFingerAndOccludingChrome() {
+        val viewport = Size(400f, 300f)
+        val clear = chooseLoupePlacement(
+            viewport = viewport,
+            finger = Offset(360f, 260f),
+            desiredRadius = 40f,
+            margin = 10f,
+        )
+        assertEquals(LoupeCorner.TOP_LEFT, clear?.corner)
+        assertEquals(Offset(50f, 50f), clear?.center)
+
+        val topRight = chooseLoupePlacement(
+            viewport = viewport,
+            finger = Offset(50f, 50f),
+            desiredRadius = 40f,
+            margin = 10f,
+            fingerClearance = 24f,
+        )
+        assertEquals(LoupeCorner.TOP_RIGHT, topRight?.corner)
+        assertEquals(Offset(350f, 50f), topRight?.center)
+
+        val bottomLeft = chooseLoupePlacement(
+            viewport = viewport,
+            finger = Offset(50f, 50f),
+            desiredRadius = 40f,
+            margin = 10f,
+            fingerClearance = 24f,
+            occlusions = listOf(Rect(300f, 0f, 400f, 300f)),
+        )
+        assertEquals(LoupeCorner.BOTTOM_LEFT, bottomLeft?.corner)
+        assertEquals(Offset(50f, 250f), bottomLeft?.center)
+    }
+
+    @Test fun loupeAvoidsContextualCardsAndReturnsNullWhenNoSafeCornerExists() {
+        val placement = chooseLoupePlacement(
+            viewport = Size(400f, 300f),
+            finger = Offset(50f, 50f),
+            desiredRadius = 40f,
+            margin = 10f,
+            fingerClearance = 24f,
+            occlusions = listOf(
+                Rect(300f, 0f, 400f, 180f),
+                Rect(0f, 220f, 260f, 250f),
+            ),
+        )
+        assertEquals(LoupeCorner.BOTTOM_LEFT, placement?.corner)
+        // Shrinking keeps the disc below the floating contextual card.
+        assertTrue((placement?.radius ?: 40f) < 40f)
+
+        val nowhere = chooseLoupePlacement(
+            viewport = Size(220f, 180f),
+            finger = Offset(110f, 90f),
+            desiredRadius = 50f,
+            margin = 8f,
+            fingerClearance = 24f,
+            occlusions = listOf(Rect(0f, 0f, 220f, 180f)),
+        )
+        assertNull(nowhere)
     }
 
     @Test fun prefsDefaultToPointAimingForPrecisionToolsAndDragForMarkup() {

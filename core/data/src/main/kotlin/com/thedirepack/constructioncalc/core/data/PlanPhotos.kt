@@ -125,6 +125,21 @@ class PlanPhotos internal constructor(
         throw IOException("This photo is too large to decode on this device.", lastOom)
     }
 
+    /**
+     * Imports an already-encoded JPEG or PNG image (for example one extracted from an embedded
+     * PDF annotation), validates its header and optional [expectedHash], and stores it by hash.
+     */
+    fun importBytes(data: ByteArray, expectedHash: String? = null): String {
+        val staged = stage(data.inputStream(), expectedHash = expectedHash, checkHeader = true)
+        try {
+            StorageMaintenance.retainImportedMedia(photos = listOf(staged.sha256))
+            commit(staged)
+            return staged.sha256
+        } finally {
+            staged.temp.delete()
+        }
+    }
+
     internal class StagedPhoto(val sha256: String, internal val temp: File)
 
     internal fun stage(

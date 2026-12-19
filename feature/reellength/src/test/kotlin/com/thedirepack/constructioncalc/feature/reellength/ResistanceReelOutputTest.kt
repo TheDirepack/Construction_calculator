@@ -95,6 +95,10 @@ class ResistanceReelOutputTest {
 
         val badTemp = reelLengthOutput(ReelLengthInputs(measuredResistance = "1", conductorTempC = "abc"), AppSettings())
         assertTrue(badTemp.notices.any { it.level == NoticeLevel.ERROR })
+
+        val overflowing = reelLengthOutput(ReelLengthInputs(measuredResistance = "1" + "0".repeat(307)), AppSettings())
+        assertTrue(overflowing.results.isEmpty())
+        assertTrue(overflowing.notices.any { it.level == NoticeLevel.ERROR })
     }
 
     @Test fun cableNeededChecksTheReelInEitherMethod() {

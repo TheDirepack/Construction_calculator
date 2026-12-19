@@ -44,6 +44,12 @@ import com.thedirepack.constructioncalc.core.data.PlanFiles
 import com.thedirepack.constructioncalc.core.data.PlanSymbols
 import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.data.ToolBackup
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionFeedbackStore
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import com.thedirepack.constructioncalc.core.data.activeTarget
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PathSegment
@@ -82,7 +88,30 @@ object DrawingsTool : ToolModule {
     override val icon = CoreR.drawable.ic_straighten
     override val hasSettings = true
 
-    override fun backup(context: Context): ToolBackup = PlanSymbols(context.applicationContext).backup
+    override fun backup(context: Context): ToolBackup {
+        val symbols = PlanSymbols(context.applicationContext).backup
+        val feedback = DetectionFeedbackStore(context.applicationContext)
+        return object : ToolBackup {
+            override fun export(): kotlinx.serialization.json.JsonElement? = buildJsonObject {
+                symbols.export()?.let { put("plan_symbols", it) }
+                feedback.exportDocument()?.let { put("detection_feedback", it) }
+            }.takeIf { it.isNotEmpty() }
+
+            override fun import(
+                data: kotlinx.serialization.json.JsonElement,
+                replace: Boolean,
+            ) {
+                val parts = data as? kotlinx.serialization.json.JsonObject
+                    ?: throw IllegalArgumentException("Unsupported Drawings backup format.")
+                parts["plan_symbols"]?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.let {
+                    symbols.import(it, replace)
+                }
+                parts["detection_feedback"]?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.let {
+                    feedback.importDocument(it, replace)
+                }
+            }
+        }
+    }
 
     @Composable
     override fun Content(host: ToolHost) = DrawingsScreen(host)

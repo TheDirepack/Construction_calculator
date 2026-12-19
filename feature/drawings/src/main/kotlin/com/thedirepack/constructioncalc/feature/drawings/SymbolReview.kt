@@ -2,13 +2,12 @@ package com.thedirepack.constructioncalc.feature.drawings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -125,47 +124,9 @@ internal fun RecognizeDialog(
     val ready = status is DetectorStatus.Ready
     var choice by rememberSaveable { mutableStateOf(RecognizeChoice.PAGE) }
     val (picked, toggle) = rememberPageSelection(setOf(page))
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Recognize symbols") },
-        text = {
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (!ready) {
-                    Text(
-                        "Symbol recognition isn't installed on this device yet. When the recognition model is " +
-                            "available, this finds every catalog device on a page and adds it for you to review.",
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                    Text("Place symbols by hand with the Symbol tool in the meantime.", style = MaterialTheme.typography.bodySmall)
-                    HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                } else {
-                    Text(
-                        "Found symbols are added as pending marks. Only the ones you accept are counted.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                RecognizeChoice.entries.filter { it != RecognizeChoice.ALL_DRAWINGS || drawingCount > 1 }.forEach { option ->
-                    Row(
-                        Modifier.fillMaxWidth().selectable(selected = choice == option, enabled = ready, onClick = { choice = option }),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = choice == option, onClick = null, enabled = ready)
-                        Text(
-                            when (option) {
-                                RecognizeChoice.PAGE -> "${option.label} (${labels[page]?.number?.takeIf(String::isNotBlank) ?: "page ${page + 1}"})"
-                                RecognizeChoice.ALL_PAGES -> "${option.label} ($pageCount)"
-                                RecognizeChoice.ALL_DRAWINGS -> "${option.label} ($drawingCount)"
-                                RecognizeChoice.PICK -> if (choice == option) "${option.label} (${picked.size} selected)" else option.label
-                            },
-                            Modifier.padding(start = 4.dp),
-                        )
-                    }
-                }
-                if (ready && choice == RecognizeChoice.PICK) {
-                    PageThumbnailGrid(file, pageCount, current = page, labels = labels, selected = picked, onToggle = toggle)
-                }
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = "Recognize symbols",
         confirmButton = {
             if (ready) {
                 TextButton(
@@ -186,7 +147,55 @@ internal fun RecognizeDialog(
             }
         },
         dismissButton = if (ready) ({ TextButton(onClick = onDismiss) { Text("Cancel") } }) else null,
-    )
+        // The page picker is a lazy grid, so the body gives it the leftover height instead of
+        // scrolling it (a lazy list cannot be nested in a vertical scroll).
+        scrollBody = false,
+    ) {
+        if (!ready) {
+            val message = if (status is DetectorStatus.Failed) {
+                status.message
+            } else {
+                "Symbol recognition isn't installed on this device yet. When the recognition model is " +
+                    "available, this finds every catalog device on a page and adds it for you to review."
+            }
+            Text(message, color = MaterialTheme.colorScheme.error)
+            Text("Place symbols by hand with the Symbol tool in the meantime.", style = MaterialTheme.typography.bodySmall)
+            HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        } else {
+            Text(
+                "Found symbols are added as pending marks. Only the ones you accept are counted.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        RecognizeChoice.entries.filter { it != RecognizeChoice.ALL_DRAWINGS || drawingCount > 1 }.forEach { option ->
+            Row(
+                Modifier.fillMaxWidth().selectable(selected = choice == option, enabled = ready, onClick = { choice = option }),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = choice == option, onClick = null, enabled = ready)
+                Text(
+                    when (option) {
+                        RecognizeChoice.PAGE -> "${option.label} (${labels[page]?.number?.takeIf(String::isNotBlank) ?: "page ${page + 1}"})"
+                        RecognizeChoice.ALL_PAGES -> "${option.label} ($pageCount)"
+                        RecognizeChoice.ALL_DRAWINGS -> "${option.label} ($drawingCount)"
+                        RecognizeChoice.PICK -> if (choice == option) "${option.label} (${picked.size} selected)" else option.label
+                    },
+                    Modifier.padding(start = 4.dp),
+                )
+            }
+        }
+        if (ready && choice == RecognizeChoice.PICK) {
+            PageThumbnailGrid(
+                file = file,
+                pageCount = pageCount,
+                current = page,
+                labels = labels,
+                selected = picked,
+                onToggle = toggle,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
 }
 
 /** Progress of a recognition run; it runs off the main thread and Stop keeps what was found. */
@@ -215,6 +224,7 @@ internal fun RecognitionProgressDialog(progress: RecognitionProgress?, onCancel:
 }
 
 /** Pending detections on this page by device: accept, reject or change a whole class at once. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SymbolReviewDialog(
     drawing: PlanDrawing,
@@ -230,44 +240,9 @@ internal fun SymbolReviewDialog(
     val rejected = remember(drawing.marks, page) {
         drawing.marks.count { it.page == page && it.symbol?.reviewState == PlanReviewState.REJECTED }
     }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Review symbols") },
-        text = {
-            Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (groups.isEmpty()) Text("Nothing to review on this page.")
-                else Text("Orange marks are recognized symbols. They count once accepted.", style = MaterialTheme.typography.bodySmall)
-                if (elsewhere > 0) Text("$elsewhere more pending on other pages.", style = MaterialTheme.typography.bodySmall)
-                groups.forEach { (deviceId, marks) ->
-                    HorizontalDivider()
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DevicePreview(deviceId, drawing.customSymbols)
-                        Column(Modifier.weight(1f)) {
-                            Text(PlanSymbolCounts.name(drawing, deviceId), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            val confidences = marks.mapNotNull { it.symbol?.confidence }
-                            val detail = if (confidences.isEmpty()) "${marks.size} pending"
-                            else "${marks.size} pending · ${(confidences.min() * 100).toInt()}–${(confidences.max() * 100).toInt()}% sure"
-                            Text(detail, style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                    if (editable) {
-                        Row {
-                            TextButton(onClick = { onEdit { SymbolReview.decideClass(it, page, deviceId, PlanReviewState.ACCEPTED) } }) {
-                                Text("Accept all ${marks.size}")
-                            }
-                            TextButton(onClick = { onEdit { SymbolReview.decideClass(it, page, deviceId, PlanReviewState.REJECTED) } }) {
-                                Text("Reject all")
-                            }
-                            TextButton(onClick = { onChangeClass(deviceId) }) { Text("Change class") }
-                        }
-                    }
-                }
-                if (editable && rejected > 0) {
-                    HorizontalDivider()
-                    TextButton(onClick = { onEdit { SymbolReview.clearRejected(it, page) } }) { Text("Remove $rejected rejected mark(s)") }
-                }
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = "Review symbols",
         confirmButton = {
             Row {
                 if (groups.isNotEmpty()) TextButton(onClick = onNext) { Text("Review one by one") }
@@ -277,5 +252,38 @@ internal fun SymbolReviewDialog(
                 TextButton(onClick = onDismiss) { Text("Close") }
             }
         },
-    )
+    ) {
+        if (groups.isEmpty()) Text("Nothing to review on this page.")
+        else Text("Orange marks are recognized symbols. They count once accepted.", style = MaterialTheme.typography.bodySmall)
+        if (elsewhere > 0) Text("$elsewhere more pending on other pages.", style = MaterialTheme.typography.bodySmall)
+        groups.forEach { (deviceId, marks) ->
+            HorizontalDivider()
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DevicePreview(deviceId, drawing.customSymbols)
+                Column(Modifier.weight(1f)) {
+                    Text(PlanSymbolCounts.name(drawing, deviceId), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val confidences = marks.mapNotNull { it.symbol?.confidence }
+                    val detail = if (confidences.isEmpty()) "${marks.size} pending"
+                    else "${marks.size} pending · ${(confidences.min() * 100).toInt()}–${(confidences.max() * 100).toInt()}% sure"
+                    Text(detail, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            if (editable) {
+                // FlowRow keeps the three class actions reachable on narrow widths.
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { onEdit { SymbolReview.decideClass(it, page, deviceId, PlanReviewState.ACCEPTED) } }) {
+                        Text("Accept all ${marks.size}")
+                    }
+                    TextButton(onClick = { onEdit { SymbolReview.decideClass(it, page, deviceId, PlanReviewState.REJECTED) } }) {
+                        Text("Reject all")
+                    }
+                    TextButton(onClick = { onChangeClass(deviceId) }) { Text("Change class") }
+                }
+            }
+        }
+        if (editable && rejected > 0) {
+            HorizontalDivider()
+            TextButton(onClick = { onEdit { SymbolReview.clearRejected(it, page) } }) { Text("Remove $rejected rejected mark(s)") }
+        }
+    }
 }

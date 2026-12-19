@@ -94,7 +94,13 @@ class BackupService internal constructor(
             },
             toolData = if (sections.toolData) {
                 // Export failures abort the backup instead of silently saving an incomplete one.
-                toolBackups.mapNotNull { (id, backup) -> backup.export()?.let { id to it } }.toMap()
+                toolBackups.mapNotNull { (id, backup) ->
+                    try {
+                        backup.export()?.let { id to it }
+                    } catch (error: Exception) {
+                        throw IOException("Couldn't export tool data for $id.", error)
+                    }
+                }.toMap()
             } else {
                 emptyMap()
             },

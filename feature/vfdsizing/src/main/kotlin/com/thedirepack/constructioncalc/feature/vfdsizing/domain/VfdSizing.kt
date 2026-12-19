@@ -186,7 +186,7 @@ object VfdSizing {
             flc, minOutput, overloadOutput, normalDutyRating, inputBasis, inputRequired, outputRequired,
             breakerCalc, fuseCalc, disconnectMin, singlePhaseGuidance, overloadMax, nameplatePercent,
         )
-        if (derived.any { !it.isFinite() }) return null
+        if (derived.any { !it.isFinite() || it <= 0.0 }) return null
         return VfdResult(
             tableFlc = flc,
             minDriveOutputAmps = minOutput,

@@ -47,6 +47,7 @@ private class FakePages(private val pages: List<List<Glyph>>, private val w: Dou
 private class FakeDetector(override val config: DetectorConfig, private val onTile: () -> Unit = {}) : SymbolDetector {
     var calls = 0
     override val status = DetectorStatus.Ready("fake")
+    override val manifest: DetectorModelManifest? = null
     override fun detect(tile: TileImage): List<RawDetection> {
         calls++
         onTile()

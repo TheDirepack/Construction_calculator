@@ -4,9 +4,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
@@ -20,6 +24,7 @@ import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
+import com.thedirepack.constructioncalc.core.model.PlanOverlayAlignment
 import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
@@ -109,7 +114,7 @@ object PlanExports {
         dashCache.evictAll()
     }
 
-    private fun validateSourcePdf(source: File) {
+    internal fun validateSourcePdf(source: File) {
         if (!source.isFile) throw IOException("The original PDF is missing. Re-import it and try again.")
         val head = source.inputStream().use { it.readNBytesCompat(PlanFiles.PDF_HEADER_WINDOW) }
         PlanFiles.pdfHeaderProblem(head)?.let { throw IOException(it) }
@@ -119,6 +124,44 @@ object PlanExports {
         val bytes = DrawingJson.encode(drawing).encodeToByteArray()
         if (bytes.size > PlanFiles.MAX_JSON_BYTES) throw IOException("Drawing JSON is too large to export.")
         out.write(bytes)
+    }
+
+    /**
+     * Exports the drawing's markups as Bluebeam-compatible ISO 32000 annotations embedded in a copy
+     * of [source] (the original file is never modified; the copy is written to [out]). When
+     * [pageIndex] is non-null, only that 0-based sheet is exported as a standalone 1-page PDF. The
+     * result opens in Bluebeam Revu with live count groups, calibrated measurements, review
+     * statuses, and renders correctly everywhere because every annotation carries an appearance
+     * stream.
+     */
+    fun writeBluebeamPdf(
+        source: File,
+        drawing: PlanDrawing,
+        out: OutputStream,
+        formatLength: (Quantity) -> String,
+        cacheDir: File = File(System.getProperty("java.io.tmpdir") ?: "."),
+        initPdfBox: () -> Unit = {},
+        pageIndex: Int? = null,
+        loadPhoto: ((String) -> ByteArray?)? = null,
+    ) {
+        validateSourcePdf(source)
+        initPdfBox()
+        PDDocument.load(source, pdfBoxMemory(cacheDir, source.length())).use { original ->
+            original.isAllSecurityToBeRemoved = true
+            BluebeamPdfWriter.annotate(
+                original,
+                drawing,
+                formatLength,
+                pageIndex = pageIndex,
+                loadPhoto = loadPhoto,
+            )
+            if (pageIndex != null) {
+                for (i in original.numberOfPages - 1 downTo 0) {
+                    if (i != pageIndex) original.removePage(i)
+                }
+            }
+            original.save(out)
+        }
     }
 
     /** Adds a vector form to each marked source page. The PDF in project storage is never written. */
@@ -506,6 +549,266 @@ object PlanExports {
         throw IOException("Not enough memory to export this sheet image.", lastOom)
     }
 
+    /**
+     * Exports a flattened single-page revision comparison PDF: [basePage] of [baseFile] rendered in
+     * grayscale with [overlayPage] of [overlayFile] tinted blue and composited via
+     * [PorterDuff.Mode.DARKEN] using [alignment]. Retries at 1024px if 2048px exhausts memory.
+     */
+    fun writeRevisionOverlayPdf(
+        baseFile: File,
+        basePage: Int,
+        overlayFile: File,
+        overlayPage: Int,
+        alignment: PlanOverlayAlignment,
+        out: OutputStream,
+        headerLabel: String? = null,
+    ) {
+        validateSourcePdf(baseFile)
+        validateSourcePdf(overlayFile)
+        if (basePage < 0) throw IOException("Base sheet refers to missing PDF page ${basePage + 1}.")
+        if (overlayPage < 0) throw IOException("Overlay sheet refers to missing PDF page ${overlayPage + 1}.")
+
+        withPdfRenderer(baseFile) { baseRenderer ->
+            if (basePage !in 0 until baseRenderer.pageCount) {
+                throw IOException("Base sheet refers to missing PDF page ${basePage + 1}.")
+            }
+            withPdfRenderer(overlayFile) { overlayRenderer ->
+                if (overlayPage !in 0 until overlayRenderer.pageCount) {
+                    throw IOException("Overlay sheet refers to missing PDF page ${overlayPage + 1}.")
+                }
+                baseRenderer.openPage(basePage).use { basePdfPage ->
+                    if (basePdfPage.width <= 0 || basePdfPage.height <= 0) {
+                        throw IOException("Base PDF page has invalid dimensions.")
+                    }
+                    overlayRenderer.openPage(overlayPage).use { overlayPdfPage ->
+                        if (overlayPdfPage.width <= 0 || overlayPdfPage.height <= 0) {
+                            throw IOException("Overlay PDF page has invalid dimensions.")
+                        }
+                        renderRevisionOverlayComposite(
+                            basePdfPage = basePdfPage,
+                            overlayPdfPage = overlayPdfPage,
+                            alignment = alignment,
+                            out = out,
+                            headerLabel = headerLabel,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private inline fun <T> withPdfRenderer(file: File, block: (PdfRenderer) -> T): T {
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = try {
+            PdfRenderer(descriptor)
+        } catch (oom: OutOfMemoryError) {
+            descriptor.close()
+            throw IOException("Not enough memory to render this PDF.", oom)
+        } catch (error: Throwable) {
+            descriptor.close()
+            throw error
+        }
+        return renderer.use(block)
+    }
+
+    private fun renderRevisionOverlayComposite(
+        basePdfPage: PdfRenderer.Page,
+        overlayPdfPage: PdfRenderer.Page,
+        alignment: PlanOverlayAlignment,
+        out: OutputStream,
+        headerLabel: String?,
+    ) {
+        val baseW = basePdfPage.width.toFloat()
+        val baseH = basePdfPage.height.toFloat()
+        val ovlW = overlayPdfPage.width.toFloat()
+        val ovlH = overlayPdfPage.height.toFloat()
+        var lastOom: OutOfMemoryError? = null
+
+        for (maxPx in floatArrayOf(2048f, 1024f)) {
+            var baseBitmap: Bitmap? = null
+            var overlayBitmap: Bitmap? = null
+            var compositeBitmap: Bitmap? = null
+            try {
+                val (baseBmpW, baseBmpH) = boundedRenderSize(baseW, baseH, maxPx)
+                val (ovlBmpW, ovlBmpH) = boundedRenderSize(ovlW, ovlH, maxPx)
+
+                baseBitmap = Bitmap.createBitmap(baseBmpW, baseBmpH, Bitmap.Config.ARGB_8888)
+                baseBitmap.eraseColor(Color.WHITE)
+                val baseRenderMatrix = android.graphics.Matrix().apply {
+                    setScale(baseBmpW / baseW, baseBmpH / baseH)
+                }
+                basePdfPage.render(baseBitmap, null, baseRenderMatrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+                compositeBitmap = Bitmap.createBitmap(baseBmpW, baseBmpH, Bitmap.Config.ARGB_8888)
+                compositeBitmap.eraseColor(Color.WHITE)
+                val canvas = Canvas(compositeBitmap)
+
+                val grayscalePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+                }
+                canvas.drawBitmap(baseBitmap, 0f, 0f, grayscalePaint)
+                baseBitmap.recycle()
+                baseBitmap = null
+
+                overlayBitmap = Bitmap.createBitmap(ovlBmpW, ovlBmpH, Bitmap.Config.ARGB_8888)
+                overlayBitmap.eraseColor(Color.WHITE)
+                val ovlRenderMatrix = android.graphics.Matrix().apply {
+                    setScale(ovlBmpW / ovlW, ovlBmpH / ovlH)
+                }
+                overlayPdfPage.render(overlayBitmap, null, ovlRenderMatrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+
+                val overlayTransform = android.graphics.Matrix().apply {
+                    setValues(
+                        revisionOverlayTransformValues(
+                            basePageWidth = baseW,
+                            basePageHeight = baseH,
+                            baseBitmapWidth = baseBmpW,
+                            baseBitmapHeight = baseBmpH,
+                            overlayPageWidth = ovlW,
+                            overlayPageHeight = ovlH,
+                            overlayBitmapWidth = ovlBmpW,
+                            overlayBitmapHeight = ovlBmpH,
+                            alignment = alignment,
+                        ),
+                    )
+                }
+                val overlayPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    colorFilter = ColorMatrixColorFilter(ColorMatrix(blueTintColorMatrixValues()))
+                    xfermode = PorterDuffXfermode(PorterDuff.Mode.DARKEN)
+                    alpha = (alignment.opacity.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+                }
+                canvas.drawBitmap(overlayBitmap, overlayTransform, overlayPaint)
+                overlayBitmap.recycle()
+                overlayBitmap = null
+
+                val staged = runCatching { File.createTempFile("plan-rev-overlay-", ".pdf") }.getOrNull()
+                if (staged != null) {
+                    try {
+                        staged.outputStream().use { writeRevisionOverlayPage(compositeBitmap, baseW, baseH, headerLabel, it) }
+                        staged.inputStream().use { it.copyTo(out) }
+                    } finally {
+                        staged.delete()
+                    }
+                } else {
+                    writeRevisionOverlayPage(compositeBitmap, baseW, baseH, headerLabel, out)
+                }
+                return
+            } catch (oom: OutOfMemoryError) {
+                lastOom = oom
+            } finally {
+                if (baseBitmap != null && !baseBitmap.isRecycled) baseBitmap.recycle()
+                if (overlayBitmap != null && !overlayBitmap.isRecycled) overlayBitmap.recycle()
+                if (compositeBitmap != null && !compositeBitmap.isRecycled) compositeBitmap.recycle()
+            }
+        }
+        throw IOException("Not enough memory to export this revision overlay.", lastOom)
+    }
+
+    private fun writeRevisionOverlayPage(
+        bitmap: Bitmap,
+        baseWidth: Float,
+        baseHeight: Float,
+        headerLabel: String?,
+        out: OutputStream,
+    ) {
+        val cleanHeader = headerLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val headerHeight = if (cleanHeader != null) 28 else 0
+        val pageWidth = if (cleanHeader != null) {
+            maxOf(180, ceil(baseWidth).toInt())
+        } else {
+            ceil(baseWidth).toInt().coerceAtLeast(1)
+        }
+        val pageHeight = ceil(baseHeight).toInt().coerceAtLeast(1) + headerHeight
+        val left = (pageWidth - baseWidth) / 2f
+        val document = PdfDocument()
+        try {
+            val page = document.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create())
+            try {
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                if (cleanHeader != null) {
+                    paint.color = Color.WHITE
+                    paint.style = Paint.Style.FILL
+                    page.canvas.drawRect(0f, 0f, pageWidth.toFloat(), headerHeight.toFloat(), paint)
+                    paint.color = 0xFF155CBD.toInt()
+                    paint.typeface = Typeface.DEFAULT_BOLD
+                    paint.textSize = 11f
+                    paint.textScaleX = 1f
+                    paint.textScaleX = min(1f, (pageWidth - 16f) / paint.measureText(cleanHeader).coerceAtLeast(1f))
+                    page.canvas.drawText(cleanHeader, 8f, 18f, paint)
+                    paint.textScaleX = 1f
+                    paint.color = 0xFFD0D7DE.toInt()
+                    paint.strokeWidth = 1f
+                    page.canvas.drawLine(0f, headerHeight - 0.5f, pageWidth.toFloat(), headerHeight - 0.5f, paint)
+                }
+                page.canvas.drawBitmap(
+                    bitmap,
+                    null,
+                    RectF(left, headerHeight.toFloat(), left + baseWidth, headerHeight + baseHeight),
+                    paint,
+                )
+            } finally {
+                document.finishPage(page)
+            }
+            document.writeTo(out)
+        } finally {
+            document.close()
+        }
+    }
+
+    internal fun boundedRenderSize(width: Float, height: Float, maxPx: Float): Pair<Int, Int> {
+        require(width.isFinite() && height.isFinite() && width > 0f && height > 0f)
+        require(maxPx.isFinite() && maxPx >= 1f)
+        val scale = min(3f, maxPx / maxOf(width, height))
+        val cap = maxPx.toInt().coerceAtLeast(1)
+        val bmpW = (width * scale).roundToInt().coerceIn(1, cap)
+        val bmpH = (height * scale).roundToInt().coerceIn(1, cap)
+        return bmpW to bmpH
+    }
+
+    internal fun revisionOverlayTransformValues(
+        basePageWidth: Float,
+        basePageHeight: Float,
+        baseBitmapWidth: Int,
+        baseBitmapHeight: Int,
+        overlayPageWidth: Float,
+        overlayPageHeight: Float,
+        overlayBitmapWidth: Int,
+        overlayBitmapHeight: Int,
+        alignment: PlanOverlayAlignment,
+    ): FloatArray {
+        val sx0 = overlayPageWidth / overlayBitmapWidth.toFloat()
+        val sy0 = overlayPageHeight / overlayBitmapHeight.toFloat()
+        val sx1 = baseBitmapWidth.toFloat() / basePageWidth
+        val sy1 = baseBitmapHeight.toFloat() / basePageHeight
+        val radians = Math.toRadians(alignment.rotationDegrees.toDouble())
+        val a = (alignment.scale * cos(radians)).toFloat()
+        val b = (alignment.scale * sin(radians)).toFloat()
+        return floatArrayOf(
+            sx1 * a * sx0, -sx1 * b * sy0, sx1 * alignment.offsetX,
+            sy1 * b * sx0, sy1 * a * sy0, sy1 * alignment.offsetY,
+            0f, 0f, 1f,
+        )
+    }
+
+    /** Maps grayscale luminance [0..255] onto [#155CBD .. white] so white background stays neutral under DARKEN. */
+    internal fun blueTintColorMatrixValues(): FloatArray {
+        val lumR = 0.299f
+        val lumG = 0.587f
+        val lumB = 0.114f
+        val targetR = 21f
+        val targetG = 92f
+        val targetB = 189f
+        val kR = 1f - targetR / 255f
+        val kG = 1f - targetG / 255f
+        val kB = 1f - targetB / 255f
+        return floatArrayOf(
+            kR * lumR, kR * lumG, kR * lumB, 0f, targetR,
+            kG * lumR, kG * lumG, kG * lumB, 0f, targetG,
+            kB * lumR, kB * lumG, kB * lumB, 0f, targetB,
+            0f, 0f, 0f, 1f, 0f,
+        )
+    }
+
     internal fun writeSheetPdf(
         sourceFile: File,
         cacheDir: File,
@@ -776,7 +1079,7 @@ object PlanExports {
         }
     }
 
-    private fun measureHelveticaBoldPoints(text: String, fontSize: Float): Float {
+    internal fun measureHelveticaBoldPoints(text: String, fontSize: Float): Float {
         var total = 0
         for (ch in text) {
             val code = ch.code
@@ -900,7 +1203,7 @@ object PlanExports {
     }
 }
 
-private val HELVETICA_BOLD_WIDTHS = intArrayOf(
+internal val HELVETICA_BOLD_WIDTHS = intArrayOf(
     278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278,
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
     975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,

@@ -21,4 +21,9 @@ class VfdSizingEdgeCaseTest {
         assertTrue(VfdSizing.problems(hugeFla).any { "too large" in it })
         assertNull(VfdSizing.calculate(hugeFla))
     }
+
+    @Test fun rejectsCurrentCalculationsThatOverflowDouble() {
+        assertNull(VfdSizing.calculate(base.copy(nameplateFla = Double.MAX_VALUE)))
+        assertNull(VfdSizing.calculate(base.copy(driveInputAmps = Double.MAX_VALUE)))
+    }
 }

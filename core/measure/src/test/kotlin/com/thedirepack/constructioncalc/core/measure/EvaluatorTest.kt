@@ -128,6 +128,15 @@ class EvaluatorTest {
         assertThrows<CalcException.Syntax> { eval("√ − 4") } // negative rejected
     }
 
+    @Test fun squareRootScalesValuesOutsideDoubleRange() {
+        val huge = BigInteger.TEN.pow(400) + BigInteger.ONE
+        val hugeRoot = Evaluator.applySqrt(Quantity.number(Rational.of(huge))).value
+        assertEquals(1.0, (hugeRoot / Rational.of(BigInteger.TEN.pow(200))).toDouble(), 1e-15)
+
+        val tinyRoot = Evaluator.applySqrt(Quantity.number(Rational.of(BigInteger.ONE, huge))).value
+        assertEquals(1.0, (tinyRoot * Rational.of(BigInteger.TEN.pow(200))).toDouble(), 1e-15)
+    }
+
     @Test fun mixedMetricAndImperialArithmetic() {
         // 25.4 mm == 1" exact
         assertEquals(Quantity.inches(Rational.of(1)), eval("25.4mm"))

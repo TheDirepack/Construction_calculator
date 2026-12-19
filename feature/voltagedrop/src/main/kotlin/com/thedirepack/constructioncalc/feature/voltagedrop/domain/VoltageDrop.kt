@@ -184,12 +184,19 @@ object VoltageDrop {
         val z = impedancePerKft(request.size, request.material, request.method, request.conduit, request.powerFactor, request.stranding)!!
         val drop = dropVolts(request.system, request.amps, request.lengthFeet, z, request.parallelSets)
         val percent = 100 * drop / request.volts
+        val voltsAtLoad = request.volts - drop
+        val maxLength = maxLengthFeet(request.system, request.volts, request.amps, z, request.parallelSets, request.targetPercent)
+        if (!drop.isFinite() || drop <= 0.0 || !percent.isFinite() || !voltsAtLoad.isFinite() ||
+            !maxLength.isFinite() || maxLength <= 0.0
+        ) {
+            return null
+        }
         return VoltageDropResult(
             dropVolts = drop,
             percent = percent,
-            voltsAtLoad = request.volts - drop,
+            voltsAtLoad = voltsAtLoad,
             ohmsPerKft = z,
-            maxLengthFeet = maxLengthFeet(request.system, request.volts, request.amps, z, request.parallelSets, request.targetPercent),
+            maxLengthFeet = maxLength,
             meetsTarget = percent <= request.targetPercent + 1e-9,
         )
     }

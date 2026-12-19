@@ -54,6 +54,17 @@ class PlanPhotosTest {
         }
     }
 
+    @Test fun importsEncodedEmbeddedBytesAndVerifiesTheirHash() {
+        val dir = temp.newFolder("embedded-photos")
+        val photos = PlanPhotos(dir)
+        val hash = sha256(pngSample)
+        assertEquals(hash, photos.importBytes(pngSample, expectedHash = hash))
+        assertArrayEquals(pngSample, photos.file(hash).readBytes())
+        assertThrows(IOException::class.java) {
+            photos.importBytes(jpegSample, expectedHash = hash)
+        }
+    }
+
     @Test fun garbageCollectDeletesOnlyOrphanPhotos() {
         val dir = temp.newFolder("gc-photos")
         val keptHash = "a".repeat(64)

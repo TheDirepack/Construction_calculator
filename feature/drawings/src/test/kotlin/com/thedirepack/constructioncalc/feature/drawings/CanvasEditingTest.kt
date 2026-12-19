@@ -2,6 +2,7 @@ package com.thedirepack.constructioncalc.feature.drawings
 
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
+import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -196,5 +197,48 @@ class CanvasEditingTest {
         assertNull(extracted.fillColor)
         assertEquals(0f, extracted.fillOpacity, 1e-6f)
         assertFalse(plainCallout.fillOpacity > 0f)
+    }
+
+    @Test fun marksInSelectionRectHandlesEmptyPartialInvertedAndMultiPage() {
+        val mInside = PlanMark(id = "inside", page = 0, kind = PlanMarkKind.TEXT, points = listOf(PlanPoint(50.0, 50.0)))
+        // Two-point mark whose center is (35, 35) -> inside [20..80, 20..80]
+        val mSpanInside = PlanMark(
+            id = "span-in",
+            page = 0,
+            kind = PlanMarkKind.LINE,
+            points = listOf(PlanPoint(10.0, 10.0), PlanPoint(60.0, 60.0)),
+        )
+        val mOutside = PlanMark(id = "outside", page = 0, kind = PlanMarkKind.TEXT, points = listOf(PlanPoint(120.0, 120.0)))
+        val mOtherPage = PlanMark(id = "other-page", page = 1, kind = PlanMarkKind.TEXT, points = listOf(PlanPoint(50.0, 50.0)))
+        val all = listOf(mInside, mSpanInside, mOutside, mOtherPage)
+
+        // Empty list / no marks inside
+        assertEquals(emptySet<String>(), marksInSelectionRect(emptyList(), PlanPoint(0.0, 0.0), PlanPoint(100.0, 100.0)))
+        assertEquals(emptySet<String>(), marksInSelectionRect(all, PlanPoint(200.0, 200.0), PlanPoint(250.0, 250.0)))
+
+        // Partial selection on page 0 isolates page 1 even at identical coordinates
+        val expectedPage0 = setOf("inside", "span-in")
+        assertEquals(expectedPage0, marksInSelectionRect(all, PlanPoint(20.0, 20.0), PlanPoint(80.0, 80.0), page = 0))
+        assertEquals(setOf("other-page"), marksInSelectionRect(all, PlanPoint(20.0, 20.0), PlanPoint(80.0, 80.0), page = 1))
+
+        // Inverted corners (bottom-right -> top-left, top-right -> bottom-left, bottom-left -> top-right)
+        assertEquals(expectedPage0, marksInSelectionRect(all, PlanPoint(80.0, 80.0), PlanPoint(20.0, 20.0), page = 0))
+        assertEquals(expectedPage0, marksInSelectionRect(all, PlanPoint(80.0, 20.0), PlanPoint(20.0, 80.0), page = 0))
+        assertEquals(expectedPage0, marksInSelectionRect(all, PlanPoint(20.0, 80.0), PlanPoint(80.0, 20.0), page = 0))
+    }
+
+    @Test fun batchStatusCycleAndDeleteTargetOnlySelectedMarks() {
+        val a = PlanMark(id = "a", page = 0, kind = PlanMarkKind.CLOUD, points = listOf(PlanPoint(10.0, 10.0)), status = PlanMarkStatus.OPEN)
+        val b = PlanMark(id = "b", page = 0, kind = PlanMarkKind.TEXT, points = listOf(PlanPoint(20.0, 20.0)), status = PlanMarkStatus.IN_PROGRESS)
+        val c = PlanMark(id = "c", page = 0, kind = PlanMarkKind.LINE, points = listOf(PlanPoint(30.0, 30.0)), status = PlanMarkStatus.OPEN)
+
+        val cycled = cycleMarksStatus(listOf(a, b, c), setOf("a", "b"), now = 1_234L)
+        assertEquals(PlanMarkStatus.IN_PROGRESS, cycled[0].status)
+        assertEquals(1_234L, cycled[0].statusUpdatedAtEpochMs)
+        assertEquals(PlanMarkStatus.RESOLVED, cycled[1].status)
+        assertEquals(PlanMarkStatus.OPEN, cycled[2].status)
+
+        val remaining = deleteMarksByIds(cycled, setOf("a", "b"))
+        assertEquals(listOf(cycled[2]), remaining)
     }
 }

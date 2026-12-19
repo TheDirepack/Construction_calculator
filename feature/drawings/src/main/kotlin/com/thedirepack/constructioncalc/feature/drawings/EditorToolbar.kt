@@ -5,8 +5,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -43,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -54,6 +57,7 @@ import com.thedirepack.constructioncalc.core.ui.R as CoreR
 internal fun DrawingMode.iconRes(): Int = when (this) {
     DrawingMode.Navigate -> R.drawable.ic_plan_tool_pan
     DrawingMode.Measure -> R.drawable.ic_plan_tool_measure
+    DrawingMode.Area -> R.drawable.ic_plan_tool_area
     DrawingMode.Route -> R.drawable.ic_plan_tool_route
     DrawingMode.Adjust -> R.drawable.ic_plan_tool_select
     DrawingMode.Reference -> R.drawable.ic_plan_tool_calibrate
@@ -99,11 +103,20 @@ internal fun ToolTooltipIconButton(
             onClick = onClick,
             enabled = enabled,
             shape = RoundedCornerShape(12.dp),
-            color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+            color = Color.Transparent,
             contentColor = effectiveTint,
-            modifier = modifier.size(buttonSize),
+            // The hit target is never smaller than 48dp, even where the drawn button stays compact.
+            modifier = modifier
+                .size(maxOf(buttonSize, MIN_TOUCH_TARGET))
+                .semantics { this.selected = selected },
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            Box(
+                Modifier
+                    .size(buttonSize)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent),
+                contentAlignment = Alignment.Center,
+            ) {
                 Icon(
                     painter = painterResource(iconRes),
                     contentDescription = label,
@@ -131,6 +144,125 @@ internal fun ToolTooltipIconButton(
     }
 }
 
+/** Every interactive control in the editor offers at least this touch target. */
+internal val MIN_TOUCH_TARGET = 48.dp
+
+/**
+ * The 45°/90° ortho-lock toggle: spans, routes, lines, arrows, dimensions and measures snap to
+ * the nearest 45° increment off their anchor point while it is on.
+ */
+@Composable
+internal fun OrthoToggleChip(
+    locked: Boolean,
+    onLockedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    FilterChip(
+        selected = locked,
+        onClick = { onLockedChange(!locked) },
+        modifier = modifier.semantics {
+            contentDescription = if (locked) {
+                "Ortho-lock on: 45 degree steps. Tap to turn off."
+            } else {
+                "Ortho-lock off. Tap to snap to 45 degree steps."
+            }
+        },
+        leadingIcon = {
+            Icon(
+                painterResource(R.drawable.ic_plan_tool_line),
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
+        },
+        label = { Text("Ortho", maxLines = 1) },
+    )
+}
+
+/**
+ * The compact landscape title bar: sheet title and page counter on the left, the collapsed status
+ * popover and the editor actions on the right, in one row. It replaces the separate header and
+ * status bar rows, which cost the canvas about 40dp of height on a short screen.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun EditorCompactTopBar(
+    sheetTitle: String,
+    pageCounter: String,
+    onSheets: () -> Unit,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onSettings: () -> Unit,
+    onSearch: (() -> Unit)? = null,
+    status: @Composable () -> Unit,
+    overflow: @Composable () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(
+            onClick = onSheets,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                sheetTitle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Text(" · $pageCounter", maxLines = 1)
+            Icon(
+                painterResource(R.drawable.ic_plan_expand),
+                contentDescription = "Browse sheets",
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        status()
+        if (onSearch != null) {
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+                tooltip = { PlainTooltip { Text("Find in sheet") } },
+                state = rememberTooltipState(),
+            ) {
+                IconButton(onClick = onSearch) {
+                    Icon(painterResource(R.drawable.ic_plan_search), "Find in sheet")
+                }
+            }
+        }
+        TooltipBox(
+            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+            tooltip = { PlainTooltip { Text("Undo") } },
+            state = rememberTooltipState(),
+        ) {
+            IconButton(onClick = onUndo, enabled = canUndo) {
+                Icon(painterResource(R.drawable.ic_plan_undo), "Undo")
+            }
+        }
+        TooltipBox(
+            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+            tooltip = { PlainTooltip { Text("Redo") } },
+            state = rememberTooltipState(),
+        ) {
+            IconButton(onClick = onRedo, enabled = canRedo) {
+                Icon(painterResource(R.drawable.ic_plan_redo), "Redo")
+            }
+        }
+        overflow()
+        TooltipBox(
+            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+            tooltip = { PlainTooltip { Text("Drawing settings") } },
+            state = rememberTooltipState(),
+        ) {
+            IconButton(onClick = onSettings) {
+                Icon(painterResource(R.drawable.ic_plan_settings), "Drawing settings")
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun EditorHeader(
@@ -142,6 +274,7 @@ internal fun EditorHeader(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSettings: () -> Unit,
+    onSearch: (() -> Unit)? = null,
     overflow: @Composable () -> Unit,
 ) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -154,6 +287,17 @@ internal fun EditorHeader(
             )
             Text(" · $pageCounter", maxLines = 1)
             Icon(painterResource(R.drawable.ic_plan_expand), "Browse sheets", Modifier.size(18.dp))
+        }
+        if (onSearch != null) {
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+                tooltip = { PlainTooltip { Text("Find in sheet") } },
+                state = rememberTooltipState(),
+            ) {
+                IconButton(onClick = onSearch) {
+                    Icon(painterResource(R.drawable.ic_plan_search), "Find in sheet")
+                }
+            }
         }
         TooltipBox(
             positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
@@ -188,6 +332,7 @@ internal fun EditorHeader(
 
 @Composable
 internal fun EditorStatusBar(
+    mode: DrawingMode,
     revisionLabel: String,
     superseded: Boolean,
     onRevision: () -> Unit,
@@ -199,6 +344,8 @@ internal fun EditorStatusBar(
     onToggleScaleLock: () -> Unit,
     snapEnabled: Boolean,
     snapTarget: SnapTarget,
+    snapMapStatus: LineMapLoadStatus = LineMapLoadStatus.READY,
+    onRetrySnapMap: (() -> Unit)? = null,
     onSnapSelect: (enabled: Boolean, target: SnapTarget) -> Unit,
     stylusOnlyDraw: Boolean,
     stylusPressure: Boolean,
@@ -210,14 +357,128 @@ internal fun EditorStatusBar(
     onToggleTwoFingerUndo: (Boolean) -> Unit,
     returnLabel: String? = null,
     onReturn: (() -> Unit)? = null,
+    /** Ortho-lock state; when null the active tool has no angle to lock, so no control is offered. */
+    orthoLock: Boolean = false,
+    onOrthoLockChange: ((Boolean) -> Unit)? = null,
+    /**
+     * Quick-access chips (the markups list) rendered at the start of the status row. Compact
+     * landscape has no room for them: there the same actions live in the overflow menu, which the
+     * compact top bar also carries.
+     */
+    quickAccess: (@Composable () -> Unit)? = null,
+    /** Compact-height landscape: the chips collapse into one status popover beside the title. */
+    compact: Boolean = false,
 ) {
     var snapMenu by remember { mutableStateOf(false) }
     var stylusMenu by remember { mutableStateOf(false) }
+    var statusMenu by remember { mutableStateOf(false) }
+    // Snap is only claimed when the tool in use actually snaps; otherwise say so plainly.
+    val snapEffective = snapEnabled && mode.snaps
+    val snapShort = when {
+        !snapEffective -> "Off"
+        snapTarget == SnapTarget.CENTER -> "Center"
+        else -> "Edge"
+    }
+    // When snapping is on but this sheet has no line map, say so instead of silently not snapping.
+    val snapUnavailable = snapEffective && snapMapStatus == LineMapLoadStatus.UNAVAILABLE
+    val snapNote = when {
+        snapUnavailable -> " · none"
+        snapEffective && snapMapStatus == LineMapLoadStatus.LOADING -> " · …"
+        else -> ""
+    }
+    if (compact) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (returnLabel != null && onReturn != null) {
+                AssistChip(
+                    onClick = onReturn,
+                    leadingIcon = {
+                        Icon(painterResource(R.drawable.ic_plan_prev), contentDescription = "Return", Modifier.size(16.dp))
+                    },
+                    label = { Text(returnLabel, maxLines = 1) },
+                )
+            }
+            Box {
+                FilterChip(
+                    selected = statusMenu || snapUnavailable,
+                    onClick = { statusMenu = true },
+                    leadingIcon = {
+                        Icon(
+                            painterResource(R.drawable.ic_plan_layers),
+                            contentDescription = null,
+                            tint = if (snapUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("Status", maxLines = 1) },
+                    modifier = Modifier.semantics {
+                        contentDescription = "Editor status: revision $revisionLabel, scale $scaleLabel, " +
+                            "snap $snapShort$snapNote, ortho ${if (orthoLock) "on" else "off"}"
+                    },
+                )
+                DropdownMenu(statusMenu, onDismissRequest = { statusMenu = false }) {
+                    val close = { statusMenu = false }
+                    MenuItem("Sheet revision · $revisionLabel", close, R.drawable.ic_plan_revision) { onRevision() }
+                    MenuItem("Scale · $scaleLabel", close, R.drawable.ic_plan_tool_calibrate) { onScale() }
+                    MenuItem(
+                        label = if (scaleLocked) "Scale locked · tap to unlock" else "Scale unlocked · tap to lock",
+                        close = close,
+                        iconRes = if (scaleLocked) R.drawable.ic_plan_lock else R.drawable.ic_plan_lock_open,
+                        enabled = editable,
+                    ) { onToggleScaleLock() }
+                    HorizontalDivider()
+                    MenuItem("Snap · $snapShort$snapNote", close, R.drawable.ic_plan_snap, enabled = false) {}
+                    MenuItem("Snap to line center", close) { onSnapSelect(true, SnapTarget.CENTER) }
+                    MenuItem("Snap to nearest edge", close) { onSnapSelect(true, SnapTarget.EDGE) }
+                    MenuItem(if (snapEffective) "Snap off" else "Snap is off", close) { onSnapSelect(false, snapTarget) }
+                    if (snapUnavailable && onRetrySnapMap != null) {
+                        MenuItem("Retry line detection", close) { onRetrySnapMap() }
+                    }
+                    if (onOrthoLockChange != null) {
+                        HorizontalDivider()
+                        MenuItem(
+                            label = if (orthoLock) "Ortho-lock on (45° steps)" else "Ortho-lock off",
+                            close = close,
+                            iconRes = R.drawable.ic_plan_tool_line,
+                            trailingRes = if (orthoLock) R.drawable.ic_plan_lock else null,
+                        ) { onOrthoLockChange(!orthoLock) }
+                    }
+                    HorizontalDivider()
+                    MenuItem(
+                        label = if (stylusOnlyDraw) "Pencil mode (finger pans)" else "Stylus and touch input",
+                        close = close,
+                        iconRes = R.drawable.ic_plan_stylus,
+                    ) { onToggleStylusOnly(!stylusOnlyDraw) }
+                    DropdownMenuItem(
+                        text = { Text("Pressure sensitivity") },
+                        trailingIcon = { Checkbox(stylusPressure, onCheckedChange = null) },
+                        onClick = { close(); onToggleStylusPressure(!stylusPressure) },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Two-finger tap undo") },
+                        trailingIcon = { Checkbox(twoFingerUndo, onCheckedChange = null) },
+                        onClick = { close(); onToggleTwoFingerUndo(!twoFingerUndo) },
+                    )
+                    for (action in StylusBarrelAction.entries) {
+                        DropdownMenuItem(
+                            text = { Text(if (stylusBarrelAction == action) "• Barrel: ${action.label}" else "Barrel: ${action.label}") },
+                            onClick = { close(); onStylusBarrelAction(action) },
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 0.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        quickAccess?.invoke()
         if (returnLabel != null && onReturn != null) {
             AssistChip(
                 onClick = onReturn,
@@ -289,25 +550,52 @@ internal fun EditorStatusBar(
             },
         )
         Box {
-            val snapShort = when {
-                !snapEnabled -> "Off"
-                snapTarget == SnapTarget.CENTER -> "Center"
-                else -> "Edge"
-            }
             FilterChip(
-                selected = snapEnabled,
+                selected = snapEffective,
                 onClick = { snapMenu = true },
                 leadingIcon = {
-                    Icon(painterResource(R.drawable.ic_plan_snap), contentDescription = null, Modifier.size(16.dp))
+                    Icon(
+                        painterResource(R.drawable.ic_plan_snap),
+                        contentDescription = null,
+                        tint = when {
+                            snapUnavailable -> MaterialTheme.colorScheme.error
+                            !snapEffective -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(16.dp),
+                    )
                 },
-                label = { Text(snapShort, maxLines = 1) },
-                modifier = Modifier.semantics { contentDescription = "Snap mode: $snapShort" },
+                label = {
+                    Text(
+                        if (snapEffective) snapShort + snapNote else "Snap (off)",
+                        maxLines = 1,
+                        // Muted when the active tool never snaps, so the chip never claims otherwise.
+                        color = when {
+                            snapUnavailable -> MaterialTheme.colorScheme.error
+                            !snapEffective -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.onSurface
+                        },
+                    )
+                },
+                modifier = Modifier.semantics {
+                    contentDescription = when {
+                        snapUnavailable -> "Snap mode: $snapShort. No lines found on this sheet yet."
+                        !snapEffective -> "Snap off for this tool. Tap to turn it on."
+                        else -> "Snap mode: $snapShort"
+                    }
+                },
             )
             DropdownMenu(snapMenu, onDismissRequest = { snapMenu = false }) {
                 MenuItem("Snap to line center", { snapMenu = false }) { onSnapSelect(true, SnapTarget.CENTER) }
                 MenuItem("Snap to nearest edge", { snapMenu = false }) { onSnapSelect(true, SnapTarget.EDGE) }
                 MenuItem("Snap off", { snapMenu = false }) { onSnapSelect(false, snapTarget) }
+                if (snapUnavailable && onRetrySnapMap != null) {
+                    MenuItem("Retry line detection", { snapMenu = false }) { onRetrySnapMap() }
+                }
             }
+        }
+        if (onOrthoLockChange != null) {
+            OrthoToggleChip(locked = orthoLock, onLockedChange = onOrthoLockChange)
         }
         Box {
             val pencilLabel = if (stylusOnlyDraw) "Pencil" else "Stylus"
@@ -394,11 +682,13 @@ internal fun EditorTools(
             shape = RoundedCornerShape(24.dp),
             tonalElevation = 6.dp,
             shadowElevation = 6.dp,
-            modifier = modifier.semantics { contentDescription = "Expand toolbar (${mode.title})" },
+            // Even collapsed, the rail stays a 48dp touch target.
+            modifier = modifier.heightIn(min = MIN_TOUCH_TARGET)
+                .semantics { contentDescription = "Expand toolbar (${mode.title})" },
         ) {
             if (vertical) {
                 Column(
-                    Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                    Modifier.padding(horizontal = 8.dp, vertical = 10.dp).widthIn(max = 56.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -407,6 +697,13 @@ internal fun EditorTools(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(20.dp),
+                    )
+                    // The active tool stays named even when the rail is collapsed.
+                    Text(
+                        mode.title,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Icon(
                         painterResource(R.drawable.ic_plan_prev),
@@ -582,12 +879,25 @@ internal fun EditorOptions(
     onToggleHighlights: () -> Unit,
     onTakeoff: () -> Unit,
     onPageItems: () -> Unit,
+    /** Every markup in the project, filterable and sortable, with jumps and a CSV export. */
+    markupCount: Int = 0,
+    onMarkupsList: (() -> Unit)? = null,
+    /** Markup layers: which kinds, statuses and tags stay on the canvas. */
+    visibilityFilterActive: Boolean = false,
+    onVisibilityFilter: (() -> Unit)? = null,
     onExportSheet: () -> Unit,
     onExportPdf: () -> Unit,
     onExportJson: () -> Unit,
+    /** Bluebeam-compatible export with embedded markups (count groups, dimensions, replies). */
+    onExportBluebeam: () -> Unit,
+    /** Import Bluebeam markups embedded in this drawing's source PDF. Shown only when editable. */
+    onImportMarkups: ( () -> Unit )? = null,
     onRecognize: (() -> Unit)? = null,
     pendingSymbols: Int = 0,
     onReview: (() -> Unit)? = null,
+    onSearch: (() -> Unit)? = null,
+    fullScreen: Boolean = false,
+    onToggleFullScreen: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -596,20 +906,35 @@ internal fun EditorOptions(
         }
         DropdownMenu(open, onDismissRequest = { open = false }) {
             val close = { open = false }
+            if (onSearch != null) {
+                MenuItem("Find in sheet", close, R.drawable.ic_plan_search, action = onSearch)
+            }
+            if (onToggleFullScreen != null) {
+                MenuItem(
+                    label = if (fullScreen) "Exit full screen" else "Full screen",
+                    close = close,
+                    iconRes = if (fullScreen) R.drawable.ic_plan_fullscreen_exit else R.drawable.ic_plan_fullscreen,
+                    action = onToggleFullScreen,
+                )
+            }
+            if (onSearch != null || onToggleFullScreen != null) {
+                HorizontalDivider()
+            }
             MenuItem("Scale · ${scale.label}", close, R.drawable.ic_plan_tool_calibrate, action = onScale)
             if (editable) {
+                // Offered with the lock badge, exactly like the pinned tools and the More menu:
+                // tapping it lets switchMode explain why a locked scale blocks it, instead of the
+                // menu item going dead with no explanation.
                 MenuItem(
                     label = "Calibrate with known length",
                     close = close,
                     iconRes = R.drawable.ic_plan_tool_calibrate,
-                    enabled = !scaleLocked,
                     trailingRes = if (scaleLocked) R.drawable.ic_plan_lock else null,
                 ) { onMode(DrawingMode.Reference) }
                 MenuItem(
                     label = "Draw scale zone",
                     close = close,
                     iconRes = R.drawable.ic_plan_tool_zone,
-                    enabled = !scaleLocked,
                     trailingRes = if (scaleLocked) R.drawable.ic_plan_lock else null,
                 ) { onMode(DrawingMode.Zone) }
             }
@@ -631,9 +956,24 @@ internal fun EditorOptions(
             }
             MenuItem("Takeoff totals", close, R.drawable.ic_plan_takeoff, action = onTakeoff)
             MenuItem("Page measurements and markups", close, R.drawable.ic_plan_layers, action = onPageItems)
+            if (onMarkupsList != null) {
+                MenuItem("Markups list ($markupCount)", close, R.drawable.ic_plan_layers, action = onMarkupsList)
+            }
+            if (onVisibilityFilter != null) {
+                MenuItem(
+                    if (visibilityFilterActive) "Layers / visibility · hiding" else "Layers / visibility",
+                    close,
+                    if (visibilityFilterActive) R.drawable.ic_plan_visibility_off else R.drawable.ic_plan_visibility,
+                    action = onVisibilityFilter,
+                )
+            }
+            if (onImportMarkups != null) {
+                MenuItem("Import PDF markups…", close, CoreR.drawable.ic_file_open, action = onImportMarkups)
+            }
             HorizontalDivider()
             MenuItem("Export or share this sheet…", close, CoreR.drawable.ic_share, action = onExportSheet)
             MenuItem("Export whole PDF (searchable)", close, R.drawable.ic_plan_export, action = onExportPdf)
+            MenuItem("Export Bluebeam PDF", close, R.drawable.ic_plan_export, action = onExportBluebeam)
             MenuItem("Export drawing JSON", close, R.drawable.ic_plan_export, action = onExportJson)
         }
     }

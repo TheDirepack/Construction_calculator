@@ -2,7 +2,12 @@ package com.thedirepack.constructioncalc.feature.drawings
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -10,54 +15,68 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.ImeAction
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import com.thedirepack.constructioncalc.core.ui.R as CoreR
+import com.thedirepack.constructioncalc.core.data.BluebeamPdfReader
 import com.thedirepack.constructioncalc.core.data.PlanSymbols
 import com.thedirepack.constructioncalc.core.model.DeviceCatalog
+import com.thedirepack.constructioncalc.core.model.PlanSymbolSource
+import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.PlanReviewState
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
-import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectorStatus
-import com.thedirepack.constructioncalc.feature.drawings.recognition.PdfTileSource
-import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionProgress
-import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionStats
-import com.thedirepack.constructioncalc.feature.drawings.recognition.RecognitionTarget
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionCorrection
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionFeedbackExporter
+import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionFeedbackStore
+import com.thedirepack.constructioncalc.feature.drawings.recognition.NotInstalledDetector
+import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolDetector
+import com.thedirepack.constructioncalc.feature.drawings.recognition.detectionCorrectionFor
 import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolDetectors
-import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolRecognizer
-import com.thedirepack.constructioncalc.feature.drawings.recognition.runRecognition
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.text.style.TextOverflow
-import kotlinx.coroutines.Job
 import com.thedirepack.constructioncalc.core.model.newId
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -65,32 +84,38 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.PlanExportCrop
 import com.thedirepack.constructioncalc.core.data.PlanExports
 import com.thedirepack.constructioncalc.core.data.PlanFiles
+import com.thedirepack.constructioncalc.core.data.PlanPhotos
 import com.thedirepack.constructioncalc.core.data.PlanSheetExportMode
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
-import com.thedirepack.constructioncalc.core.data.StorageMaintenance
 import com.thedirepack.constructioncalc.core.math.Rational
 import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PathSegment
 import com.thedirepack.constructioncalc.core.model.IssuedSheet
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
+import com.thedirepack.constructioncalc.core.model.PlanOverlayAlignment
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
 import com.thedirepack.constructioncalc.core.model.issuedSheets
 import com.thedirepack.constructioncalc.core.model.sheetRevisionStatus
 import com.thedirepack.constructioncalc.core.model.sheetSource
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
+import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
+import com.thedirepack.constructioncalc.core.model.PlanCalibrationLayer
 import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPath
+import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanZone
@@ -102,8 +127,10 @@ import com.thedirepack.constructioncalc.core.ui.format
 import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
 import com.thedirepack.constructioncalc.core.ui.tool.ToolHost
 import com.thedirepack.constructioncalc.feature.drawings.domain.CalibrationDiagnostics
-import com.thedirepack.constructioncalc.feature.drawings.domain.DrawingHistory
+import com.thedirepack.constructioncalc.feature.drawings.domain.CalibrationStatus
+import com.thedirepack.constructioncalc.feature.drawings.domain.CalibrationSummary
 import com.thedirepack.constructioncalc.feature.drawings.domain.PlanRoute
+import com.thedirepack.constructioncalc.feature.drawings.domain.MarkupListEntry
 import com.thedirepack.constructioncalc.feature.drawings.domain.RouteSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -119,6 +146,34 @@ import kotlin.math.roundToInt
 
 /** A route ready for a run: where it was traced and its plan length, for the run's link back. */
 internal data class TracedRoute(val page: Int, val points: List<PlanPoint>, val horizontalInches: Double, val circuitTag: String)
+
+/**
+ * True when the editor is on a short landscape screen (a phone held sideways, a small foldable):
+ * there the header and status bar merge into one row, the vertical tool rail is skipped and the
+ * contextual actions move to a compact panel, so the canvas keeps its height.
+ *
+ * Pure and window-size driven, so it is testable and never uses the deprecated
+ * `Configuration.screenHeightDp`.
+ */
+internal fun useCompactLandscapeChrome(maxWidth: Dp, maxHeight: Dp): Boolean =
+    maxWidth > maxHeight && maxHeight < COMPACT_LANDSCAPE_MAX_HEIGHT
+
+/** Landscape height below which the editor switches to its compact chrome. */
+internal val COMPACT_LANDSCAPE_MAX_HEIGHT: Dp = 500.dp
+
+/** Width at or above which Markups list and Takeoff totals dock beside the live canvas. */
+internal fun useDockedInspector(maxWidth: Dp): Boolean = maxWidth >= 600.dp
+
+private val StringSetSaver = listSaver<Set<String>, String>(
+    save = { it.toList() },
+    restore = { it.toSet() },
+)
+
+/** The page stepper / zoom row that sits over the bottom of the canvas. */
+private val STEPPER_ROW_HEIGHT: Dp = 52.dp
+
+/** How tall the contextual action card is allowed to get, for the loupe's occlusion estimate. */
+private val CONTEXTUAL_CARD_HEIGHT: Dp = 64.dp
 
 @Composable
 internal fun DrawingEditor(
@@ -146,6 +201,17 @@ internal fun DrawingEditor(
     val (prefs, prefsStore) = rememberDrawingsPrefs()
     val lineStore = remember(context) { PlanLineStore(context.applicationContext) }
     val scope = rememberCoroutineScope()
+    // Undo history, photo leases and a running recognition survive rotation because they are held
+    // per drawing by this ViewModel, not by this composable.
+    val editorViewModel: DrawingEditorViewModel = viewModel(key = "drawing-editor-${drawing.id}")
+    editorViewModel.bindDrawing(drawing)
+    val history by editorViewModel.history.collectAsStateWithLifecycle()
+    val recognition by editorViewModel.recognition.collectAsStateWithLifecycle()
+    val recognizing by editorViewModel.recognizing.collectAsStateWithLifecycle()
+    val symbol by editorViewModel.symbol.collectAsStateWithLifecycle()
+    // Markup layers and the mark clipboard live in the ViewModel, so a rotation keeps them.
+    val visibilityFilter by editorViewModel.visibilityFilter.collectAsStateWithLifecycle()
+    val copiedMark by editorViewModel.copiedMark.collectAsStateWithLifecycle()
     var pageCountRetry by remember(file) { mutableStateOf(0) }
     val pageCountResult by produceState<PageCountResult?>(null, file, pageCountRetry) {
         value = null
@@ -155,22 +221,39 @@ internal fun DrawingEditor(
     val focusRoute = drawing.routes.firstOrNull { it.id == focusRouteId }
     val views = remember(context) { context.getSharedPreferences("drawing-views", 0) }
     var rotation by rememberSaveable(drawing.id) { mutableStateOf(views.getInt("${drawing.id}/rotation", 0)) }
-    var selectedMarkId by remember(drawing.id) { mutableStateOf<String?>(null) }
-    var selectedPathId by remember(drawing.id) { mutableStateOf<String?>(null) }
-    var selectedVertex by remember(drawing.id) { mutableStateOf<Int?>(null) }
-    var selectedEdge by remember(drawing.id) { mutableStateOf<Int?>(null) }
-    var selectedMeasurementId by remember(drawing.id) { mutableStateOf<String?>(null) }
-    var symbol by remember(drawing.id) { mutableStateOf<SymbolChoice?>(null) }
+    var selectedMarkId by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
+    var selectedMarkIds by rememberSaveable(drawing.id, stateSaver = StringSetSaver) { mutableStateOf(emptySet()) }
+    var multiSelectMode by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var focusPulseSerial by remember { mutableStateOf(0) }
+    var selectedPathId by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
+    var selectedVertex by rememberSaveable(drawing.id) { mutableStateOf<Int?>(null) }
+    var selectedEdge by rememberSaveable(drawing.id) { mutableStateOf<Int?>(null) }
+    var selectedMeasurementId by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
     var symbolSize by remember(drawing.id) {
         mutableStateOf(views.getFloat("${drawing.id}/symbolSize", PlanSymbolPlacement.DEFAULT_SIZE.toFloat()).toDouble())
     }
-    var symbolRotation by remember(drawing.id) { mutableStateOf(0.0) }
-    var reclassifying by remember(drawing.id) { mutableStateOf<String?>(null) }
-    var recognizeOpen by remember(drawing.id) { mutableStateOf(false) }
-    var reviewOpen by remember(drawing.id) { mutableStateOf(false) }
-    var recognition by remember(drawing.id) { mutableStateOf<RecognitionProgress?>(null) }
-    var recognitionJob by remember(drawing.id) { mutableStateOf<Job?>(null) }
-    val detector = remember(context) { SymbolDetectors.installed(context.applicationContext) }
+    var symbolRotation by rememberSaveable(drawing.id) { mutableStateOf(0.0) }
+    var reclassifying by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
+    var incorrectMarkId by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
+    val feedbackStore = remember(context) { DetectionFeedbackStore(context.applicationContext) }
+    var detectionCorrections by remember(context) { mutableStateOf<List<DetectionCorrection>>(emptyList()) }
+    LaunchedEffect(context) {
+        detectionCorrections = withContext(Dispatchers.IO) { feedbackStore.all() }
+    }
+    var recognizeOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var reviewOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    val detector by produceState<SymbolDetector>(NotInstalledDetector, context) {
+        value = withContext(Dispatchers.IO) { SymbolDetectors.installed(context.applicationContext) }
+    }
+    // Correcting a detection records what the model got wrong, so it needs the model that
+    // proposed it to still be loadable.
+    val openCorrection: (String) -> Unit = { markId ->
+        if (detector.manifest == null) {
+            host.showMessage("Load a recognition model before recording a correction.")
+        } else {
+            incorrectMarkId = markId
+        }
+    }
     LaunchedEffect(drawing.id) {
         // Read the catalog off the main thread before anything draws or counts symbols.
         val catalog = withContext(Dispatchers.IO) { runCatching { DeviceCatalog.bundled }.getOrNull() } ?: return@LaunchedEffect
@@ -178,7 +261,7 @@ internal fun DrawingEditor(
         val saved = catalog.find(id)?.let(SymbolChoice::Device) ?: withContext(Dispatchers.IO) {
             resolveSymbolChoice(id, catalog, PlanSymbols(context.applicationContext).list())
         }
-        if (symbol == null) symbol = saved
+        editorViewModel.restoreSymbol(saved)
     }
     var circuitTag by rememberSaveable(drawing.id) { mutableStateOf(views.getString("${drawing.id}/circuit", "").orEmpty()) }
     var areaTag by rememberSaveable(drawing.id) { mutableStateOf(views.getString("${drawing.id}/area", "").orEmpty()) }
@@ -191,14 +274,20 @@ internal fun DrawingEditor(
     var countGrouping by rememberSaveable(drawing.id) { mutableStateOf(CountGrouping.DEVICE) }
     val styleStore = remember(views) { MarkupStyleStore(views) }
     var styleVersion by remember { mutableStateOf(0) }
+    // Named presets: saved from the style dialog, applied from the tool dock.
+    var presetVersion by remember { mutableStateOf(0) }
+    val presetStore = remember(views) { MarkupPresetStore(SharedPreferencesMarkupPresetPrefs(views)) }
+    val presets = remember(presetStore, presetVersion) { presetStore.list() }
     var settingsOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var customizeToolbarOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var toolbarCollapsed by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var sheetsOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
     val sheetBrowserState = rememberSaveableStateHolder()
     var routeFinished by remember(drawing.id) { mutableStateOf(false) }
-    var highlightsVisible by rememberSaveable(drawing.id) { mutableStateOf(true) }
-    var editText by remember(drawing.id) { mutableStateOf(false) }
+    // "Hide highlights" is the highlight layer of the visibility filter: one canonical state, so
+    // the dock toggle and the Layers dialog can never disagree.
+    val highlightsVisible = PlanMarkKind.HIGHLIGHT !in visibilityFilter.hiddenKinds
+    var editText by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var calibrationDraft by rememberSaveable(drawing.id, stateSaver = CalibrationDraftSaver) {
         mutableStateOf<List<StagedCalibrationRef>?>(null)
     }
@@ -226,26 +315,41 @@ internal fun DrawingEditor(
             else EditorSession(page = views.getInt("${drawing.id}/page", 0).coerceAtLeast(0)),
         )
     }
-    var history by remember(drawing.id) { mutableStateOf(DrawingHistory<PlanDrawing>()) }
-    val historyPhotoLeases = remember(drawing.id) { PhotoLeaseTracker() }
-    val retainedPhotoHashes = remember(history) { history.retainedPhotoHashes() }
-    DisposableEffect(historyPhotoLeases) {
-        onDispose { historyPhotoLeases.releaseAll() }
-    }
-    DisposableEffect(historyPhotoLeases, retainedPhotoHashes) {
-        historyPhotoLeases.update(retainedPhotoHashes)
-        onDispose {}
-    }
     var pageSize by remember(drawing.id, session.page) { mutableStateOf<PageSize?>(null) }
     var busy by remember { mutableStateOf(false) }
     var revisionOpen by remember(drawing.id, session.page) { mutableStateOf(false) }
     var comparison by remember(drawing.id, session.page) { mutableStateOf<IssuedSheet?>(null) }
+    var exportingRevisionDiff by remember(drawing.id, session.page) { mutableStateOf(false) }
+    var revisionDiffError by remember(drawing.id, session.page, comparison) { mutableStateOf<String?>(null) }
     var sheetExportOpen by remember(drawing.id, session.page) { mutableStateOf(false) }
     var cropProvider by remember(drawing.id) { mutableStateOf<(() -> PlanExportCrop?)?>(null) }
     val files = remember(context) { PlanFiles(context.applicationContext) }
+    // Snap spans and routes to 45° increments; per drawing, so rotating keeps the setting.
+    var orthoLock by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    // Measurements published from this editor, so the HUD can say what happened last time.
+    var publishedMeasurements by rememberSaveable(drawing.id) { mutableStateOf(emptyList<String>()) }
+    // Fades the contextual chrome while a point is being placed, traced or dragged on the canvas.
+    var canvasInteraction by remember { mutableStateOf(false) }
+    var fullScreen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var sheetSearchOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
+    var sheetSearchQuery by rememberSaveable(drawing.id) { mutableStateOf("") }
+    var sheetSearchIndex by rememberSaveable(drawing.id) { mutableStateOf(0) }
+    var sheetSearchHits by remember(file, session.page, sheetSearchQuery, sheetSearchOpen) {
+        mutableStateOf<List<PdfTextHit>>(emptyList())
+    }
+    var sheetSearching by remember(file, session.page, sheetSearchQuery, sheetSearchOpen) {
+        mutableStateOf(false)
+    }
+    var sheetSearchStatus by remember(file, session.page, sheetSearchQuery, sheetSearchOpen) {
+        mutableStateOf<String?>(null)
+    }
+    var editStatusNote by rememberSaveable(drawing.id) { mutableStateOf(false) }
 
     fun publish(measurement: PlanMeasurement, quantity: Quantity) {
         val source = drawing.sheetSource(measurement.page, labels[measurement.page]?.number ?: "Page ${measurement.page + 1}")
+        // Remembered per drawing, so the HUD can say "Published ✓ · Publish again" instead of a
+        // bare "Use" the next time the same measurement is tapped.
+        publishedMeasurements = publishedMeasurements + measurement.id
         onPublish(measurement, quantity, source)
     }
     val page = session.page
@@ -265,11 +369,49 @@ internal fun DrawingEditor(
 
     fun clearSelection() {
         selectedMarkId = null
+        selectedMarkIds = emptySet()
         selectedPathId = null
         selectedVertex = null
         selectedEdge = null
         selectedMeasurementId = null
         editText = false
+        editStatusNote = false
+        // The jump halo belongs to the mark that was jumped to; any new selection retires it.
+        session = session.copy(focusedMarkId = null)
+    }
+
+    LaunchedEffect(file, page, sheetSearchQuery, sheetSearchOpen) {
+        if (!sheetSearchOpen || sheetSearchQuery.isBlank()) {
+            sheetSearchHits = emptyList()
+            sheetSearchStatus = null
+            sheetSearching = false
+            return@LaunchedEffect
+        }
+        sheetSearching = true
+        sheetSearchStatus = null
+        delay(200)
+        val result = try {
+            withContext(Dispatchers.IO) {
+                searchSheetPageText(context.applicationContext, drawing.sha256, file, page, sheetSearchQuery)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutOfMemoryError) {
+            trimDrawingsMemory(aggressive = true)
+            host.showMessage("Not enough memory to search text on this sheet.")
+            PageTextSearch()
+        } catch (_: Exception) {
+            PageTextSearch()
+        }
+        sheetSearchHits = result.hits
+        sheetSearchStatus = result.status ?: when {
+            result.usedOcr && result.hits.isNotEmpty() ->
+                "Scanned text (OCR) · ${result.hits.size} match${if (result.hits.size == 1) "" else "es"}"
+            result.usedOcr -> "No match in scanned text (OCR)"
+            else -> null
+        }
+        sheetSearchIndex = if (result.hits.isEmpty()) 0 else sheetSearchIndex.coerceIn(0, result.hits.lastIndex)
+        sheetSearching = false
     }
 
     var handledJumpSerial by rememberSaveable(drawing.id) { mutableStateOf(0) }
@@ -317,6 +459,7 @@ internal fun DrawingEditor(
         }
         if (next != mode) {
             clearSelection()
+            if (next != DrawingMode.Adjust) multiSelectMode = false
             routeFinished = false
             if (next == DrawingMode.Reference) {
                 if (calibrationDraft == null) calibrationDraft = seedCalibrationDraft()
@@ -341,10 +484,12 @@ internal fun DrawingEditor(
     }
 
     BackHandler(enabled = session.dialog == null && !settingsOpen && !customizeToolbarOpen && !sheetsOpen &&
-        (selectedMarkId != null || selectedPathId != null || selectedMeasurementId != null || session.op != EditOp.Idle || mode != DrawingMode.Adjust && editable)
+        (sheetSearchOpen || fullScreen || selectedMarkId != null || selectedMarkIds.isNotEmpty() || selectedPathId != null || selectedMeasurementId != null || session.op != EditOp.Idle || mode != DrawingMode.Adjust && editable)
     ) {
         when {
-            selectedMarkId != null || selectedPathId != null || selectedMeasurementId != null -> clearSelection()
+            sheetSearchOpen -> sheetSearchOpen = false
+            fullScreen -> fullScreen = false
+            selectedMarkId != null || selectedMarkIds.isNotEmpty() || selectedPathId != null || selectedMeasurementId != null -> clearSelection()
             session.op != EditOp.Idle -> {
                 session = session.copy(op = EditOp.Idle)
                 routeFinished = false
@@ -358,18 +503,33 @@ internal fun DrawingEditor(
         mode == DrawingMode.Reference -> prefs.snapCalibration
         else -> prefs.snapMeasurements
     }
-    // Wait for page navigation to settle before starting the native line extraction.
-    val lineMap by key(drawing.sha256, file, page, snapEnabled) {
-        produceState<LineMap?>(null) {
-            if (!snapEnabled) return@produceState
-            delay(LINE_MAP_DELAY_MS)
-            value = try {
-                lineStore.getOrBuild(drawing.sha256, file, page)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                null
-            }
+    // Wait for page navigation to settle before starting the native line extraction. A failed or empty
+    // build is reported as UNAVAILABLE (with a retry) instead of quietly disabling snapping.
+    var lineMapRetry by remember(drawing.sha256, file, page, snapEnabled) { mutableStateOf(0) }
+    var lineMapStatus by remember(drawing.sha256, file, page, snapEnabled) {
+        mutableStateOf(if (snapEnabled) LineMapLoadStatus.LOADING else LineMapLoadStatus.OFF)
+    }
+    var lineMap by remember(drawing.sha256, file, page, snapEnabled) { mutableStateOf<LineMap?>(null) }
+    LaunchedEffect(drawing.sha256, file, page, snapEnabled, lineMapRetry) {
+        if (!snapEnabled) {
+            lineMap = null
+            lineMapStatus = LineMapLoadStatus.OFF
+            return@LaunchedEffect
+        }
+        lineMapStatus = LineMapLoadStatus.LOADING
+        lineMap = null
+        delay(LINE_MAP_DELAY_MS)
+        val built = try {
+            lineStore.getOrBuild(drawing.sha256, file, page, forceRebuild = lineMapRetry > 0)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        lineMap = built
+        lineMapStatus = when {
+            built == null || built.lines.isEmpty() -> LineMapLoadStatus.UNAVAILABLE
+            else -> LineMapLoadStatus.READY
         }
     }
     val activeToolStyle = remember(mode, styleVersion, styleStore) {
@@ -377,7 +537,7 @@ internal fun DrawingEditor(
     }
     val snapTarget = when (mode) {
         DrawingMode.Reference -> prefs.calibrationTarget
-        DrawingMode.Measure, DrawingMode.Route, DrawingMode.Adjust, DrawingMode.Dimension -> prefs.measurementTarget
+        DrawingMode.Measure, DrawingMode.Route, DrawingMode.Area, DrawingMode.Adjust, DrawingMode.Dimension -> prefs.measurementTarget
         else -> SnapTarget.CENTER
     }
     val formatDimension: (PlanMark) -> String? = remember(drawing, settings) {
@@ -390,8 +550,13 @@ internal fun DrawingEditor(
     val pageZones = remember(drawing.zones, page) { drawing.zones.filter { it.page == page } }
     val zone = pageZones.firstOrNull { it.id == session.selectedZoneId } ?: pageZones.firstOrNull()
     val marks = remember(drawing.marks, page) { drawing.marks.filter { it.page == page } }
-    val visibleMarks = remember(marks, highlightsVisible) {
-        if (highlightsVisible) marks else marks.filterNot { it.kind == PlanMarkKind.HIGHLIGHT }
+    // Layers apply to the page's marks: hidden kinds, hidden statuses and the tag filter, plus the
+    // quick "hide highlights" layer (already part of the filter's hidden kinds). When dimNonMatching
+    // is enabled, excluded marks stay on the canvas at 0.18f alpha and are non-hittable.
+    val (visibleMarks, dimmedMarkIds) = remember(marks, visibilityFilter) { visibilityFilter.partition(marks) }
+    val canvasMarks = remember(marks, visibleMarks, dimmedMarkIds) {
+        if (dimmedMarkIds.isEmpty()) visibleMarks
+        else marks.filter { it.id in dimmedMarkIds } + visibleMarks
     }
     val pagePaths = remember(drawing.paths, drawing.calibration, pageZones, page, settings) {
         drawing.paths.filter { it.page == page }.map { path ->
@@ -399,16 +564,21 @@ internal fun DrawingEditor(
         }
     }
     val selectedPath = pagePaths.firstOrNull { it.path.id == selectedPathId }.takeIf { mode == DrawingMode.Adjust }
-    val selectedMark = visibleMarks.firstOrNull { it.id == selectedMarkId }
+    val selectedMarks = remember(visibleMarks, selectedMarkIds) {
+        if (selectedMarkIds.isEmpty()) emptyList()
+        else visibleMarks.filter { it.id in selectedMarkIds }
+    }
+    val activeSelectedMarkIds = remember(selectedMarks) {
+        selectedMarks.mapTo(LinkedHashSet()) { it.id }
+    }
+    val selectedMark = if (selectedMarks.size > 1) null else visibleMarks.firstOrNull { it.id == selectedMarkId }
     val pagePending = remember(marks) { marks.count { it.symbol?.reviewState == PlanReviewState.PENDING } }
     val activeCalibrationDraft = calibrationDraft.takeIf { mode == DrawingMode.Reference }
     val draftDrawing = remember(drawing, activeCalibrationDraft) {
         activeCalibrationDraft?.let(::applyDraftToDrawing) ?: drawing
     }
-    val docSummary = remember(drawing.calibration, page) { CalibrationDiagnostics.evaluate(drawing.calibration, page) }
-    val fittedMeasurements = remember(drawing, page) {
-        drawing.measurements.filter { it.page == page }.map { it to drawing.length(it) }
-    }
+    val docSummary = rememberCalibrationSummary(drawing.calibration, page)
+    val fittedMeasurements = rememberFittedMeasurements(drawing, page)
     val calibrationLines = remember(drawing.calibration, pageZones, page, prefs.showCalibrationLayer, activeCalibrationDraft, settings) {
         if (activeCalibrationDraft != null) {
             activeCalibrationDraft.mapIndexedNotNull { idx, item ->
@@ -425,9 +595,7 @@ internal fun DrawingEditor(
             refs.map { ref -> CanvasLine(ref.first, ref.second, settings.format(ref.length.toQuantity()), isReference = true) }
         }
     }
-    val zoneStatus = remember(pageZones) {
-        pageZones.associateWith { CalibrationDiagnostics.evaluateZone(it).status }.mapKeys { it.key.id }
-    }
+    val zoneStatus = rememberZoneStatuses(pageZones)
     fun scaleFor(first: PlanPoint, second: PlanPoint): String {
         val region = drawing.zoneContaining(page, first, second)
         return if (region == null) "Sheet · ${docSummary.status.label}"
@@ -482,26 +650,18 @@ internal fun DrawingEditor(
         routeSummary?.corners?.map { corner -> corner.point to "${corner.bendDegrees.roundToInt()}°" }.orEmpty()
     }
 
-    fun setHistory(next: DrawingHistory<PlanDrawing>) {
-        historyPhotoLeases.protect(next.retainedPhotoHashes())
-        history = next
-    }
-
     fun editDrawing(change: (PlanDrawing) -> PlanDrawing) {
-        setHistory(history.push(drawing))
-        onChange(change)
+        editorViewModel.editDrawing(drawing, change, onChange)
     }
 
     // Markup undo preserves run links, sheet identity, and scale lock.
     fun undo() {
-        val (restored, next) = history.undo(drawing) ?: return
-        setHistory(next)
+        val (restored, _) = editorViewModel.undo(drawing) ?: return
         onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions, scaleLocked = current.scaleLocked) }
     }
 
     fun redo() {
-        val (restored, next) = history.redo(drawing) ?: return
-        setHistory(next)
+        val (restored, _) = editorViewModel.redo(drawing) ?: return
         onChange { current -> restored.copy(routes = current.routes, sheetRevisions = current.sheetRevisions, scaleLocked = current.scaleLocked) }
     }
 
@@ -520,74 +680,164 @@ internal fun DrawingEditor(
         clearSelection()
     }
 
+    /** Steps a mark's status one along the cycle, stamping when it changed. */
+    fun cycleMarkStatus(mark: PlanMark) {
+        replaceMark(mark.withStatus(mark.status.next(), System.currentTimeMillis()))
+    }
+
+    /** Cycles the status of every multi-selected mark in one undo step. */
+    fun cycleSelectedMarksStatus() {
+        if (activeSelectedMarkIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        editDrawing { d -> d.copy(marks = cycleMarksStatus(d.marks, activeSelectedMarkIds, now)) }
+    }
+
+    /** Deletes every multi-selected mark in one undo step. */
+    fun deleteSelectedMarks() {
+        if (activeSelectedMarkIds.isEmpty()) return
+        val countDeleted = activeSelectedMarkIds.size
+        editDrawing { d -> d.copy(marks = deleteMarksByIds(d.marks, activeSelectedMarkIds)) }
+        clearSelection()
+        host.showMessage("Deleted $countDeleted markup(s).")
+    }
+
+    /** One-tap restyle of a selected mark, straight from the quick properties bar. */
+    fun restyleMark(mark: PlanMark, change: (MarkupToolStyle) -> MarkupToolStyle) {
+        replaceMark(change(MarkupToolStyle.fromMark(mark)).applyTo(mark))
+    }
+
+    /**
+     * Pastes the copied markup as a new mark here: fresh id, current page, nudged a little so a
+     * paste onto its own page lands beside the original. Style, tags, symbol and photo come along.
+     */
+    fun pasteCopiedMark() {
+        val copied = copiedMark ?: return
+        val nudge = if (copied.page == page) 12.0 else 0.0
+        val pasted = copied.copy(id = newId(), page = page).move(nudge, nudge)
+        addMark(pasted)
+        if (mode != DrawingMode.Adjust) session = session.withMode(DrawingMode.Adjust)
+        selectedMarkId = pasted.id
+    }
+
+    /** Shares generated CSV text through the system share sheet (the same path as PDF exports). */
+    fun shareCsv(fileName: String, subject: String, csv: String) {
+        val intent = try {
+            ProjectSharing.shareFileIntent(
+                context = context,
+                fileName = fileName,
+                mimeType = "text/csv",
+                subject = subject,
+                body = "${drawing.name} · $subject",
+            ) { output -> output.write(csv.toByteArray()) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutOfMemoryError) {
+            trimDrawingsMemory(aggressive = true)
+            host.showMessage("Not enough memory to export CSV.")
+            return
+        } catch (error: Exception) {
+            host.showMessage(error.message ?: "Couldn't export CSV.")
+            return
+        }
+        scope.launch {
+            runCatching { context.startActivity(intent) }
+                .onFailure { host.showMessage(it.message ?: "Couldn't open the share sheet.") }
+        }
+    }
+
+    /** Moves every markup in [entries] to [status] in one step, one undo for the whole set. */
+    fun setFilteredStatus(entries: List<MarkupListEntry>, status: PlanMarkStatus) {
+        if (entries.isEmpty()) return
+        val now = System.currentTimeMillis()
+        entries.groupBy { it.drawingId }.forEach { (drawingId, group) ->
+            val ids = group.mapTo(HashSet()) { it.mark.id }
+            val change: (PlanDrawing) -> PlanDrawing = { d ->
+                d.copy(marks = d.marks.map { mark -> if (mark.id in ids) mark.withStatus(status, now) else mark })
+            }
+            if (drawingId == drawing.id) editDrawing(change) else onChangeDrawing(drawingId, change)
+        }
+        host.showMessage("Set ${entries.size} markup(s) to ${status.label}.")
+    }
+
+    /** Jumps to a markup from the list: its sheet, its page, centered and haloed. */
+    fun jumpToMark(entry: MarkupListEntry, keepInspectorOpen: Boolean = false) {
+        if (entry.drawingId == drawing.id) {
+            val currentDialog = session.dialog
+            clearSelection()
+            selectedMarkId = entry.mark.id
+            val nextDialog = if (keepInspectorOpen) currentDialog else null
+            session = session.goToPage(entry.mark.page)
+                .copy(dialog = nextDialog, focusedMarkId = entry.mark.id)
+            focusPulseSerial++
+        } else {
+            onJumpToSheet(entry.drawingId, entry.mark.page, page)
+        }
+    }
+
+    /** Changes one markup's status wherever it lives (the current drawing, or another one). */
+    fun setMarkStatus(drawingId: String, markId: String, status: PlanMarkStatus, now: Long) {
+        val change: (PlanDrawing) -> PlanDrawing = { d ->
+            d.copy(marks = d.marks.map { mark -> if (mark.id == markId) mark.withStatus(status, now) else mark })
+        }
+        if (drawingId == drawing.id) editDrawing(change) else onChangeDrawing(drawingId, change)
+    }
+
+    /** Changes one markup's status and note wherever it lives (the current drawing, or another one). */
+    fun setMarkStatusNote(drawingId: String, markId: String, status: PlanMarkStatus, note: String, now: Long) {
+        val change: (PlanDrawing) -> PlanDrawing = { d ->
+            d.copy(marks = d.marks.map { mark ->
+                if (mark.id == markId) mark.copy(status = status, statusNote = note, statusUpdatedAtEpochMs = now) else mark
+            })
+        }
+        if (drawingId == drawing.id) editDrawing(change) else onChangeDrawing(drawingId, change)
+    }
+
+    /** The quick "hide highlights" layer and the Layers dialog write the same filter. */
+    fun toggleHighlights() {
+        editorViewModel.setVisibilityFilter(visibilityFilter.toggleKind(PlanMarkKind.HIGHLIGHT))
+        clearSelection()
+    }
+
+    fun applyPreset(preset: MarkupPreset) {
+        styleStore.save(preset.mode, preset.style)
+        styleVersion++
+        // A preset is a tool plus its style, so one tap is ready to draw with.
+        if (preset.mode != mode) switchMode(preset.mode) else clearSelection()
+    }
+
     val latestDrawing by rememberUpdatedState(drawing)
     val latestProject by rememberUpdatedState(project)
 
     /**
      * Recognizes symbols off the main thread. Each finished page's detections are added as pending
      * marks right away, so Stop keeps what was found; one undo removes this drawing's results.
+     * The run belongs to the editor's ViewModel, so rotating mid-run keeps the job, its progress
+     * and its pre-run undo snapshot.
      */
     fun startRecognition(request: RecognitionRequest) {
         recognizeOpen = false
-        if (detector.status !is DetectorStatus.Ready || recognitionJob != null) return
-        val targets = when (request) {
-            RecognitionRequest.ThisPage -> listOf(RecognitionTarget(drawing.id, drawing.name, listOf(page)))
-            is RecognitionRequest.Pages -> listOf(RecognitionTarget(drawing.id, drawing.name, request.pages))
-            RecognitionRequest.AllPages -> listOf(RecognitionTarget(drawing.id, drawing.name))
-            RecognitionRequest.AllDrawings -> project.drawings.map { RecognitionTarget(it.id, it.name) }
-        }
-        setHistory(history.push(drawing))
-        recognition = null
-        recognitionJob = scope.launch {
-            var found = RecognitionStats()
-            var cancelled = false
-            try {
-                val catalog = withContext(Dispatchers.IO) { DeviceCatalog.bundled }
-                found = runRecognition(
-                    targets = targets,
-                    recognizer = SymbolRecognizer(detector, catalog),
-                    openSource = { id -> PdfTileSource(fileFor(latestProject.drawings.first { it.id == id })) },
-                    existing = { id ->
-                        if (id == latestDrawing.id) latestDrawing.marks
-                        else latestProject.drawings.firstOrNull { it.id == id }?.marks.orEmpty()
-                    },
-                    onProgress = { recognition = it },
-                    onPage = { id, result ->
-                        found += result.stats
-                        if (result.marks.isNotEmpty()) {
-                            val add: (PlanDrawing) -> PlanDrawing = { d -> d.copy(marks = d.marks + result.marks) }
-                            if (id == latestDrawing.id) onChange(add) else onChangeDrawing(id, add)
-                        }
-                    },
-                )
-            } catch (stopped: CancellationException) {
-                cancelled = true
-            } catch (_: OutOfMemoryError) {
-                trimDrawingsMemory(aggressive = true)
-                host.showMessage("Not enough memory for symbol recognition.")
-                return@launch
-            } catch (error: Exception) {
-                host.showMessage(error.message ?: "Symbol recognition failed.")
-                return@launch
-            } finally {
-                recognitionJob = null
-                recognition = null
-            }
-            host.showMessage(recognitionSummary(found, cancelled))
-            if (found.proposed > 0) reviewOpen = true
-        }
+        editorViewModel.startRecognition(
+            request = request,
+            page = page,
+            detector = detector,
+            drawing = { latestDrawing },
+            project = { latestProject },
+            fileFor = fileFor,
+            onChange = onChange,
+            onChangeDrawing = onChangeDrawing,
+            onMessage = host::showMessage,
+            onFound = { reviewOpen = true },
+        )
     }
 
     fun saveTrace(closed: Boolean) {
-        val path = PlanPath.fromTrace(page, routePoints, closed)
-        if (path == null) {
-            host.showMessage(if (closed) "Trace a simple polygon with 3 to ${PlanPath.MAX_VERTICES} vertices."
-                else "Trace a path with 2 to ${PlanPath.MAX_VERTICES} vertices.")
-            return
+        val (outcome, path) = EditorActions.saveTrace(session, closed)
+        apply(outcome)
+        if (path != null) {
+            clearSelection()
+            routeFinished = false
+            selectedPathId = path.id
         }
-        editDrawing { it.copy(paths = it.paths + path) }
-        switchMode(DrawingMode.Adjust)
-        selectedPathId = path.id
     }
 
     fun replacePath(path: PlanPath, replacement: PlanPath?) {
@@ -598,7 +848,25 @@ internal fun DrawingEditor(
         editDrawing { d -> d.copy(paths = d.paths.map { if (it == path) replacement else it }) }
     }
 
+    /**
+     * The ortho-lock's fixed end: the pending first point of a span, or the last traced route
+     * point while tracing. Null when there is nothing to measure an angle from.
+     */
+    fun orthoAnchor(): PlanPoint? = when (mode) {
+        DrawingMode.Route, DrawingMode.Area -> routePoints.lastOrNull()
+        else -> session.firstPoint
+    }
+
+    /** Snaps a placed point to a 45° increment off its anchor when the ortho-lock is on. */
+    fun orthoLocked(point: PlanPoint): PlanPoint {
+        if (!orthoLock || !mode.supportsOrtho) return point
+        val anchor = orthoAnchor() ?: return point
+        return constrainOrtho(anchor, point)
+    }
+
     fun place(point: PlanPoint, radius: Double) {
+        // Ortho-lock applies to the point being placed, never to a tap that only selects.
+        val target = orthoLocked(point)
         when (mode) {
             DrawingMode.Adjust -> {
                 val tolerance = radius * .55
@@ -608,6 +876,23 @@ internal fun DrawingEditor(
                     selectedVertex = vertex
                     selectedEdge = null
                     return
+                }
+                if (multiSelectMode) {
+                    val hitMark = markAt(visibleMarks, point, tolerance)
+                    if (hitMark != null) {
+                        val currentIds = buildSet {
+                            selectedMarkId?.let(::add)
+                            addAll(activeSelectedMarkIds)
+                        }
+                        val nextIds = if (hitMark.id in currentIds) currentIds - hitMark.id else currentIds + hitMark.id
+                        clearSelection()
+                        when (nextIds.size) {
+                            0 -> Unit
+                            1 -> selectedMarkId = nextIds.first()
+                            else -> selectedMarkIds = nextIds
+                        }
+                        return
+                    }
                 }
                 clearSelection()
                 selectedMarkId = markAt(visibleMarks, point, tolerance)?.id
@@ -637,13 +922,13 @@ internal fun DrawingEditor(
                     selectedMarkId = hit.id
                     editText = true
                 } else {
-                    apply(EditorActions.tap(session, drawing, point, radius, activeToolStyle))
+                    apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
                 }
             }
             DrawingMode.Photo -> {
                 val hit = markAt(visibleMarks.filter { it.kind == PlanMarkKind.PHOTO }, point, radius * .85)
                 if (hit != null) session = session.open(EditorDialog.ViewPhoto(hit.id))
-                else apply(EditorActions.tap(session, drawing, point, radius, activeToolStyle))
+                else apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
             }
             DrawingMode.DetailLink -> {
                 val hit = markAt(visibleMarks.filter { it.kind == PlanMarkKind.DETAIL_LINK }, point, radius * .85)
@@ -653,17 +938,17 @@ internal fun DrawingEditor(
                     clearSelection()
                     onJumpToSheet(targetDrawingId, targetPage, page)
                 } else {
-                    apply(EditorActions.tap(session, drawing, point, radius, activeToolStyle))
+                    apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
                 }
             }
             DrawingMode.Symbol -> {
                 val current = symbol
                 // The tap is the symbol's center, so it lands where the finger or pen was.
                 if (current == null) session = session.open(EditorDialog.PickSymbol)
-                else editDrawing { d -> placeSymbol(d, current, page, point, symbolSize, symbolRotation, circuitTag, areaTag).first }
+                else editDrawing { d -> placeSymbol(d, current, page, target, symbolSize, symbolRotation, circuitTag, areaTag).first }
             }
-            DrawingMode.Route -> if (!routeFinished) apply(EditorActions.tap(session, drawing, point, radius, activeToolStyle))
-            else -> apply(EditorActions.tap(session, drawing, point, radius, activeToolStyle))
+            DrawingMode.Route, DrawingMode.Area -> if (!routeFinished) apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
+            else -> apply(EditorActions.tap(session, drawing, target, radius, activeToolStyle))
         }
     }
 
@@ -696,10 +981,11 @@ internal fun DrawingEditor(
     }
 
     var pendingPdf by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingPdfMessage by rememberSaveable { mutableStateOf("Annotated PDF saved.") }
     val pdf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         val file = pendingPdf?.let { File(context.cacheDir, it) }
         pendingPdf = null
-        finalizeStagedSave(file, uri, "Annotated PDF saved.", "Could not save the drawing.")
+        finalizeStagedSave(file, uri, pendingPdfMessage, "Could not save the drawing.")
     }
     val baseName = drawing.name.substringBeforeLast('.').ifBlank { "Drawing" }
 
@@ -717,6 +1003,7 @@ internal fun DrawingEditor(
                     }
                 }
                 pendingPdf = file.name
+                pendingPdfMessage = "Annotated PDF saved."
                 pdf.launch("$baseName annotated.pdf")
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable + Dispatchers.IO) { file.delete() }
@@ -730,6 +1017,141 @@ internal fun DrawingEditor(
                 pendingPdf = null
                 withContext(NonCancellable + Dispatchers.IO) { file.delete() }
                 host.showMessage(error.message ?: "Could not export the drawing.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun prepareBluebeamExport(pageIndex: Int? = null, fileName: String = "$baseName Bluebeam.pdf") {
+        if (pendingPdf != null || busy) return
+        busy = true
+        val exportFile = File(context.cacheDir, "plan-export-${UUID.randomUUID()}.pdf")
+        scope.launch {
+            try {
+                PdfWork.render {
+                    exportFile.outputStream().use { stream ->
+                        PlanExports.writeBluebeamPdf(
+                            source = file,
+                            drawing = drawing,
+                            out = stream,
+                            formatLength = { settings.format(it) },
+                            cacheDir = context.cacheDir,
+                            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
+                            pageIndex = pageIndex,
+                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
+                        )
+                        stream.flush()
+                        runCatching { stream.fd.sync() }
+                    }
+                }
+                pendingPdf = exportFile.name
+                pendingPdfMessage = if (pageIndex != null) "Bluebeam sheet PDF saved." else "Bluebeam PDF saved."
+                pdf.launch(fileName)
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable + Dispatchers.IO) { exportFile.delete() }
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                pendingPdf = null
+                withContext(NonCancellable + Dispatchers.IO) { exportFile.delete() }
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to export the drawing.")
+            } catch (error: Exception) {
+                pendingPdf = null
+                withContext(NonCancellable + Dispatchers.IO) { exportFile.delete() }
+                host.showMessage(error.message ?: "Could not export the drawing.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun shareBluebeamSheet(pageIndex: Int, sheetSource: PlanSheetSource, fileName: String) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val chooser = PdfWork.render {
+                    ProjectSharing.shareFileIntent(
+                        context,
+                        fileName,
+                        "application/pdf",
+                        sheetSource.label,
+                        drawing.name,
+                    ) { stream ->
+                        PlanExports.writeBluebeamPdf(
+                            source = file,
+                            drawing = drawing,
+                            out = stream,
+                            formatLength = { settings.format(it) },
+                            cacheDir = context.cacheDir,
+                            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
+                            pageIndex = pageIndex,
+                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
+                        )
+                    }
+                }
+                context.startActivity(chooser)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to share this sheet.")
+            } catch (error: Exception) {
+                host.showMessage(error.message ?: "Could not export this sheet.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /**
+     * Reads Bluebeam/ISO-32000 annotations embedded in this drawing's source PDF and merges them
+     * into the drawing as marks. Runs off the main thread; a single undo removes everything that
+     * was imported.
+     */
+    fun importBluebeamMarkups() {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { BluebeamPdfReader.read(file) }
+                if (result.marks.isEmpty()) {
+                    host.showMessage("No Bluebeam markups were found in this PDF.")
+                    return@launch
+                }
+                if (result.photos.isNotEmpty()) {
+                    val photos = PlanPhotos(context)
+                    withContext(Dispatchers.IO) {
+                        result.photos.forEach { photo -> photos.importBytes(photo.data, expectedHash = photo.sha256) }
+                    }
+                }
+                editDrawing { d ->
+                    val known = d.customSymbols.mapTo(HashSet()) { it.id }
+                    d.copy(
+                        marks = d.marks + result.marks,
+                        customSymbols = d.customSymbols + result.customSymbols.filter { it.id !in known },
+                    )
+                }
+                val counts = mutableListOf<String>()
+                if (result.countGroups.isNotEmpty()) {
+                    val pins = result.countGroups.sumOf { it.pinMarkIds.size }
+                    counts += "$pins pins in ${result.countGroups.size} count group(s)"
+                }
+                if (result.dimensions.isNotEmpty()) counts += "${result.dimensions.size} measurement(s)"
+                if (result.callouts.isNotEmpty()) counts += "${result.callouts.size} callout(s)"
+                if (result.clouds.isNotEmpty()) counts += "${result.clouds.size} cloud(s)"
+                if (result.textBoxes.isNotEmpty()) counts += "${result.textBoxes.size} text box(es)"
+                if (result.rectangles.isNotEmpty()) counts += "${result.rectangles.size} rectangle(s)"
+                if (result.photos.isNotEmpty()) counts += "${result.photos.size} embedded photo(s)"
+                val summary = counts.joinToString(", ")
+                val warningSuffix = if (result.warnings.isEmpty()) "" else " (${result.warnings.size} warning(s) logged)"
+                host.showMessage("Imported ${result.marks.size} markups ($summary)$warningSuffix.")
+                result.warnings.take(5).forEach { android.util.Log.w("BluebeamImport", it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                host.showMessage(error.message ?: "Could not read the Bluebeam markups in this PDF.")
             } finally {
                 busy = false
             }
@@ -853,7 +1275,79 @@ internal fun DrawingEditor(
         }
     }
 
-    Column(modifier.fillMaxSize()) {
+    fun shareRevisionDiff(
+        basePageIndex: Int,
+        baseSource: PlanSheetSource,
+        other: IssuedSheet,
+        alignment: PlanOverlayAlignment,
+    ) {
+        if (busy || exportingRevisionDiff) return
+        busy = true
+        exportingRevisionDiff = true
+        revisionDiffError = null
+        scope.launch {
+            try {
+                val overlayFile = files.file(other.drawing.sha256)
+                val safeSheetId = baseSource.sheetId
+                    .replace(Regex("""[^A-Za-z0-9._-]+"""), "_")
+                    .trim('_')
+                    .ifBlank { "sheet" }
+                val fileName = "$safeSheetId-rev-diff.pdf"
+                val headerLabel = "${baseSource.label} vs ${other.source.label}"
+                val chooser = withContext(Dispatchers.IO) {
+                    ProjectSharing.shareFileIntent(
+                        context = context,
+                        fileName = fileName,
+                        mimeType = "application/pdf",
+                        subject = headerLabel,
+                        body = drawing.name,
+                    ) { stream ->
+                        PlanExports.writeRevisionOverlayPdf(
+                            baseFile = file,
+                            basePage = basePageIndex,
+                            overlayFile = overlayFile,
+                            overlayPage = other.page,
+                            alignment = alignment,
+                            out = stream,
+                            headerLabel = headerLabel,
+                        )
+                    }
+                }
+                context.startActivity(chooser)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                val message = "Not enough memory to export this revision diff PDF."
+                revisionDiffError = message
+                host.showMessage(message)
+            } catch (error: Exception) {
+                val message = error.message?.takeIf { it.isNotBlank() } ?: "Could not export revision diff PDF."
+                revisionDiffError = message
+                host.showMessage(message)
+            } finally {
+                exportingRevisionDiff = false
+                busy = false
+            }
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Window-size driven, so it survives rotation, foldable unfolding and split-screen.
+        val compactLandscape = useCompactLandscapeChrome(maxWidth, maxHeight)
+        val dockedInspector = useDockedInspector(maxWidth)
+        BackHandler(
+            enabled = dockedInspector &&
+                (session.dialog == EditorDialog.MarkupsList || session.dialog == EditorDialog.Takeoff) &&
+                !settingsOpen && !customizeToolbarOpen && !sheetsOpen && !sheetExportOpen &&
+                !revisionOpen && comparison == null && !recognizeOpen && !reviewOpen &&
+                reclassifying == null && incorrectMarkId == null &&
+                !editMarkCircuit && !editMarkArea && !editCircuit && !editArea &&
+                !editText && !editStatusNote,
+        ) {
+            session = session.closeDialog()
+        }
+        Column(modifier.fillMaxSize()) {
         val count = when (val result = pageCountResult) {
             null -> {
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally).padding(12.dp))
@@ -870,7 +1364,10 @@ internal fun DrawingEditor(
                 return@Column
             }
             PageCountResult.Failed -> {
-                Text("This drawing could not be opened. Check that its source PDF is available.", Modifier.padding(16.dp))
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("This drawing could not be opened. Check that its source PDF is available.")
+                    TextButton(onClick = { pageCountRetry++ }) { Text("Try again") }
+                }
                 return@Column
             }
             is PageCountResult.Loaded -> result.count
@@ -890,16 +1387,9 @@ internal fun DrawingEditor(
         val source = drawing.sheetSource(page, fallbackId)
         val identity = drawing.sheetRevisions[page]
         val revisionStatus = remember(project.drawings, drawing, page) { project.sheetRevisionStatus(drawing, page) }
-        EditorHeader(
-            sheetTitle = source.sheetId,
-            pageCounter = "${page + 1}/$count",
-            onSheets = { sheetsOpen = true },
-            canUndo = editable && history.canUndo,
-            canRedo = editable && history.canRedo,
-            onUndo = { clearSelection(); undo() },
-            onRedo = { clearSelection(); redo() },
-            onSettings = { settingsOpen = true },
-        ) {
+        // Every markup in the project, for the "Markups list (n)" menu item and the quick-access chip.
+    val projectMarkupCount = remember(project.drawings) { project.drawings.sumOf { it.marks.size } }
+    val overflow: @Composable () -> Unit = {
             EditorOptions(
                 editable = editable,
                 busy = busy,
@@ -912,14 +1402,23 @@ internal fun DrawingEditor(
                 onToggleCalibration = { DrawingsSettings.setShowCalibrationLayer(prefsStore, !prefs.showCalibrationLayer) },
                 onTakeoff = { session = session.open(EditorDialog.Takeoff) },
                 onPageItems = { session = session.open(EditorDialog.PageItems) },
+                markupCount = projectMarkupCount,
+                onMarkupsList = { session = session.open(EditorDialog.MarkupsList) },
+                visibilityFilterActive = visibilityFilter.isActive,
+                onVisibilityFilter = { session = session.open(EditorDialog.VisibilityFilter) },
                 onExportSheet = { sheetExportOpen = true },
                 onExportPdf = ::preparePdfExport,
                 onExportJson = { json.launch("$baseName.drawing.json") },
+                onExportBluebeam = { prepareBluebeamExport() },
+                onImportMarkups = if (editable) ({ importBluebeamMarkups() }) else null,
                 onRecognize = if (editable) ({ recognizeOpen = true }) else null,
                 pendingSymbols = pagePending,
                 onReview = { reviewOpen = true },
                 highlightsVisible = highlightsVisible,
-                onToggleHighlights = { highlightsVisible = !highlightsVisible; clearSelection() },
+                onToggleHighlights = ::toggleHighlights,
+                onSearch = { sheetSearchOpen = true },
+                fullScreen = fullScreen,
+                onToggleFullScreen = { fullScreen = !fullScreen },
             )
         }
         val statusZone = zone?.takeIf { session.selectedZoneId == it.id }
@@ -929,38 +1428,90 @@ internal fun DrawingEditor(
         } else {
             docSummary.status.label
         }
-        EditorStatusBar(
-            revisionLabel = identity?.let { "Rev ${it.revision} · ${revisionStatus?.label.orEmpty()}" } ?: "Rev unassigned",
-            superseded = revisionStatus == com.thedirepack.constructioncalc.core.model.SheetRevisionStatus.SUPERSEDED,
-            onRevision = { revisionOpen = true },
-            scaleLabel = activeScaleLabel,
-            scaleStatus = activeScaleStatus,
-            onScale = { session = session.open(EditorDialog.Calibration) },
-            scaleLocked = drawing.scaleLocked,
-            editable = editable,
-            onToggleScaleLock = ::toggleScaleLock,
-            snapEnabled = if (mode == DrawingMode.Reference) prefs.snapCalibration else prefs.snapMeasurements,
-            snapTarget = if (mode == DrawingMode.Reference) prefs.calibrationTarget else prefs.measurementTarget,
-            onSnapSelect = { enabled, target ->
-                if (mode == DrawingMode.Reference) {
-                    DrawingsSettings.setSnapCalibration(prefsStore, enabled)
-                    DrawingsSettings.setCalibrationTarget(prefsStore, target)
-                } else {
-                    DrawingsSettings.setSnapMeasurements(prefsStore, enabled)
-                    DrawingsSettings.setMeasurementTarget(prefsStore, target)
-                }
-            },
-            stylusOnlyDraw = prefs.stylusOnlyDraw,
-            stylusPressure = prefs.stylusPressure,
-            stylusBarrelAction = prefs.stylusBarrelAction,
-            twoFingerUndo = prefs.twoFingerUndo,
-            onToggleStylusOnly = { DrawingsSettings.setStylusOnlyDraw(prefsStore, it) },
-            onToggleStylusPressure = { DrawingsSettings.setStylusPressure(prefsStore, it) },
-            onStylusBarrelAction = { DrawingsSettings.setStylusBarrelAction(prefsStore, it) },
-            onToggleTwoFingerUndo = { DrawingsSettings.setTwoFingerUndo(prefsStore, it) },
-            returnLabel = returnLabel,
-            onReturn = onReturnToSheet,
-        )
+        // Ortho-lock is only offered where there is an angle to lock; otherwise the slot stays empty.
+        val onOrthoLock: ((Boolean) -> Unit)? = if (editable && mode.supportsOrtho) {
+            { value -> orthoLock = value }
+        } else {
+            null
+        }
+        val statusBar: @Composable () -> Unit = {
+            EditorStatusBar(
+                mode = mode,
+                revisionLabel = identity?.let { "Rev ${it.revision} · ${revisionStatus?.label.orEmpty()}" } ?: "Rev unassigned",
+                superseded = revisionStatus == com.thedirepack.constructioncalc.core.model.SheetRevisionStatus.SUPERSEDED,
+                onRevision = { revisionOpen = true },
+                scaleLabel = activeScaleLabel,
+                scaleStatus = activeScaleStatus,
+                onScale = { session = session.open(EditorDialog.Calibration) },
+                scaleLocked = drawing.scaleLocked,
+                editable = editable,
+                onToggleScaleLock = ::toggleScaleLock,
+                snapEnabled = if (mode == DrawingMode.Reference) prefs.snapCalibration else prefs.snapMeasurements,
+                snapTarget = if (mode == DrawingMode.Reference) prefs.calibrationTarget else prefs.measurementTarget,
+                snapMapStatus = lineMapStatus,
+                onRetrySnapMap = { lineMapRetry++ },
+                onSnapSelect = { enabled, target ->
+                    if (mode == DrawingMode.Reference) {
+                        DrawingsSettings.setSnapCalibration(prefsStore, enabled)
+                        DrawingsSettings.setCalibrationTarget(prefsStore, target)
+                    } else {
+                        DrawingsSettings.setSnapMeasurements(prefsStore, enabled)
+                        DrawingsSettings.setMeasurementTarget(prefsStore, target)
+                    }
+                },
+                stylusOnlyDraw = prefs.stylusOnlyDraw,
+                stylusPressure = prefs.stylusPressure,
+                stylusBarrelAction = prefs.stylusBarrelAction,
+                twoFingerUndo = prefs.twoFingerUndo,
+                onToggleStylusOnly = { DrawingsSettings.setStylusOnlyDraw(prefsStore, it) },
+                onToggleStylusPressure = { DrawingsSettings.setStylusPressure(prefsStore, it) },
+                onStylusBarrelAction = { DrawingsSettings.setStylusBarrelAction(prefsStore, it) },
+                onToggleTwoFingerUndo = { DrawingsSettings.setTwoFingerUndo(prefsStore, it) },
+                // Compact landscape has no room for chips: it reaches these through the overflow menu.
+                quickAccess = if (compactLandscape) null else {
+                    {
+                        MarkupsQuickAccessChip(projectMarkupCount, onClick = { session = session.open(EditorDialog.MarkupsList) })
+                    }
+                },
+                returnLabel = returnLabel,
+                onReturn = onReturnToSheet,
+                orthoLock = orthoLock,
+                onOrthoLockChange = onOrthoLock,
+                compact = compactLandscape,
+            )
+        }
+        if (!fullScreen) {
+            if (compactLandscape) {
+                // Short landscape: header and status bar are one row, so the canvas keeps ~40dp of height.
+                EditorCompactTopBar(
+                    sheetTitle = source.sheetId,
+                    pageCounter = "${page + 1}/$count",
+                    onSheets = { sheetsOpen = true },
+                    canUndo = editable && history.canUndo,
+                    canRedo = editable && history.canRedo,
+                    onUndo = { clearSelection(); undo() },
+                    onRedo = { clearSelection(); redo() },
+                    onSettings = { settingsOpen = true },
+                    onSearch = { sheetSearchOpen = true },
+                    overflow = overflow,
+                    status = statusBar,
+                )
+            } else {
+                EditorHeader(
+                    sheetTitle = source.sheetId,
+                    pageCounter = "${page + 1}/$count",
+                    onSheets = { sheetsOpen = true },
+                    canUndo = editable && history.canUndo,
+                    canRedo = editable && history.canRedo,
+                    onUndo = { clearSelection(); undo() },
+                    onRedo = { clearSelection(); redo() },
+                    onSettings = { settingsOpen = true },
+                    onSearch = { sheetSearchOpen = true },
+                    overflow = overflow,
+                )
+                statusBar()
+            }
+        }
         if (revisionOpen) {
             SheetRevisionDialog(
                 fallbackId = fallbackId,
@@ -977,10 +1528,53 @@ internal fun DrawingEditor(
             )
         }
         comparison?.let { selected ->
-            RevisionOverlayDialog(file, page, source.label, selected, files, onDismiss = { comparison = null })
+            val savedAlignment = remember(drawing.overlayAlignments, page, selected) {
+                drawing.overlayAlignments.firstOrNull {
+                    it.basePage == page &&
+                        it.otherDrawingId == selected.drawing.id &&
+                        it.otherPage == selected.page
+                }
+            }
+            RevisionOverlayDialog(
+                file = file,
+                page = page,
+                currentLabel = source.label,
+                comparison = selected,
+                files = files,
+                initialAlignment = savedAlignment,
+                onSaveAlignment = if (editable) {
+                    { alignment ->
+                        editDrawing { current ->
+                            val remaining = current.overlayAlignments.filterNot {
+                                it.basePage == alignment.basePage &&
+                                    it.otherDrawingId == alignment.otherDrawingId &&
+                                    it.otherPage == alignment.otherPage
+                            }
+                            current.copy(overlayAlignments = remaining + alignment)
+                        }
+                        host.showMessage("Overlay alignment saved.")
+                    }
+                } else {
+                    null
+                },
+                onExportDiffPdf = { alignment ->
+                    shareRevisionDiff(
+                        basePageIndex = page,
+                        baseSource = source,
+                        other = selected,
+                        alignment = alignment,
+                    )
+                },
+                exportingDiff = exportingRevisionDiff,
+                diffError = revisionDiffError,
+                onDismiss = { comparison = null },
+            )
         }
         if (sheetExportOpen) {
             val crop = remember { cropProvider?.invoke() }
+            val bluebeamSheetFileName = remember(source) {
+                SheetExportRequest(source, null).fileName.removeSuffix("annotated.pdf") + "Bluebeam.pdf"
+            }
             fun request(region: PlanExportCrop?, mode: PlanSheetExportMode, share: Boolean) {
                 sheetExportOpen = false
                 val req = SheetExportRequest(source, region, mode)
@@ -1013,6 +1607,25 @@ internal fun DrawingEditor(
                             TextButton(onClick = { request(crop, PlanSheetExportMode.VECTOR, true) }) {
                                 Text("Share current crop PDF")
                             }
+                        }
+                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                        Text(
+                            "Bluebeam PDF (editable Revu markups)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(bottom = 2.dp),
+                        )
+                        TextButton(onClick = {
+                            sheetExportOpen = false
+                            prepareBluebeamExport(pageIndex = page, fileName = bluebeamSheetFileName)
+                        }) {
+                            Text("Save Bluebeam sheet PDF")
+                        }
+                        TextButton(onClick = {
+                            sheetExportOpen = false
+                            shareBluebeamSheet(pageIndex = page, sheetSource = source, fileName = bluebeamSheetFileName)
+                        }) {
+                            Text("Share Bluebeam sheet PDF")
                         }
                         HorizontalDivider(Modifier.padding(vertical = 6.dp))
                         Text(
@@ -1069,13 +1682,23 @@ internal fun DrawingEditor(
                         sheetStore.saveLabel(target, label)
                     },
                     onDismiss = { sheetsOpen = false },
-                    onPage = { goToPage(it) },
+                    onPage = { target, pdfQuery ->
+                        goToPage(target)
+                        if (!pdfQuery.isNullOrBlank()) {
+                            sheetSearchQuery = pdfQuery
+                            sheetSearchIndex = 0
+                            sheetSearchOpen = true
+                        }
+                    },
                 )
             }
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val verticalToolbar = maxWidth >= 600.dp || (maxWidth > maxHeight && maxWidth >= 560.dp)
-            val hudBottomPadding = if (editable && !verticalToolbar) {
+            val landscape = maxWidth > maxHeight
+            val hudBottomPadding = if (fullScreen) {
+                6.dp
+            } else if (editable && !verticalToolbar) {
                 if (toolbarCollapsed) 52.dp else 64.dp
             } else {
                 6.dp
@@ -1087,7 +1710,38 @@ internal fun DrawingEditor(
                     if (mode.supportsStyle()) put(mode, styleStore.read(mode).color)
                 }
             }
-            Box(Modifier.fillMaxSize()) {
+            // Fades the contextual card out while a point is placed, traced or dragged, so nothing
+            // non-essential covers the canvas or the finger.
+            val contextualAlpha by animateFloatAsState(
+                targetValue = if (canvasInteraction) 0f else 1f,
+                animationSpec = tween(durationMillis = 120),
+                label = "contextual-chrome",
+            )
+            Row(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f).fillMaxHeight()) {
+                    // The contextual card's content, computed up front so the canvas can be told which
+                    // chrome will cover it (for loupe placement).
+                    val selectedMeasurement = fittedMeasurements.firstOrNull { it.first.id == selectedMeasurementId }
+                    val latest = fittedMeasurements.lastOrNull().takeIf { mode == DrawingMode.Measure }
+                    val result = selectedMeasurement ?: latest
+                    val hasPasteAction = selectedMark == null && selectedMarks.size <= 1 && copiedMark != null && editable
+                    val hasActions = selectedMark != null || selectedMarks.size > 1 || selectedPath != null || result != null ||
+                        routePoints.isNotEmpty() || session.firstPoint != null ||
+                        mode == DrawingMode.Adjust || mode == DrawingMode.Reference || mode == DrawingMode.Zone || mode == DrawingMode.Measure ||
+                        hasPasteAction
+                    val contextualVisible = !fullScreen && (hasActions || mode == DrawingMode.Route || mode == DrawingMode.Area ||
+                        mode == DrawingMode.Eraser || (mode == DrawingMode.Symbol && symbol != null) || activeToolStyle != null)
+                    // Chrome drawn over this canvas box, so the precision loupe can pick a free corner:
+                    // the tool dock and page stepper below, the contextual card above them, the
+                    // vertical tool rail on the end side.
+                    val chromeBottom = (if (verticalToolbar) 6.dp else hudBottomPadding) +
+                        STEPPER_ROW_HEIGHT + if (contextualVisible) CONTEXTUAL_CARD_HEIGHT else 0.dp
+                    val overlayOcclusion = OverlayOcclusionInsetsDp(
+                        top = if (sheetSearchOpen) 68.dp else 8.dp,
+                        end = if (!fullScreen && verticalToolbar) 72.dp else 8.dp,
+                        bottom = if (fullScreen) 8.dp else chromeBottom,
+                        start = 8.dp,
+                    )
                     PlanCanvas(
                         file = file,
                         pageIndex = page,
@@ -1097,7 +1751,7 @@ internal fun DrawingEditor(
                         zones = pageZones,
                         selectedZone = zone?.id,
                         lines = displayedLines,
-                        marks = visibleMarks,
+                        marks = canvasMarks,
                         customSymbols = drawing.customSymbols,
                         pending = session.firstPoint,
                         lineMap = lineMap,
@@ -1106,7 +1760,11 @@ internal fun DrawingEditor(
                         onPageSize = { pageSize = it },
                         onCropProvider = { cropProvider = it },
                         onPlace = { p, r -> place(p, r) },
-                        onLine = { first, second -> apply(EditorActions.span(session, drawing, first, second, activeToolStyle)) },
+                        onLine = { first, second ->
+                            // A drag-across span anchors on its own down point when ortho-locked.
+                            val target = if (orthoLock && mode.supportsOrtho) constrainOrtho(first, second) else second
+                            apply(EditorActions.span(session, drawing, first, target, activeToolStyle))
+                        },
                         onInk = { points ->
                             val raw = PlanMark(
                                 page = page,
@@ -1126,6 +1784,20 @@ internal fun DrawingEditor(
                         selectedPathEdge = selectedEdge,
                         handles = handles,
                         selectedMark = selectedMark,
+                        selectedMarkIds = activeSelectedMarkIds,
+                        dimmedMarkIds = dimmedMarkIds,
+                        multiSelectMode = mode == DrawingMode.Adjust && multiSelectMode,
+                        onBoxSelect = { first, second ->
+                            val hits = marksInSelectionRect(visibleMarks, first, second, page = page)
+                            clearSelection()
+                            when (hits.size) {
+                                0 -> Unit
+                                1 -> selectedMarkId = hits.first()
+                                else -> selectedMarkIds = hits
+                            }
+                        },
+                        focusedMarkId = session.focusedMarkId,
+                        focusSerial = focusPulseSerial,
                         onMoveMark = { replaceMark(it) },
                         onMoveEndpoint = { handle, point ->
                             val target = handle.target
@@ -1213,22 +1885,143 @@ internal fun DrawingEditor(
                         },
                         onTapStagedRef = { stagedId -> session = session.open(EditorDialog.EditStagedReference(stagedId)) },
                         hudBottomPadding = hudBottomPadding,
+                        orthoLock = orthoLock,
+                        overlayOcclusion = overlayOcclusion,
+                        onCanvasInteraction = { canvasInteraction = it },
+                        searchHits = if (sheetSearchOpen) sheetSearchHits else emptyList(),
+                        activeSearchHitIndex = if (sheetSearchOpen) sheetSearchIndex else -1,
+                        showViewportHud = !fullScreen,
+                        onBlankPanTap = { fullScreen = !fullScreen },
                         modifier = Modifier.fillMaxSize(),
                     )
-                    val selectedMeasurement = fittedMeasurements.firstOrNull { it.first.id == selectedMeasurementId }
-                    val latest = fittedMeasurements.lastOrNull().takeIf { mode == DrawingMode.Measure }
-                    val result = selectedMeasurement ?: latest
-                    val hasActions = selectedMark != null || selectedPath != null || result != null ||
-                        routePoints.isNotEmpty() || session.firstPoint != null ||
-                        mode == DrawingMode.Reference || mode == DrawingMode.Zone || mode == DrawingMode.Measure
-                    if (hasActions || mode == DrawingMode.Route || mode == DrawingMode.Eraser || (mode == DrawingMode.Symbol && symbol != null) || activeToolStyle != null) {
+                    if (sheetSearchOpen) {
+                        SheetSearchBar(
+                            query = sheetSearchQuery,
+                            onQueryChange = {
+                                sheetSearchQuery = it
+                                sheetSearchIndex = 0
+                            },
+                            activeIndex = sheetSearchIndex,
+                            total = sheetSearchHits.size,
+                            searching = sheetSearching,
+                            status = sheetSearchStatus,
+                            onPrev = {
+                                if (sheetSearchHits.isNotEmpty()) {
+                                    sheetSearchIndex = (sheetSearchIndex - 1 + sheetSearchHits.size) % sheetSearchHits.size
+                                }
+                            },
+                            onNext = {
+                                if (sheetSearchHits.isNotEmpty()) {
+                                    sheetSearchIndex = (sheetSearchIndex + 1) % sheetSearchHits.size
+                                }
+                            },
+                            onClose = { sheetSearchOpen = false },
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(
+                                    start = 8.dp,
+                                    end = if (!fullScreen && verticalToolbar) 72.dp else 8.dp,
+                                    top = 6.dp,
+                                )
+                                .widthIn(max = 520.dp),
+                        )
+                    }
+                    if (fullScreen) {
+                        Surface(
+                            tonalElevation = 6.dp,
+                            shadowElevation = 4.dp,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    onClick = { fullScreen = false },
+                                    modifier = Modifier.heightIn(min = MIN_TOUCH_TARGET),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_plan_fullscreen_exit),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Exit full screen", maxLines = 1)
+                                }
+                                if (editable && history.canUndo) {
+                                    IconButton(onClick = { clearSelection(); undo() }) {
+                                        Icon(painterResource(R.drawable.ic_plan_undo), contentDescription = "Undo")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // (selectedMeasurement / latest / result are computed above, before the canvas.)
+                    if (contextualVisible) {
                         Surface(
                             tonalElevation = 4.dp,
                             shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier.align(Alignment.TopStart).padding(6.dp).sizeIn(maxWidth = 370.dp),
+                            // Portrait keeps it centred above the tool dock for thumb reach; in
+                            // landscape it hugs the start edge, clear of the top-left loupe and the
+                            // end-side tool rail. It fades while a point is being placed.
+                            modifier = Modifier
+                                .align(
+                                    when {
+                                        verticalToolbar -> Alignment.BottomStart
+                                        landscape -> Alignment.BottomStart
+                                        else -> Alignment.BottomCenter
+                                    },
+                                )
+                                .padding(
+                                    start = if (verticalToolbar || landscape) 6.dp else 8.dp,
+                                    end = if (verticalToolbar) 68.dp else 8.dp,
+                                    // Sits above the page stepper row as well as the tool dock.
+                                    bottom = (if (verticalToolbar) 6.dp else hudBottomPadding) +
+                                        if (count > 1) STEPPER_ROW_HEIGHT else 0.dp,
+                                )
+                                .alpha(contextualAlpha)
+                                .sizeIn(maxWidth = 370.dp),
                         ) {
                             Column(Modifier.padding(horizontal = 6.dp)) {
                                 when {
+                                    selectedMarks.size > 1 -> Row(
+                                        Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (mode == DrawingMode.Adjust) {
+                                            FilterChip(
+                                                selected = multiSelectMode,
+                                                onClick = { multiSelectMode = !multiSelectMode },
+                                                label = { Text("Multi-select", maxLines = 1) },
+                                            )
+                                        }
+                                        Text(
+                                            "${selectedMarks.size} selected",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 6.dp),
+                                        )
+                                        TextButton(
+                                            onClick = ::cycleSelectedMarksStatus,
+                                            enabled = editable,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) { Text("Cycle status", maxLines = 1) }
+                                        TextButton(
+                                            onClick = ::deleteSelectedMarks,
+                                            enabled = editable,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) { Text("Delete all", color = MaterialTheme.colorScheme.error, maxLines = 1) }
+                                        TextButton(
+                                            onClick = ::clearSelection,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) { Text("Clear", maxLines = 1) }
+                                    }
                                     selectedMark != null -> Row(
                                         Modifier.horizontalScroll(rememberScrollState()),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1275,6 +2068,46 @@ internal fun DrawingEditor(
                                                 onClick = { editText = true },
                                             )
                                         }
+                                        // Quick properties bar: status, color, stroke and clipboard,
+                                        // without opening the style dialog.
+                                        MarkStatusChip(
+                                            status = selectedMark.status,
+                                            enabled = editable,
+                                            onClick = { cycleMarkStatus(selectedMark) },
+                                        )
+                                        if (editable) {
+                                            TextButton(
+                                                onClick = { editStatusNote = true },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            ) {
+                                                Text(if (selectedMark.statusNote.isBlank()) "Note" else "Note ✓", maxLines = 1)
+                                            }
+                                        }
+                                        if (selectedMark.kind.supportsStyle()) {
+                                            QuickColorSwatches(
+                                                color = selectedMark.color,
+                                                onPick = { argb -> restyleMark(selectedMark) { it.copy(color = argb) } },
+                                            )
+                                            TextButton(
+                                                onClick = { restyleMark(selectedMark) { style -> style.copy(width = selectedMark.nextStrokeWidth()) } },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            ) {
+                                                Text("${selectedMark.width.roundToInt()}pt")
+                                            }
+                                        }
+                                        if (editable) {
+                                            ToolTooltipIconButton(
+                                                label = "Copy",
+                                                iconRes = R.drawable.ic_plan_duplicate,
+                                                onClick = { editorViewModel.copyMarkToClipboard(selectedMark) },
+                                            )
+                                            if (copiedMark != null) {
+                                                TextButton(
+                                                    onClick = ::pasteCopiedMark,
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                ) { Text("Paste here") }
+                                            }
+                                        }
                                         val placed = selectedMark.symbol
                                         if (placed != null) {
                                             SelectedSymbolControls(
@@ -1283,6 +2116,7 @@ internal fun DrawingEditor(
                                                 placement = placed,
                                                 onReplace = { replaceMark(it) },
                                                 onChangeClass = { reclassifying = selectedMark.id },
+                                                onReject = { openCorrection(selectedMark.id) },
                                                 onNext = {
                                                     SymbolReview.nextPending(drawing, page, selectedMark.id)?.let { next ->
                                                         clearSelection()
@@ -1317,6 +2151,14 @@ internal fun DrawingEditor(
                                             tint = MaterialTheme.colorScheme.error,
                                             onClick = { deleteMark(selectedMark) },
                                         )
+                                        if (mode == DrawingMode.Adjust) {
+                                            FilterChip(
+                                                selected = multiSelectMode,
+                                                onClick = { multiSelectMode = !multiSelectMode },
+                                                label = { Text("Multi-select", maxLines = 1) },
+                                                modifier = Modifier.padding(start = 4.dp),
+                                            )
+                                        }
                                     }
                                     selectedPath != null -> {
                                         val path = selectedPath.path
@@ -1377,6 +2219,24 @@ internal fun DrawingEditor(
                                             }
                                             TextButton(onClick = { recognizeOpen = true }) { Text("Recognize") }
                                             if (pagePending > 0) TextButton(onClick = { reviewOpen = true }) { Text("Review $pagePending") }
+                                            if (detectionCorrections.isNotEmpty()) {
+                                                val items = detectionCorrections
+                                                TextButton(onClick = {
+                                                    val now = System.currentTimeMillis()
+                                                    val text = DetectionFeedbackExporter.encode(items, now)
+                                                    val intent = ProjectSharing.shareFileIntent(
+                                                        context = context,
+                                                        fileName = "Construction Calc detection corrections $now.json",
+                                                        mimeType = ProjectCodec.MIME_TYPE,
+                                                        subject = "Construction Calc detection corrections",
+                                                        body = "${items.size} correction(s) exported for retraining.",
+                                                    ) { output -> output.write(text.toByteArray()) }
+                                                    scope.launch {
+                                                        runCatching { context.startActivity(intent) }
+                                                            .onFailure { host.showMessage(it.message ?: "Couldn't export corrections.") }
+                                                    }
+                                                }) { Text("Corrections (${items.size})") }
+                                            }
                                             TextButton(onClick = {
                                                 val nextIndex = (CountGrouping.entries.indexOf(countGrouping) + 1) % CountGrouping.entries.size
                                                 countGrouping = CountGrouping.entries[nextIndex]
@@ -1402,14 +2262,12 @@ internal fun DrawingEditor(
                                             label = if (highlightsVisible) "Hide highlights" else "Show highlights",
                                             iconRes = if (highlightsVisible) R.drawable.ic_plan_visibility else R.drawable.ic_plan_visibility_off,
                                             selected = !highlightsVisible,
-                                            onClick = { highlightsVisible = !highlightsVisible; clearSelection() },
+                                            onClick = ::toggleHighlights,
                                         )
                                     }
                                     mode == DrawingMode.Reference -> {
                                         val draft = calibrationDraft.orEmpty()
-                                        val previewSummary = remember(draftDrawing.calibration, page) {
-                                            CalibrationDiagnostics.evaluate(draftDrawing.calibration, page)
-                                        }
+                                        val previewSummary = rememberCalibrationSummary(draftDrawing.calibration, page)
                                         val statusText = when {
                                             session.firstPoint != null -> "Calibrate · Point 2 (or drag handles)"
                                             draft.isEmpty() -> "Calibrate · Place a known dimension"
@@ -1466,8 +2324,39 @@ internal fun DrawingEditor(
                                         )
                                         TextButton(onClick = { switchMode(DrawingMode.Adjust) }) { Text("Cancel") }
                                     }
+                                    mode == DrawingMode.Area && routePoints.isEmpty() -> {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                "Tap corners of an area",
+                                                Modifier.padding(8.dp),
+                                                style = MaterialTheme.typography.labelMedium,
+                                            )
+                                            OrthoToggleChip(locked = orthoLock, onLockedChange = { orthoLock = it })
+                                        }
+                                    }
+                                    mode == DrawingMode.Area && routePoints.isNotEmpty() -> {
+                                        val areaPath = remember(page, routePoints) {
+                                            if (routePoints.size >= 3) PlanPath.fromTrace(page, routePoints, closed = true) else null
+                                        }
+                                        val areaMeasured = remember(drawing, areaPath) {
+                                            areaPath?.let { drawing.measurePath(it) as? PlanPathMeasurement.Measured }
+                                        }
+                                        AreaControls(
+                                            vertexCount = routePoints.size,
+                                            areaPathValid = areaPath != null,
+                                            areaMeasured = areaMeasured,
+                                            routeSummary = routeSummary,
+                                            scale = routePoints.getOrNull(1)?.let { scaleFor(routePoints.first(), it) },
+                                            onUndoPoint = { session = session.withRoute(routePoints.dropLast(1)) },
+                                            onSaveArea = { saveTrace(closed = true) },
+                                            onClear = { session = session.withRoute(emptyList()) },
+                                        )
+                                    }
                                     mode == DrawingMode.Route && routePoints.isEmpty() -> {
-                                        TextButton(onClick = { editCircuit = true }) { Text(circuitTag.ifBlank { "Circuit" }) }
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            TextButton(onClick = { editCircuit = true }) { Text(circuitTag.ifBlank { "Circuit" }) }
+                                            OrthoToggleChip(locked = orthoLock, onLockedChange = { orthoLock = it })
+                                        }
                                     }
                                     routePoints.isNotEmpty() -> RouteControls(
                                         routeSummary = routeSummary,
@@ -1500,6 +2389,12 @@ internal fun DrawingEditor(
                                             Modifier.padding(8.dp),
                                             style = MaterialTheme.typography.labelMedium,
                                         )
+                                        if (mode.supportsOrtho) {
+                                            OrthoToggleChip(
+                                                locked = orthoLock,
+                                                onLockedChange = { orthoLock = it },
+                                            )
+                                        }
                                         TextButton(onClick = { session = session.copy(op = EditOp.Idle) }) { Text("Clear") }
                                         if (activeToolStyle != null) {
                                             TextButton(onClick = { session = session.open(EditorDialog.EditMarkStyle(null)) }) {
@@ -1509,6 +2404,7 @@ internal fun DrawingEditor(
                                     }
                                     result != null -> Row(verticalAlignment = Alignment.CenterVertically) {
                                         val (measurement, length) = result
+                                        val alreadyPublished = measurement.id in publishedMeasurements
                                         TextButton(onClick = {
                                             if (selectedMeasurement != null || length == null) {
                                                 session = session.open(EditorDialog.EditMeasurement(measurement.id))
@@ -1516,8 +2412,15 @@ internal fun DrawingEditor(
                                         }) {
                                             val value = length?.let { "≈ ${settings.format(it)}" } ?: "Uncalibrated"
                                             Column {
-                                                val action = if (selectedMeasurement != null || length == null) "Edit" else "Use"
-                                                Text("$value · $action", style = MaterialTheme.typography.labelLarge)
+                                                // After publishing, the control says so and offers a re-publish,
+                                                // instead of the bare "Use" that read like a one-shot switch.
+                                                val action = when {
+                                                    selectedMeasurement != null || length == null -> "Edit"
+                                                    alreadyPublished -> "Publish again"
+                                                    else -> "Publish"
+                                                }
+                                                val prefix = if (alreadyPublished && length != null) "Published ✓ · " else ""
+                                                Text("$prefix$value · $action", style = MaterialTheme.typography.labelLarge)
                                                 if (length != null) Text(scaleFor(measurement.first, measurement.second), style = MaterialTheme.typography.labelSmall)
                                             }
                                         }
@@ -1564,18 +2467,29 @@ internal fun DrawingEditor(
                                         for (swatch in quickSwatches) {
                                             val isSelectedColor = (activeToolStyle.color and 0xFFFFFFL) == (swatch.argb and 0xFFFFFFL)
                                             val ringColor = if (isSelectedColor) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                            // 48dp hit target around a compact dot.
                                             Box(
                                                 Modifier
-                                                    .size(26.dp)
+                                                    .size(MIN_TOUCH_TARGET)
                                                     .clip(CircleShape)
-                                                    .background(Color(swatch.argb.toInt()))
-                                                    .border(if (isSelectedColor) 2.5.dp else 1.dp, ringColor, CircleShape)
                                                     .clickable {
                                                         styleStore.save(mode, activeToolStyle.copy(color = swatch.argb))
                                                         styleVersion++
                                                     }
-                                                    .semantics { contentDescription = "Color ${swatch.name}" },
-                                            )
+                                                    .semantics {
+                                                        contentDescription = "Color ${swatch.name}"
+                                                        selected = isSelectedColor
+                                                    },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Box(
+                                                    Modifier
+                                                        .size(26.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(swatch.argb.toInt()))
+                                                        .border(if (isSelectedColor) 2.5.dp else 1.dp, ringColor, CircleShape),
+                                                )
+                                            }
                                         }
                                         TextButton(
                                             onClick = { session = session.open(EditorDialog.EditMarkStyle(null)) },
@@ -1590,8 +2504,46 @@ internal fun DrawingEditor(
                                                 label = if (highlightsVisible) "Hide highlights" else "Show highlights",
                                                 iconRes = if (highlightsVisible) R.drawable.ic_plan_visibility else R.drawable.ic_plan_visibility_off,
                                                 selected = !highlightsVisible,
-                                                onClick = { highlightsVisible = !highlightsVisible; clearSelection() },
+                                                onClick = ::toggleHighlights,
                                             )
+                                        }
+                                        // Named presets: one tap restyles (and where needed re-tools).
+                                        PresetChipsRow(presets = presets, activeMode = mode, onApply = ::applyPreset)
+                                    }
+                                    mode == DrawingMode.Adjust -> Row(
+                                        Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        FilterChip(
+                                            selected = multiSelectMode,
+                                            onClick = { multiSelectMode = !multiSelectMode },
+                                            label = { Text("Multi-select", maxLines = 1) },
+                                        )
+                                        Text(
+                                            if (multiSelectMode) "Drag a box to select markups" else "Tap to select · drag to pan",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                if (hasPasteAction) {
+                                    Row(
+                                        Modifier.padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        FilledTonalButton(
+                                            onClick = ::pasteCopiedMark,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        ) {
+                                            Icon(painterResource(R.drawable.ic_plan_duplicate), contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Paste here")
+                                        }
+                                        IconButton(onClick = { editorViewModel.clearMarkClipboard() }) {
+                                            Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Clear copied markup", modifier = Modifier.size(18.dp))
                                         }
                                     }
                                 }
@@ -1623,7 +2575,27 @@ internal fun DrawingEditor(
                             }
                         }
                     }
-                    if (editable) {
+                    if (selectedMark != null && editStatusNote) {
+                        key(selectedMark.id) {
+                            StatusNoteDialog(
+                                initialStatus = selectedMark.status,
+                                initialNote = selectedMark.statusNote,
+                                onDismiss = { editStatusNote = false },
+                                onSave = { nextStatus, nextNote ->
+                                    val changed = nextStatus != selectedMark.status || nextNote != selectedMark.statusNote
+                                    replaceMark(
+                                        selectedMark.copy(
+                                            status = nextStatus,
+                                            statusNote = nextNote,
+                                            statusUpdatedAtEpochMs = if (changed) System.currentTimeMillis() else selectedMark.statusUpdatedAtEpochMs,
+                                        ),
+                                    )
+                                    editStatusNote = false
+                                },
+                            )
+                        }
+                    }
+                    if (editable && !fullScreen) {
                         EditorTools(
                             mode = mode,
                             vertical = verticalToolbar,
@@ -1641,9 +2613,117 @@ internal fun DrawingEditor(
                             },
                         )
                     }
+                }
+                if (dockedInspector && !fullScreen) {
+                    when (session.dialog) {
+                        EditorDialog.MarkupsList -> MarkupsListDialog(
+                            project = project,
+                            currentDrawingId = drawing.id,
+                            currentPage = page,
+                            currentLabels = labels.toMap(),
+                            formatMeasure = formatDimension,
+                            editable = editable,
+                            onJump = { entry -> jumpToMark(entry, keepInspectorOpen = true) },
+                            onStatusChange = { drawingId, markId, status, now -> setMarkStatus(drawingId, markId, status, now) },
+                            onStatusNoteChange = { drawingId, markId, status, note, now -> setMarkStatusNote(drawingId, markId, status, note, now) },
+                            onSetFilteredStatus = { status, entries -> setFilteredStatus(entries, status) },
+                            onExportCsv = { csv -> shareCsv("$baseName markups.csv", "Markups", csv) },
+                            onDismiss = { session = session.closeDialog() },
+                            docked = true,
+                        )
+                        EditorDialog.Takeoff -> TakeoffDialog(
+                            project = project,
+                            drawing = drawing,
+                            onShowRoute = { route ->
+                                session = session.goToPage(route.page)
+                                    .withMode(DrawingMode.Adjust)
+                                    .copy(dialog = EditorDialog.Takeoff, focusedRouteId = route.id)
+                                focusPulseSerial++
+                            },
+                            onExportCsv = { csv -> shareCsv("$baseName takeoff.csv", "Takeoff totals", csv) },
+                            onDismiss = { session = session.closeDialog() },
+                            docked = true,
+                        )
+                        else -> Unit
+                    }
+                }
             }
         }
     }
+    EditorDialogs(
+        circuitTag = circuitTag,
+        baseName = baseName,
+        session = session,
+        project = project,
+        drawing = drawing,
+        previewDrawing = draftDrawing,
+        calibrationDraft = calibrationDraft,
+        page = page,
+        pageCount = pageCount ?: 1,
+        labels = labels.toMap(),
+        pageSize = pageSize,
+        pageZones = pageZones,
+        zone = zone,
+        fittedMeasurements = fittedMeasurements,
+        pagePaths = pagePaths,
+        marks = marks,
+        routeSummary = routeSummary,
+        editable = editable,
+        styleStore = styleStore,
+        onStyleUpdated = { styleVersion++ },
+        onSession = {
+            if (it.page != page) clearSelection()
+            if (it.op == EditOp.Idle) routeFinished = false
+            session = it
+        },
+        onCalibrationDraftChange = { calibrationDraft = it },
+        onStartCalibrating = { switchMode(DrawingMode.Reference) },
+        onStartZone = { switchMode(DrawingMode.Zone) },
+        onToggleScaleLock = ::toggleScaleLock,
+        onSubmitCalibrationDraft = { draft ->
+            val committed = applyDraftToDrawing(draft)
+            editDrawing { it.copy(calibration = committed.calibration, zones = committed.zones) }
+            DrawingsSettings.setShowCalibrationLayer(prefsStore, true)
+            val finalStatus = CalibrationDiagnostics.evaluate(committed.calibration, page).status.label
+            host.showMessage("Calibration applied · $finalStatus (${draft.size} dim(s))")
+            calibrationDraft = null
+            switchMode(DrawingMode.Adjust)
+        },
+        editDrawing = { editDrawing(it) },
+        addMark = { addMark(it) },
+        replaceMark = { replaceMark(it) },
+        deleteMark = { deleteMark(it) },
+        onPickSymbol = {
+            editorViewModel.selectSymbol(it)
+            views.edit().putString("${drawing.id}/symbol", it.id).apply()
+        },
+        onOpenSettings = { settingsOpen = true },
+        onOpenMark = { mark ->
+            when (mark.kind) {
+                PlanMarkKind.PHOTO -> session = session.open(EditorDialog.ViewPhoto(mark.id))
+                PlanMarkKind.DETAIL_LINK -> {
+                    clearSelection()
+                    onJumpToSheet(mark.targetDrawingId ?: drawing.id, mark.targetPage ?: page, page)
+                }
+                else -> Unit
+            }
+        },
+        publish = { m, q -> publish(m, q) },
+        onSendRouteToRun = onSendRouteToRun,
+        onJumpToMark = { entry -> jumpToMark(entry) },
+        visibilityFilter = visibilityFilter,
+        formatMeasure = formatDimension,
+        onMarkStatusChange = { drawingId, markId, status, now -> setMarkStatus(drawingId, markId, status, now) },
+        onMarkStatusNoteChange = { drawingId, markId, status, note, now -> setMarkStatusNote(drawingId, markId, status, note, now) },
+        onSetFilteredStatus = { status, entries -> setFilteredStatus(entries, status) },
+        onShareCsv = { name, subject, csv -> shareCsv(name, subject, csv) },
+        onChangeVisibilityFilter = { editorViewModel.setVisibilityFilter(it) },
+        presetStore = presetStore,
+        onPresetSaved = { message -> host.showMessage(message); presetVersion++; styleVersion++ },
+        onPresetDeleted = { message -> host.showMessage(message); presetVersion++; styleVersion++ },
+        suppressInspectorDialogs = dockedInspector,
+    )
+}
 
     if (recognizeOpen) {
         RecognizeDialog(
@@ -1657,8 +2737,8 @@ internal fun DrawingEditor(
             onDismiss = { recognizeOpen = false },
         )
     }
-    if (recognitionJob != null) {
-        RecognitionProgressDialog(recognition) { recognitionJob?.cancel() }
+    if (recognizing) {
+        RecognitionProgressDialog(recognition) { editorViewModel.cancelRecognition() }
     }
     if (reviewOpen) {
         SymbolReviewDialog(
@@ -1690,6 +2770,47 @@ internal fun DrawingEditor(
                 if (classFrom != null) editDrawing { SymbolReview.reclassifyClass(it, page, classFrom, choice) }
                 else if (mark != null) editDrawing { reclassifySymbol(it, mark, choice) }
             }
+        }
+    }
+
+    incorrectMarkId?.let { markId ->
+        val incorrectMark = drawing.marks.firstOrNull { it.id == markId }
+        val manifest = detector.manifest
+        val predicted = incorrectMark?.symbol
+        if (incorrectMark == null || predicted == null || manifest == null ||
+            predicted.source != PlanSymbolSource.DETECTED
+        ) {
+            incorrectMarkId = null
+        } else {
+            DetectionFeedbackDialog(
+                mark = incorrectMark,
+                drawing = drawing,
+                catalog = DeviceCatalog.bundled,
+                manifest = manifest,
+                onDismiss = { incorrectMarkId = null },
+                onSubmit = { kind, correctedDeviceId, note ->
+                    val width = pageSize?.width?.toDouble() ?: incorrectMark.points.first().let { it.x * 2.0 }
+                    val height = pageSize?.height?.toDouble() ?: incorrectMark.points.first().let { it.y * 2.0 }
+                    val item = detectionCorrectionFor(
+                        mark = incorrectMark,
+                        drawingId = drawing.id,
+                        drawingName = drawing.name,
+                        drawingSha256 = drawing.sha256,
+                        pageWidth = width,
+                        pageHeight = height,
+                        kind = kind,
+                        model = manifest,
+                        correctedDeviceId = correctedDeviceId,
+                        note = note,
+                        now = System.currentTimeMillis(),
+                    )
+                    detectionCorrections = feedbackStore.add(item)
+                    editDrawing { SymbolReview.setState(it, setOf(incorrectMark.id), PlanReviewState.REJECTED) }
+                    incorrectMarkId = null
+                    host.showMessage("Saved correction for retraining")
+                    SymbolReview.nextPending(drawing, page, incorrectMark.id)?.let { selectedMarkId = it.id }
+                },
+            )
         }
     }
 
@@ -1735,67 +2856,139 @@ internal fun DrawingEditor(
             editArea = false
         }
     }
+}
 
-    EditorDialogs(
-        circuitTag = circuitTag,
-        session = session,
-        project = project,
-        drawing = drawing,
-        previewDrawing = draftDrawing,
-        calibrationDraft = calibrationDraft,
-        page = page,
-        pageCount = pageCount ?: 1,
-        labels = labels.toMap(),
-        pageSize = pageSize,
-        pageZones = pageZones,
-        zone = zone,
-        fittedMeasurements = fittedMeasurements,
-        pagePaths = pagePaths,
-        marks = marks,
-        routeSummary = routeSummary,
-        editable = editable,
-        styleStore = styleStore,
-        onStyleUpdated = { styleVersion++ },
-        onSession = {
-            if (it.page != page) clearSelection()
-            if (it.op == EditOp.Idle) routeFinished = false
-            session = it
-        },
-        onCalibrationDraftChange = { calibrationDraft = it },
-        onStartCalibrating = { switchMode(DrawingMode.Reference) },
-        onStartZone = { switchMode(DrawingMode.Zone) },
-        onToggleScaleLock = ::toggleScaleLock,
-        onSubmitCalibrationDraft = { draft ->
-            val committed = applyDraftToDrawing(draft)
-            editDrawing { it.copy(calibration = committed.calibration, zones = committed.zones) }
-            DrawingsSettings.setShowCalibrationLayer(prefsStore, true)
-            val finalStatus = CalibrationDiagnostics.evaluate(committed.calibration, page).status.label
-            host.showMessage("Calibration applied · $finalStatus (${draft.size} dim(s))")
-            calibrationDraft = null
-            switchMode(DrawingMode.Adjust)
-        },
-        editDrawing = { editDrawing(it) },
-        addMark = { addMark(it) },
-        replaceMark = { replaceMark(it) },
-        deleteMark = { deleteMark(it) },
-        onPickSymbol = {
-            symbol = it
-            views.edit().putString("${drawing.id}/symbol", it.id).apply()
-        },
-        onOpenSettings = { settingsOpen = true },
-        onOpenMark = { mark ->
-            when (mark.kind) {
-                PlanMarkKind.PHOTO -> session = session.open(EditorDialog.ViewPhoto(mark.id))
-                PlanMarkKind.DETAIL_LINK -> {
-                    clearSelection()
-                    onJumpToSheet(mark.targetDrawingId ?: drawing.id, mark.targetPage ?: page, page)
+@Composable
+private fun SheetSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    activeIndex: Int,
+    total: Int,
+    searching: Boolean,
+    status: String?,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        tonalElevation = 6.dp,
+        shadowElevation = 4.dp,
+        shape = MaterialTheme.shapes.medium,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(bottom = if (status != null) 6.dp else 0.dp)) {
+            Row(
+                Modifier.padding(start = 10.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_plan_search),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .heightIn(min = MIN_TOUCH_TARGET)
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (query.isEmpty()) {
+                        Text(
+                            "Find in sheet…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { onQueryChange(it.take(120)) },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { onNext() }),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-                else -> Unit
+                val countText = when {
+                    searching -> "…"
+                    query.isBlank() -> ""
+                    total == 0 -> "0 / 0"
+                    else -> "${activeIndex + 1} / $total"
+                }
+                if (countText.isNotEmpty()) {
+                    Text(
+                        countText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (total == 0 && !searching) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+                IconButton(onClick = onPrev, enabled = total > 0) {
+                    Icon(painterResource(R.drawable.ic_plan_prev), contentDescription = "Previous match")
+                }
+                IconButton(onClick = onNext, enabled = total > 0) {
+                    Icon(painterResource(R.drawable.ic_plan_next), contentDescription = "Next match")
+                }
+                IconButton(onClick = onClose) {
+                    Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Close search")
+                }
             }
-        },
-        publish = { m, q -> publish(m, q) },
-        onSendRouteToRun = onSendRouteToRun,
+            if (status != null) {
+                Text(
+                    status,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AreaControls(
+    vertexCount: Int,
+    areaPathValid: Boolean,
+    areaMeasured: PlanPathMeasurement.Measured?,
+    routeSummary: RouteSummary?,
+    scale: String?,
+    onUndoPoint: () -> Unit,
+    onSaveArea: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val settings = rememberAppSettings()
+    val readout = when {
+        areaMeasured?.area != null ->
+            "Area ≈ ${settings.format(areaMeasured.area!!)} · Perim ≈ ${settings.format(areaMeasured.length)}"
+        vertexCount >= 3 && !areaPathValid -> "Polygon edges cross · undo point"
+        routeSummary != null ->
+            "Length ≈ ${settings.format(routeSummary.totalHorizontalQuantity)} · ${3 - vertexCount} more corner(s)"
+        else -> "Tap corners of an area"
+    }
+    Text(
+        readout,
+        style = MaterialTheme.typography.labelLarge,
+        modifier = Modifier.padding(start = 8.dp, top = 6.dp, end = 8.dp),
     )
+    if (scale != null) Text(scale, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelSmall)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        TextButton(onClick = onUndoPoint) { Text("Undo point") }
+        FilledTonalButton(
+            onClick = onSaveArea,
+            enabled = areaPathValid,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        ) { Text("Save area") }
+        TextButton(onClick = onClear) { Text("Clear") }
+    }
 }
 
 @Composable
@@ -1840,6 +3033,7 @@ private fun RouteControls(
 @Composable
 private fun EditorDialogs(
     circuitTag: String,
+    baseName: String,
     session: EditorSession,
     project: Project,
     drawing: PlanDrawing,
@@ -1858,6 +3052,20 @@ private fun EditorDialogs(
     editable: Boolean,
     styleStore: MarkupStyleStore,
     onStyleUpdated: () -> Unit,
+    /** Markup layers as the user left them, so the Layers dialog shows the live filter. */
+    visibilityFilter: MarkupVisibilityFilter,
+    /** Formats a dimension mark's measured value, the way the markups list column shows it. */
+    formatMeasure: (PlanMark) -> String?,
+    onJumpToMark: (MarkupListEntry) -> Unit,
+    onMarkStatusChange: (drawingId: String, markId: String, status: PlanMarkStatus, now: Long) -> Unit,
+    onMarkStatusNoteChange: (drawingId: String, markId: String, status: PlanMarkStatus, note: String, now: Long) -> Unit,
+    onSetFilteredStatus: (status: PlanMarkStatus, entries: List<MarkupListEntry>) -> Unit,
+    onShareCsv: (fileName: String, subject: String, csv: String) -> Unit,
+    onChangeVisibilityFilter: (MarkupVisibilityFilter) -> Unit,
+    /** Named presets, saved from the style dialog and applied from the tool dock. */
+    presetStore: MarkupPresetStore,
+    onPresetSaved: (String) -> Unit,
+    onPresetDeleted: (String) -> Unit,
     onSession: (EditorSession) -> Unit,
     onCalibrationDraftChange: (List<StagedCalibrationRef>) -> Unit,
     onStartCalibrating: () -> Unit,
@@ -1873,6 +3081,7 @@ private fun EditorDialogs(
     onOpenMark: (PlanMark) -> Unit,
     publish: (PlanMeasurement, Quantity) -> Unit,
     onSendRouteToRun: (runId: String?, newRunName: String?, segments: List<PathSegment>, route: TracedRoute) -> Unit,
+    suppressInspectorDialogs: Boolean = false,
 ) {
     val close = { onSession(session.closeDialog()) }
     fun updateZone(updated: PlanZone) = editDrawing { d -> d.copy(zones = d.zones.map { if (it.id == updated.id) updated else it }) }
@@ -2044,15 +3253,19 @@ private fun EditorDialogs(
                     kind = styleKind,
                     initial = initial,
                     onDismiss = close,
-                ) { updated ->
-                    if (targetMark != null) {
-                        replaceMark(updated.applyTo(targetMark))
-                    } else {
-                        styleStore.save(session.mode, updated)
-                        onStyleUpdated()
-                    }
-                    close()
-                }
+                    presetStore = presetStore,
+                    onPresetSaved = { message -> onPresetSaved(message) },
+                    onPresetDeleted = { message -> onPresetDeleted(message) },
+                    onConfirm = { updated ->
+                        if (targetMark != null) {
+                            replaceMark(updated.applyTo(targetMark))
+                        } else {
+                            styleStore.save(session.mode, updated)
+                            onStyleUpdated()
+                        }
+                        close()
+                    },
+                )
             }
         }
         is EditorDialog.EditMeasurement -> {
@@ -2115,12 +3328,34 @@ private fun EditorDialogs(
             onMarkDelete = { id -> editDrawing { it.copy(marks = it.marks.filterNot { m -> m.id == id }) } },
             onDismiss = close,
         )
-        EditorDialog.Takeoff -> TakeoffDialog(
+        EditorDialog.Takeoff -> if (!suppressInspectorDialogs) TakeoffDialog(
             project = project,
             drawing = drawing,
             onShowRoute = { route ->
                 onSession(session.goToPage(route.page).withMode(DrawingMode.Adjust).copy(dialog = null, focusedRouteId = route.id))
             },
+            onExportCsv = { csv -> onShareCsv("$baseName takeoff.csv", "Takeoff totals", csv) },
+            onDismiss = close,
+        )
+        EditorDialog.MarkupsList -> if (!suppressInspectorDialogs) MarkupsListDialog(
+            project = project,
+            currentDrawingId = drawing.id,
+            currentPage = page,
+            currentLabels = labels,
+            formatMeasure = formatMeasure,
+            editable = editable,
+            onJump = onJumpToMark,
+            onStatusChange = onMarkStatusChange,
+            onStatusNoteChange = onMarkStatusNoteChange,
+            onSetFilteredStatus = { status, entries -> onSetFilteredStatus(status, entries) },
+            onExportCsv = { csv -> onShareCsv("$baseName markups.csv", "Markups", csv) },
+            onDismiss = close,
+        )
+        EditorDialog.VisibilityFilter -> VisibilityFilterDialog(
+            filter = visibilityFilter,
+            marks = remember(project.drawings) { project.drawings.flatMap { it.marks } },
+            editable = editable,
+            onChange = onChangeVisibilityFilter,
             onDismiss = close,
         )
         EditorDialog.SendRoute -> if (routeSummary == null) close() else SendRouteToRunDialog(
@@ -2137,44 +3372,135 @@ private fun EditorDialogs(
 
 private const val LINE_MAP_DELAY_MS = 400L
 
+/**
+ * Solves calibration diagnostics off the main thread and keeps the settled result on screen while a
+ * new one is computed, so dragging an endpoint on a DISTORTED sheet doesn't run
+ * Levenberg-Marquardt inside the frame. The work behind the solve is memoized per calibration
+ * (see `CalibrationFitCache`), so this runs once per changed calibration, not per measurement.
+ */
+@Composable
+private fun rememberCalibrationSummary(calibration: PlanCalibrationLayer, page: Int): CalibrationSummary {
+    var summary by remember { mutableStateOf(CalibrationDiagnostics.evaluate(calibration, page)) }
+    LaunchedEffect(calibration, page) {
+        val computed = withContext(Dispatchers.Default) { CalibrationDiagnostics.evaluate(calibration, page) }
+        summary = computed
+    }
+    return summary
+}
 
-internal fun Project.drawingRunName(runId: String): String = run(runId)?.name ?: "Run (deleted)"
+/** [rememberCalibrationSummary] for every override zone on the page, by zone id. */
+@Composable
+private fun rememberZoneStatuses(zones: List<PlanZone>): Map<String, CalibrationStatus> {
+    var statuses by remember {
+        mutableStateOf(zones.associate { it.id to CalibrationDiagnostics.evaluateZone(it).status })
+    }
+    LaunchedEffect(zones) {
+        val computed = withContext(Dispatchers.Default) {
+            zones.associate { it.id to CalibrationDiagnostics.evaluateZone(it).status }
+        }
+        statuses = computed
+    }
+    return statuses
+}
 
-internal fun DrawingHistory<PlanDrawing>.retainedPhotoHashes(): Set<String> =
-    retainedStates().flatMapTo(linkedSetOf()) { it.referencedPhotoHashes() }
+/** [rememberCalibrationSummary] for each measurement on the page, paired with its fitted length. */
+@Composable
+private fun rememberFittedMeasurements(drawing: PlanDrawing, page: Int): List<Pair<PlanMeasurement, Quantity?>> {
+    val first = drawing.measurements.filter { it.page == page }
+    var fitted by remember { mutableStateOf(first.map { it to drawing.length(it) }) }
+    LaunchedEffect(drawing, page) {
+        val computed = withContext(Dispatchers.Default) {
+            drawing.measurements.filter { it.page == page }.map { it to drawing.length(it) }
+        }
+        fitted = computed
+    }
+    return fitted
+}
 
-/** Maintains diffed photo GC-protection leases for undo/redo history snapshots. */
-internal class PhotoLeaseTracker(
-    private val protect: (String) -> Unit = StorageMaintenance::protectPhoto,
-    private val unprotect: (String) -> Unit = StorageMaintenance::unprotectPhoto,
+/**
+ * The selected markup's status, one tap along the cycle
+ * Open → In progress → Resolved → Verified → Open. Reads as selected while it is not Open, the
+ * same way the markups list's chip does.
+ */
+@Composable
+private fun MarkStatusChip(
+    status: PlanMarkStatus,
+    enabled: Boolean,
+    onClick: () -> Unit,
 ) {
-    private val leased = linkedSetOf<String>()
+    FilterChip(
+        selected = status != PlanMarkStatus.OPEN,
+        enabled = enabled,
+        onClick = onClick,
+        label = { Text(status.label, maxLines = 1) },
+        modifier = Modifier.semantics {
+            contentDescription = "Status: ${status.label}. Tap to move to ${status.next().label}."
+        },
+    )
+}
 
-    /** Immediately acquires leases for any hashes not yet leased without releasing existing leases. */
-    fun protect(hashes: Set<String>) {
-        for (hash in hashes) {
-            if (leased.add(hash)) protect(hash)
+/** Compact color swatches for restyling the selected markup in one tap; 48dp touch targets. */
+@Composable
+private fun QuickColorSwatches(
+    color: Long?,
+    onPick: (Long) -> Unit,
+) {
+    val swatches = markupColorPalette.filter { it.name != "White" }
+    for (option in swatches) {
+        val selected = color != null && (color and 0xFFFFFFL) == (option.argb and 0xFFFFFFL)
+        val ringColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        Box(
+            Modifier
+                .size(MIN_TOUCH_TARGET)
+                .clip(CircleShape)
+                .clickable { onPick(option.argb) }
+                .semantics {
+                    contentDescription = "Color ${option.name}"
+                    this.selected = selected
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(Color(option.argb.toInt()))
+                    .border(if (selected) 2.5.dp else 1.dp, ringColor, CircleShape),
+            )
         }
-    }
-
-    /** Acquires leases for new hashes first, then releases leases for hashes no longer in [desired]. */
-    fun update(desired: Set<String>) {
-        protect(desired)
-        val iterator = leased.iterator()
-        while (iterator.hasNext()) {
-            val hash = iterator.next()
-            if (hash !in desired) {
-                iterator.remove()
-                unprotect(hash)
-            }
-        }
-    }
-
-    /** Releases every active lease held by this tracker. */
-    fun releaseAll() {
-        for (hash in leased) {
-            unprotect(hash)
-        }
-        leased.clear()
     }
 }
+
+/** Named presets, one tap to apply; applying a preset also selects the tool it was made for. */
+@Composable
+private fun PresetChipsRow(
+    presets: List<MarkupPreset>,
+    activeMode: DrawingMode,
+    onApply: (MarkupPreset) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (preset in presets) {
+            val active = preset.mode == activeMode
+            val currentColor = MaterialTheme.colorScheme.primary
+            AssistChip(
+                onClick = { onApply(preset) },
+                label = { Text(preset.name, maxLines = 1) },
+                leadingIcon = {
+                    Box(
+                        Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(Color(preset.style.color.toInt())),
+                    )
+                },
+                border = if (active) BorderStroke(1.dp, currentColor) else null,
+            )
+        }
+    }
+}
+
+
+internal fun Project.drawingRunName(runId: String): String = run(runId)?.name ?: "Run (deleted)"

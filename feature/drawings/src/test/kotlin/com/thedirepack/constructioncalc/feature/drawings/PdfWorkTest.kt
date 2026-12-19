@@ -4,11 +4,13 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -98,5 +100,38 @@ class PdfWorkTest {
         }
         assertTrue(cancelled)
         assertEquals(1, oomTrimCalls)
+    }
+
+    @Test fun countingPagesTakesTheRenderLockSoNativePdfOpensNeverRace() = runBlocking {
+        val activeStarted = CompletableDeferred<Unit>()
+        val finishActive = CountDownLatch(1)
+        val active = async {
+            PdfWork.render {
+                activeStarted.complete(Unit)
+                check(finishActive.await(10, TimeUnit.SECONDS))
+            }
+        }
+        try {
+            withTimeout(5_000) { activeStarted.await() }
+            val counted = AtomicInteger(0)
+            // Counting opens a PdfRenderer of its own: while a render holds the lock it must wait
+            // rather than open a second one beside it.
+            val probe = async(start = CoroutineStart.UNDISPATCHED) {
+                probePdfPageCount(File("sample.pdf"), countPages = { counted.incrementAndGet(); 9 })
+            }
+            var waited = 0L
+            while (counted.get() == 0 && waited < 100L) {
+                delay(5)
+                waited += 5
+            }
+            assertEquals("The page count waited for the render to finish", 0, counted.get())
+
+            finishActive.countDown()
+            withTimeout(5_000) { active.await() }
+            assertEquals(PageCountResult.Loaded(9), withTimeout(5_000) { probe.await() })
+            assertEquals(1, counted.get())
+        } finally {
+            finishActive.countDown()
+        }
     }
 }

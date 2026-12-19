@@ -163,6 +163,86 @@ internal fun PlanMark.move(dx: Double, dy: Double): PlanMark =
     )
 
 /**
+ * The point a jump centers on: a symbol's anchor, the middle of a stroke. Approximate for text,
+ * where the box the words occupy is what matters, not the tap point.
+ */
+internal fun PlanMark.centerPoint(): PlanPoint =
+    PlanPoint(points.map { it.x }.average(), points.map { it.y }.average())
+
+/**
+ * Returns the IDs of marks in [marks] (optionally restricted to [page]) whose [centerPoint]
+ * falls inside the axis-aligned rectangle defined by [first] and [second].
+ */
+internal fun marksInSelectionRect(
+    marks: List<PlanMark>,
+    first: PlanPoint,
+    second: PlanPoint,
+    page: Int? = null,
+): Set<String> {
+    val minX = minOf(first.x, second.x)
+    val maxX = maxOf(first.x, second.x)
+    val minY = minOf(first.y, second.y)
+    val maxY = maxOf(first.y, second.y)
+    val selected = linkedSetOf<String>()
+    for (mark in marks) {
+        if (page != null && mark.page != page) continue
+        if (mark.points.isEmpty()) continue
+        val center = mark.centerPoint()
+        if (center.x in minX..maxX && center.y in minY..maxY) {
+            selected.add(mark.id)
+        }
+    }
+    return selected
+}
+
+/** Advances the review status of every mark in [marks] whose id is in [ids], stamping [now]. */
+internal fun cycleMarksStatus(marks: List<PlanMark>, ids: Set<String>, now: Long): List<PlanMark> =
+    if (ids.isEmpty()) marks
+    else marks.map { mark -> if (mark.id in ids) mark.withStatus(mark.status.next(), now) else mark }
+
+/** Removes every mark in [marks] whose id is in [ids]. */
+internal fun deleteMarksByIds(marks: List<PlanMark>, ids: Set<String>): List<PlanMark> =
+    if (ids.isEmpty()) marks else marks.filterNot { it.id in ids }
+
+/**
+ * Approximate page-space bounds of a markup (min corner to max corner), padded by [pad] page
+ * points. Text, callout, cloud-callout and photo kinds draw a box to the right and below their
+ * anchor, so the bounds cover that box rather than the tap point; ink and symbol marks are
+ * covered by their own geometry.
+ */
+internal fun PlanMark.bounds(pad: Double = 0.0): Pair<PlanPoint, PlanPoint> {
+    var minX = Double.MAX_VALUE
+    var minY = Double.MAX_VALUE
+    var maxX = -Double.MAX_VALUE
+    var maxY = -Double.MAX_VALUE
+    fun include(point: PlanPoint) {
+        minX = min(minX, point.x)
+        minY = min(minY, point.y)
+        maxX = maxOf(maxX, point.x)
+        maxY = maxOf(maxY, point.y)
+    }
+    points.forEach(::include)
+    val anchored = symbol != null || kind.isTextSized() || kind == PlanMarkKind.PHOTO || kind == PlanMarkKind.DETAIL_LINK
+    if (anchored && points.isNotEmpty()) {
+        val anchor = if (kind == PlanMarkKind.CALLOUT) points.last() else points.first()
+        val boxWidth = when {
+            symbol != null -> symbol!!.size
+            kind.isTextSized() -> width * 0.65 * text.lines().maxOf { it.length }.coerceAtLeast(1)
+            else -> maxOf(14.0, min(width, 48.0) * 0.65) + maxOf(10.0, width * 0.45) * text.length * 0.65 + 8.0
+        }
+        val boxHeight = when {
+            symbol != null -> symbol!!.size
+            kind.isTextSized() -> width * 1.18 * text.lines().size.coerceAtLeast(1)
+            else -> maxOf(14.0, min(width, 48.0) * 0.65)
+        }
+        include(PlanPoint(anchor.x + boxWidth, anchor.y + boxHeight))
+        include(PlanPoint(anchor.x - boxWidth * 0.1, anchor.y - boxHeight * 0.1))
+    }
+    return PlanPoint(maxOf(-1e7, minX - pad), maxOf(-1e7, minY - pad)) to
+        PlanPoint(minOf(1e7, maxX + pad), minOf(1e7, maxY + pad))
+}
+
+/**
  * Splits or trims an [PlanMarkKind.INK] or [PlanMarkKind.HIGHLIGHT] mark wherever [eraserPoints] passes
  * within [radius] + half the stroke width. Returns `[mark]` unchanged when nothing is touched,
  * `emptyList()` when the entire stroke is erased, or replacement fragments preserving style and pressures.

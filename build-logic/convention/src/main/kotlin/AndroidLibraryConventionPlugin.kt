@@ -20,6 +20,7 @@ class AndroidLibraryConventionPlugin : Plugin<Project> {
                 targetCompatibility = JavaVersion.VERSION_17
             }
             buildFeatures.compose = true
+            lint.error += "Aligned16KB"
             testOptions.unitTests.isIncludeAndroidResources = true
         }
 

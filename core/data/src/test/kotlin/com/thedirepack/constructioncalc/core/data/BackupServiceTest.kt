@@ -126,6 +126,21 @@ class BackupServiceTest {
         assertTrue(report.toString().contains("1 projects restored"))
     }
 
+    @Test fun createFailsInsteadOfSilentlyOmittingToolData() {
+        val failingTool = object : ToolBackup {
+            override fun export(): JsonElement? = throw IOException("History is unreadable")
+            override fun import(data: JsonElement, replace: Boolean) = Unit
+        }
+        val projects = ProjectRepository(MemoryProjectStore(), CoroutineScope(Dispatchers.Unconfined), clock = { 1L })
+        val service = BackupService(
+            FakeSettingsPort(), projects, FakeRecentsPort(), mapOf("foot-inch" to failingTool), clock = { 1L },
+        )
+
+        val error = assertThrows(IOException::class.java) { service.create(BackupSections.ALL) }
+        assertTrue(error.message.orEmpty().contains("foot-inch"))
+        assertTrue(error.cause?.message.orEmpty().contains("History is unreadable"))
+    }
+
     @Test fun mergeModeAddsNewAndUpdatesNewerOnly() {
         val store = MemoryProjectStore()
         val projects = ProjectRepository(store, CoroutineScope(Dispatchers.Unconfined), clock = { 100L })

@@ -62,7 +62,7 @@ internal fun resistanceReelOutput(inputs: ReelLengthInputs, settings: AppSetting
         roundTrip = inputs.measuredLoop,
     ) ?: return ReelLengthOutput(
         emptyList(),
-        listOf(Notice("That temperature is out of range for ${size.label} ${material.label}.", NoticeLevel.ERROR), howTo),
+        listOf(Notice("Those measurements are outside the supported range for ${size.label} ${material.label}.", NoticeLevel.ERROR), howTo),
         "",
     )
 

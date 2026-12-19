@@ -2,17 +2,18 @@ package com.thedirepack.constructioncalc.feature.drawings
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -39,10 +40,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.thedirepack.constructioncalc.core.data.PdfOutlineEntry
+import com.thedirepack.constructioncalc.core.data.PdfOutlines
 import com.thedirepack.constructioncalc.core.ui.R as CoreR
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun SheetBrowser(
@@ -59,7 +67,7 @@ internal fun SheetBrowser(
     onFavorite: (Int) -> Unit,
     onLabel: (Int, SheetLabel?) -> Unit,
     onDismiss: () -> Unit,
-    onPage: (Int) -> Unit,
+    onPage: (Int, String?) -> Unit,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
     var includePdfText by rememberSaveable { mutableStateOf(false) }
@@ -69,117 +77,266 @@ internal fun SheetBrowser(
     var labelPage by rememberSaveable { mutableStateOf<Int?>(null) }
     val query = normalizeSheetText(search)
     val context = LocalContext.current
-    var textMatches by remember(file, query, includePdfText) { mutableStateOf<PdfTextMatches?>(null) }
-    LaunchedEffect(file, drawingSha256, query, includePdfText) {
-        if (!includePdfText || query.isEmpty()) return@LaunchedEffect
-        delay(300)
-        textMatches = try {
-            searchPdfText(context.applicationContext, drawingSha256, file, query)
+    var outlines by remember(file) { mutableStateOf<List<PdfOutlineEntry>>(emptyList()) }
+    var outlinesLoaded by remember(file) { mutableStateOf(false) }
+    LaunchedEffect(file) {
+        outlinesLoaded = false
+        outlines = try {
+            withContext(Dispatchers.IO) {
+                PDFBoxResourceLoader.init(context.applicationContext)
+                PdfOutlines.read(file, context.cacheDir)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: OutOfMemoryError) {
-            PdfTextMatches(status = "Not enough memory to search text in this PDF.")
+            emptyList()
         } catch (_: Exception) {
-            PdfTextMatches(status = "PDF text could not be read.")
+            emptyList()
+        } finally {
+            outlinesLoaded = true
+        }
+    }
+    LaunchedEffect(outlinesLoaded, outlines) {
+        if (outlinesLoaded && outlines.isEmpty() && scope == SheetScope.BOOKMARKS) {
+            scope = SheetScope.ALL
+        }
+    }
+    var textMatches by remember(file, query, includePdfText) { mutableStateOf<PdfTextMatches?>(null) }
+    var textPages by remember(file, query, includePdfText) { mutableStateOf<Set<Int>>(emptySet()) }
+    var ocrRequested by rememberSaveable { mutableStateOf(false) }
+    var ocrMatches by remember(file, query) { mutableStateOf<Set<Int>>(emptySet()) }
+    var ocrScanning by remember(file, query, includePdfText) { mutableStateOf(false) }
+    var ocrProgress by remember(file, query, includePdfText) { mutableStateOf(0 to 0) }
+    var ocrStatus by remember(file, query, includePdfText) { mutableStateOf<String?>(null) }
+    LaunchedEffect(file, drawingSha256, query, includePdfText, ocrRequested, count) {
+        if (!includePdfText || query.isEmpty()) {
+            textPages = emptySet()
+            ocrMatches = emptySet()
+            ocrScanning = false
+            ocrProgress = 0 to 0
+            ocrStatus = null
+            return@LaunchedEffect
+        }
+        delay(300)
+        val detailed = try {
+            withContext(Dispatchers.IO) {
+                searchPdfTextDetailed(context.applicationContext, drawingSha256, file, query)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutOfMemoryError) {
+            PdfTextSearchResult(PdfTextMatches(status = "Not enough memory to search text in this PDF."))
+        } catch (_: Exception) {
+            PdfTextSearchResult(PdfTextMatches(status = "PDF text could not be read."))
+        }
+        textMatches = detailed.matches
+        textPages = detailed.textPages
+        if (!ocrRequested) {
+            ocrMatches = emptySet()
+            ocrScanning = false
+            ocrProgress = 0 to 0
+            ocrStatus = null
+            return@LaunchedEffect
+        }
+        // OCR runs only on pages that have no embedded text layer, so integrated PDF text wins.
+        ocrScanning = true
+        ocrMatches = emptySet()
+        ocrStatus = null
+        val found = linkedSetOf<Int>()
+        var scanned = 0
+        var failed = 0
+        var outOfMemory = false
+        try {
+            for (index in 0 until count) {
+                if (index in detailed.textPages) continue
+                currentCoroutineContext().ensureActive()
+                ocrProgress = (index + 1) to count
+                try {
+                    val page = withContext(Dispatchers.IO) {
+                        ocrSheetPage(
+                            context.applicationContext,
+                            drawingSha256,
+                            file,
+                            index,
+                            context.applicationContext.cacheDir,
+                        )
+                    }
+                    scanned++
+                    if (findOcrTextHits(page, query).isNotEmpty()) {
+                        found.add(index)
+                        ocrMatches = found.toSet()
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: OutOfMemoryError) {
+                    outOfMemory = true
+                    failed++
+                } catch (_: Exception) {
+                    failed++
+                }
+            }
+        } finally {
+            ocrScanning = false
+        }
+        ocrMatches = found.toSet()
+        ocrStatus = when {
+            outOfMemory -> "Not enough memory to scan every sheet."
+            failed > 0 -> "Scanned $scanned sheet(s); $failed could not be read."
+            else -> null
         }
     }
     val sheetLabels = remember(labels, customLabels) { labels + customLabels }
     val disciplines = remember(sheetLabels) { sheetLabels.mapValues { sheetDiscipline(it.value) } }
-    val pages = remember(count, scope, visits, disciplines, discipline, query, sheetLabels, textMatches) {
+    val pages = remember(count, scope, visits, disciplines, discipline, query, sheetLabels, textMatches, ocrMatches) {
         visits.pages(count, scope).filter { index ->
             (discipline == null || (disciplines[index] ?: SheetDiscipline.UNCLASSIFIED) == discipline) &&
                 (query.isEmpty() || (index + 1).toString() == query || sheetLabels[index]?.matches(query) == true ||
-                    textMatches?.pages?.contains(index) == true)
+                    textMatches?.pages?.contains(index) == true || ocrMatches.contains(index))
         }.toList()
     }
+    val filteredOutlines = remember(outlines, query) {
+        filterOutlineEntries(outlines, query)
+    }
     val listState = rememberLazyListState(page)
+    val bookmarksListState = rememberLazyListState()
     val searching = includePdfText && query.isNotEmpty() && textMatches == null
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Sheets") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(projectName, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(drawingName, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = {
-                        search = it
-                        listState.requestScrollToItem(0)
-                    },
-                    label = { Text(if (includePdfText) "Sheets and PDF text" else "Sheet number or title") },
-                    trailingIcon = if (search.isNotEmpty()) {
-                        {
-                            IconButton(onClick = {
-                                search = ""
-                                listState.requestScrollToItem(0)
-                            }) {
-                                Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Clear search")
-                            }
-                        }
-                    } else null,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SheetScope.entries.forEach { option ->
-                        FilterChip(selected = scope == option, onClick = {
-                            scope = option
-                            listState.requestScrollToItem(0)
-                        }, label = { Text(option.label) })
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(Modifier.weight(1f, fill = false)) {
-                        FilterChip(selected = discipline != null, onClick = { disciplinesOpen = true }, label = {
-                            Text(discipline?.label ?: "Discipline", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        })
-                        DropdownMenu(expanded = disciplinesOpen, onDismissRequest = { disciplinesOpen = false }) {
-                            val available = SheetDiscipline.entries.filter {
-                                it in disciplines.values || it == discipline ||
-                                    it == SheetDiscipline.UNCLASSIFIED && disciplines.size < count
-                            }
-                            (listOf(null) + available).forEach { option ->
-                                DropdownMenuItem(text = { Text(option?.label ?: "All disciplines") }, onClick = {
-                                    discipline = option
-                                    disciplinesOpen = false
-                                    listState.requestScrollToItem(0)
-                                })
-                            }
-                        }
-                    }
-                    FilterChip(selected = includePdfText, onClick = {
-                        includePdfText = !includePdfText
-                        listState.requestScrollToItem(0)
-                    }, label = { Text("PDF text") })
-                }
-                if (searching) Text("Searching PDF text…", style = MaterialTheme.typography.labelSmall)
-                textMatches?.status?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
-                if (pages.isEmpty() && !searching) {
-                    Text(when {
-                        indexing && (query.isNotEmpty() || discipline != null) -> "Looking for sheet labels…"
-                        scope == SheetScope.FAVORITES && visits.favorites.isEmpty() -> "Star sheets to find them here."
-                        else -> "No matching sheets"
-                    })
-                }
-                LazyColumn(state = listState, modifier = Modifier.heightIn(max = 380.dp)) {
-                    items(pages, key = { it }) { index ->
-                        SheetRow(
-                            file = file,
-                            index = index,
-                            label = sheetLabels[index],
-                            current = index == page,
-                            favorite = index in visits.favorites,
-                            onOpen = { onPage(index) },
-                            onFavorite = { onFavorite(index) },
-                        )
-                    }
-                }
-            }
-        },
+    EditorDialogScaffold(
+        onDismiss = onDismiss,
+        title = "Sheets",
         dismissButton = { TextButton(onClick = { labelPage = page }) { Text("Label current sheet") } },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
+        // The sheet list is lazy, so the body scrolls itself inside the leftover height.
+        scrollBody = false,
+    ) {
+        Text(projectName, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(drawingName, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        OutlinedTextField(
+            value = search,
+            onValueChange = {
+                search = it
+                listState.requestScrollToItem(0)
+                bookmarksListState.requestScrollToItem(0)
+            },
+            label = {
+                Text(
+                    when {
+                        scope == SheetScope.BOOKMARKS -> "Search bookmarks"
+                        includePdfText -> "Sheets and PDF text"
+                        else -> "Sheet number or title"
+                    },
+                )
+            },
+            trailingIcon = if (search.isNotEmpty()) {
+                {
+                    IconButton(onClick = {
+                        search = ""
+                        listState.requestScrollToItem(0)
+                        bookmarksListState.requestScrollToItem(0)
+                    }) {
+                        Icon(painterResource(CoreR.drawable.ic_close), contentDescription = "Clear search")
+                    }
+                }
+            } else null,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            SheetScope.entries.forEach { option ->
+                if (option == SheetScope.BOOKMARKS && outlines.isEmpty()) return@forEach
+                FilterChip(selected = scope == option, onClick = {
+                    scope = option
+                    listState.requestScrollToItem(0)
+                    bookmarksListState.requestScrollToItem(0)
+                }, label = { Text(option.label) })
+            }
+        }
+        if (scope == SheetScope.BOOKMARKS) {
+            if (outlinesLoaded && filteredOutlines.isEmpty()) {
+                Text("No matching bookmarks")
+            }
+            LazyColumn(state = bookmarksListState, modifier = Modifier.weight(1f)) {
+                items(filteredOutlines, key = { it.index }) { (_, entry) ->
+                    BookmarkRow(
+                        entry = entry,
+                        current = entry.page == page,
+                        onOpen = { onPage(entry.page, null) },
+                    )
+                }
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.weight(1f, fill = false)) {
+                    FilterChip(selected = discipline != null, onClick = { disciplinesOpen = true }, label = {
+                        Text(discipline?.label ?: "Discipline", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    })
+                    DropdownMenu(expanded = disciplinesOpen, onDismissRequest = { disciplinesOpen = false }) {
+                        val available = SheetDiscipline.entries.filter {
+                            it in disciplines.values || it == discipline ||
+                                it == SheetDiscipline.UNCLASSIFIED && disciplines.size < count
+                        }
+                        (listOf(null) + available).forEach { option ->
+                            DropdownMenuItem(text = { Text(option?.label ?: "All disciplines") }, onClick = {
+                                discipline = option
+                                disciplinesOpen = false
+                                listState.requestScrollToItem(0)
+                            })
+                        }
+                    }
+                }
+                FilterChip(selected = includePdfText, onClick = {
+                    includePdfText = !includePdfText
+                    if (!includePdfText) ocrRequested = false
+                    listState.requestScrollToItem(0)
+                }, label = { Text("PDF text") })
+            }
+            if (searching) Text("Searching PDF text…", style = MaterialTheme.typography.labelSmall)
+            textMatches?.status?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+            val scannedSheets = (count - textPages.size).coerceAtLeast(0)
+            if (includePdfText && query.isNotEmpty() && !searching && textMatches != null &&
+                !ocrRequested && scannedSheets > 0) {
+                TextButton(onClick = {
+                    ocrRequested = true
+                    listState.requestScrollToItem(0)
+                }) {
+                    Text("OCR $scannedSheets scanned sheet(s)")
+                }
+            }
+            if (ocrRequested && ocrScanning) {
+                Text(
+                    if (ocrProgress.second > 0) {
+                        "Scanning page ${ocrProgress.first} of ${ocrProgress.second} with OCR…"
+                    } else {
+                        "Scanning scanned sheets with OCR…"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            ocrStatus?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+            if (pages.isEmpty() && !searching) {
+                Text(when {
+                    indexing && (query.isNotEmpty() || discipline != null) -> "Looking for sheet labels…"
+                    scope == SheetScope.FAVORITES && visits.favorites.isEmpty() -> "Star sheets to find them here."
+                    else -> "No matching sheets"
+                })
+            }
+            LazyColumn(state = listState, modifier = Modifier.weight(1f)) {
+                items(pages, key = { it }) { index ->
+                    SheetRow(
+                        file = file,
+                        index = index,
+                        label = sheetLabels[index],
+                        current = index == page,
+                        favorite = index in visits.favorites,
+                        onOpen = { onPage(index, query.takeIf { includePdfText && it.isNotEmpty() }) },
+                        onFavorite = { onFavorite(index) },
+                    )
+                }
+            }
+        }
+    }
     labelPage?.let { index ->
         SheetLabelDialog(index, sheetLabels[index], index in customLabels, onDismiss = { labelPage = null }) {
             onLabel(index, it)
@@ -275,5 +432,48 @@ private fun SheetThumbnail(file: File, page: Int) {
     }
     Box(Modifier.size(width = 88.dp, height = 62.dp)) {
         image?.let { Image(it, null, modifier = Modifier.matchParentSize()) }
+    }
+}
+
+internal fun filterOutlineEntries(
+    outlines: List<PdfOutlineEntry>,
+    normalizedQuery: String,
+): List<IndexedValue<PdfOutlineEntry>> {
+    val indexed = outlines.withIndex()
+    if (normalizedQuery.isEmpty()) return indexed.toList()
+    return indexed.filter { (_, entry) ->
+        normalizeSheetText(entry.title).contains(normalizedQuery, ignoreCase = true) ||
+            (entry.page + 1).toString() == normalizedQuery
+    }
+}
+
+@Composable
+private fun BookmarkRow(
+    entry: PdfOutlineEntry,
+    current: Boolean,
+    onOpen: () -> Unit,
+) {
+    val indent = (entry.depth.coerceAtMost(4) * 14).dp
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+            .padding(start = indent, top = 8.dp, bottom = 8.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = entry.title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "p. ${entry.page + 1}",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

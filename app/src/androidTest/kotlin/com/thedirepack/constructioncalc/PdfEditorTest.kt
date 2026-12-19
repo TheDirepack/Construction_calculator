@@ -1,6 +1,13 @@
 package com.thedirepack.constructioncalc
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -123,7 +130,7 @@ class PdfEditorTest : AppUiTest() {
         icon("Measure").performScrollTo().activate()
         placeSpan(1)
 
-        compose.onNodeWithText(" · Use", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Published ✓", substring = true).assertIsDisplayed()
         val drawing = savedProject().drawings.single()
         val measurement = drawing.measurements.single()
         // A quarter inch on paper represents 12 inches on site. A paper inch is 72 points.
@@ -146,6 +153,52 @@ class PdfEditorTest : AppUiTest() {
         await(hasText("This is not a supported drawing JSON file."))
         compose.onNodeWithText("No PDFs in this project.").assertIsDisplayed()
         assertTrue(savedProject().drawings.isEmpty())
+    }
+
+    @Test
+    fun scannedSheetSearchFallsBackToOcrWhenNoTextLayerExists() {
+        openEmptyDrawings()
+        val source = scannedPlan()
+        withDocumentResult(Intent.ACTION_OPEN_DOCUMENT, source) { click("Import PDF") }
+        await(hasText("1 page.", substring = true))
+        click("Import")
+        awaitPage(1)
+
+        icon("Find in sheet").activate()
+        compose.onNode(hasSetTextAction()).performTextReplacement("PANEL A1")
+        compose.waitUntil(conditionDescription = "OCR search hit", timeoutMillis = 60_000) {
+            compose.onAllNodes(hasText("1 / 1")).fetchSemanticsNodes().isNotEmpty()
+        }
+        await(hasText("Scanned text (OCR)", substring = true))
+    }
+
+    private fun scannedPlan(): File {
+        val pageWidth = 612
+        val pageHeight = 792
+        val bitmap = Bitmap.createBitmap(1700, 2200, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 64f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        canvas.drawText("PANEL A1", 150f, 500f, paint)
+        canvas.drawText("CIRCUIT 12", 150f, 1100f, paint)
+        val document = PdfDocument()
+        val page = document.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create())
+        page.canvas.drawBitmap(
+            bitmap,
+            null,
+            RectF(0f, 0f, pageWidth.toFloat(), pageHeight.toFloat()),
+            null,
+        )
+        document.finishPage(page)
+        val file = File(fixtures, "scanned-plan.pdf")
+        file.outputStream().use { document.writeTo(it) }
+        document.close()
+        bitmap.recycle()
+        return file
     }
 
     private fun openEmptyDrawings() {

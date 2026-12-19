@@ -14,9 +14,14 @@ kotlinxCoroutines = "1.11.0"
 pdfBoxAndroid = "2.0.27.0"
 # Same PDFBox release as the Android port, for desktop tests of the same drawing callbacks.
 pdfBox = "2.0.27"
-# Android build and its desktop twin (same release, same Java API).
-opencv = "4.9.0"
+# Android uses 16 KB-aligned native binaries; desktop tests use the latest OpenPnP build.
+opencv = "4.12.0"
 opencvDesktop = "4.9.0-0"
+# On-device YOLO runtimes: LiteRT NPU/GPU and ONNX Runtime QNN.
+litert = "2.4.2"
+onnxRuntimeQnn = "1.29.0"
+# Bundled Latin text recognition (no Play Services or model download needed).
+mlkitTextRecognition = "16.0.1"
 
 [libraries]
 dafny-runtime = { group = "org.dafny", name = "DafnyRuntime", version.ref = "dafny" }
@@ -41,6 +46,13 @@ junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerialization" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
+kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinxCoroutines" }
+litert-api = { group = "com.google.ai.edge.litert", name = "litert-api", version.ref = "litert" }
+litert-android = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
+litert-gpu = { group = "com.google.ai.edge.litert", name = "litert-gpu", version.ref = "litert" }
+litert-npu-qualcomm = { group = "com.google.ai.edge.litert", name = "litert-npu-runtime-qualcomm", version.ref = "litert" }
+onnxruntime-android-qnn = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android-qnn", version.ref = "onnxRuntimeQnn" }
+mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 
 # Build logic (convention plugins)
 android-gradlePlugin = { group = "com.android.tools.build", name = "gradle", version.ref = "agp" }

@@ -45,11 +45,18 @@ internal class PlanLineStore(private val context: Context) {
     private val cacheRoot = File(context.cacheDir, "plan-lines")
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun getOrBuild(sha256: String, file: File, pageIndex: Int): LineMap = withContext(Dispatchers.Default) {
+    /**
+     * The page's line map, from memory, the disk cache, or a fresh build. [forceRebuild] skips both
+     * caches and re-runs detection, which is what a retry after [LineMapLoadStatus.UNAVAILABLE]
+     * needs (OpenCV failing to load, or a page scanned before the native library was ready).
+     */
+    suspend fun getOrBuild(sha256: String, file: File, pageIndex: Int, forceRebuild: Boolean = false): LineMap = withContext(Dispatchers.Default) {
         val key = "$sha256:$pageIndex"
-        synchronized(memoryCache) { memoryCache[key] }?.let { return@withContext it }
+        if (!forceRebuild) {
+            synchronized(memoryCache) { memoryCache[key] }?.let { return@withContext it }
+        }
         val cacheFile = cacheFile(sha256, pageIndex)
-        if (cacheFile.isFile) {
+        if (!forceRebuild && cacheFile.isFile) {
             val cached = if (cacheFile.length() <= MAX_CACHE_BYTES) {
                 runCatching { json.decodeFromString<LineMap>(cacheFile.readText()) }.getOrNull()
                     ?.takeIf { it.version == LineMap.VERSION }
