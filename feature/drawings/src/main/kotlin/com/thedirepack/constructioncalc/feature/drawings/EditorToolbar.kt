@@ -976,8 +976,8 @@ internal fun EditorOptions(
             }
             HorizontalDivider()
             MenuItem("Export or share this sheet…", close, CoreR.drawable.ic_share, action = onExportSheet)
-            MenuItem("Export whole PDF (searchable)", close, R.drawable.ic_plan_export, action = onExportPdf)
-            MenuItem("Export Bluebeam PDF", close, R.drawable.ic_plan_export, action = onExportBluebeam)
+            MenuItem("Export editable PDF", close, R.drawable.ic_plan_export, action = onExportBluebeam)
+            MenuItem("Export flattened PDF (searchable)", close, R.drawable.ic_plan_export, action = onExportPdf)
             MenuItem("Export drawing JSON", close, R.drawable.ic_plan_export, action = onExportJson)
         }
     }

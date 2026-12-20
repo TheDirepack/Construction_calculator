@@ -40,11 +40,16 @@ import androidx.compose.ui.semantics.semantics
 import com.thedirepack.constructioncalc.core.ui.R as CoreR
 import com.thedirepack.constructioncalc.core.data.BluebeamPdfReader
 import com.thedirepack.constructioncalc.core.data.PlanSymbols
+import com.thedirepack.constructioncalc.core.data.applyImportedPdfData
+import com.thedirepack.constructioncalc.core.data.renderBasePdfForEditor
+import com.thedirepack.constructioncalc.core.data.saveDrawingIntoPdf
 import com.thedirepack.constructioncalc.core.model.DeviceCatalog
+import com.thedirepack.constructioncalc.core.model.PlanDrawingPdfState
 import com.thedirepack.constructioncalc.core.model.PlanSymbolSource
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.PlanReviewState
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
+import kotlinx.coroutines.delay
 import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionCorrection
 import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionFeedbackExporter
 import com.thedirepack.constructioncalc.feature.drawings.recognition.DetectionFeedbackStore
@@ -219,6 +224,11 @@ internal fun DrawingEditor(
         value = probePdfPageCount(file)
     }
     val pageCount = (pageCountResult as? PageCountResult.Loaded)?.count
+    val renderFile by produceState(file, file, drawing.sha256) {
+        value = withContext(Dispatchers.IO) {
+            renderBasePdfForEditor(context.cacheDir, file, drawing.sha256)
+        }
+    }
     val focusRoute = drawing.routes.firstOrNull { it.id == focusRouteId }
     val views = remember(context) { context.getSharedPreferences("drawing-views", 0) }
     var rotation by rememberSaveable(drawing.id) { mutableStateOf(views.getInt("${drawing.id}/rotation", 0)) }
@@ -445,6 +455,47 @@ internal fun DrawingEditor(
                 .copyTo("${drawing.id}/$updatedSha")
             onChange { current ->
                 if (current.sha256 == originalSha) current.copy(sha256 = updatedSha) else current
+            }
+        }
+    }
+
+    // Automatically persist edits (ISO 32000 annotations, /VP page & zone scales, /Names /Dests,
+    // and /PieceInfo /ConstructionCalc) directly into the PDF itself once the editor goes idle.
+    val pdfContentState = remember(drawing) { PlanDrawingPdfState.from(drawing) }
+    var lastSavedPdfState by remember(drawing.id) { mutableStateOf(pdfContentState) }
+    LaunchedEffect(pdfContentState, editable, pageCount) {
+        if (!editable || pageCount == null || pageCount <= 0 || !file.isFile) return@LaunchedEffect
+        if (pdfContentState == lastSavedPdfState) return@LaunchedEffect
+        delay(2_000L)
+        while (!ocrIdle) {
+            delay(400L)
+        }
+        val snapshot = drawing
+        val originalSha = snapshot.sha256
+        val sourceFile = files.file(originalSha)
+        if (!sourceFile.isFile) return@LaunchedEffect
+        val savedSha = try {
+            PdfWork.render {
+                saveDrawingIntoPdf(
+                    context = context.applicationContext,
+                    source = sourceFile,
+                    drawing = snapshot,
+                    formatLength = { settings.format(it) },
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            null
+        }
+        if (savedSha != null) {
+            lastSavedPdfState = pdfContentState
+            if (savedSha != originalSha) {
+                SheetNavigationStore(views, "${drawing.id}/$originalSha")
+                    .copyTo("${drawing.id}/$savedSha")
+                onChange { current ->
+                    if (current.sha256 == originalSha) current.copy(sha256 = savedSha) else current
+                }
             }
         }
     }
@@ -1058,7 +1109,7 @@ internal fun DrawingEditor(
         }
     }
 
-    fun prepareBluebeamExport(pageIndex: Int? = null, fileName: String = "$baseName Bluebeam.pdf") {
+    fun prepareBluebeamExport(pageIndex: Int? = null, fileName: String = "$baseName Annotated.pdf") {
         if (pendingPdf != null || busy) return
         busy = true
         val exportFile = File(context.cacheDir, "plan-export-${UUID.randomUUID()}.pdf")
@@ -1081,7 +1132,7 @@ internal fun DrawingEditor(
                     }
                 }
                 pendingPdf = exportFile.name
-                pendingPdfMessage = if (pageIndex != null) "Bluebeam sheet PDF saved." else "Bluebeam PDF saved."
+                pendingPdfMessage = if (pageIndex != null) "Annotated sheet PDF saved." else "Annotated PDF saved."
                 pdf.launch(fileName)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable + Dispatchers.IO) { exportFile.delete() }
@@ -1150,9 +1201,11 @@ internal fun DrawingEditor(
         busy = true
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { BluebeamPdfReader.read(file) }
-                if (result.marks.isEmpty()) {
-                    host.showMessage("No Bluebeam markups were found in this PDF.")
+                val result = withContext(Dispatchers.IO) {
+                    BluebeamPdfReader.read(file, skipManagedWhenPieceInfoPresent = true)
+                }
+                if (result.isEmpty) {
+                    host.showMessage("No embedded PDF markups or scales were found in this PDF.")
                     return@launch
                 }
                 if (result.photos.isNotEmpty()) {
@@ -1161,13 +1214,7 @@ internal fun DrawingEditor(
                         result.photos.forEach { photo -> photos.importBytes(photo.data, expectedHash = photo.sha256) }
                     }
                 }
-                editDrawing { d ->
-                    val known = d.customSymbols.mapTo(HashSet()) { it.id }
-                    d.copy(
-                        marks = d.marks + result.marks,
-                        customSymbols = d.customSymbols + result.customSymbols.filter { it.id !in known },
-                    )
-                }
+                editDrawing { d -> applyImportedPdfData(d, result) }
                 val counts = mutableListOf<String>()
                 if (result.countGroups.isNotEmpty()) {
                     val pins = result.countGroups.sumOf { it.pinMarkIds.size }
@@ -1179,14 +1226,20 @@ internal fun DrawingEditor(
                 if (result.textBoxes.isNotEmpty()) counts += "${result.textBoxes.size} text box(es)"
                 if (result.rectangles.isNotEmpty()) counts += "${result.rectangles.size} rectangle(s)"
                 if (result.photos.isNotEmpty()) counts += "${result.photos.size} embedded photo(s)"
+                if (result.viewports.isNotEmpty()) counts += "${result.viewports.size} scale viewport(s)"
                 val summary = counts.joinToString(", ")
                 val warningSuffix = if (result.warnings.isEmpty()) "" else " (${result.warnings.size} warning(s) logged)"
-                host.showMessage("Imported ${result.marks.size} markups ($summary)$warningSuffix.")
+                val headline = if (result.marks.isNotEmpty()) {
+                    "Imported ${result.marks.size} markups${if (summary.isNotEmpty()) " ($summary)" else ""}$warningSuffix."
+                } else {
+                    "Imported embedded PDF data${if (summary.isNotEmpty()) " ($summary)" else ""}$warningSuffix."
+                }
+                host.showMessage(headline)
                 result.warnings.take(5).forEach { android.util.Log.w("BluebeamImport", it) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                host.showMessage(error.message ?: "Could not read the Bluebeam markups in this PDF.")
+                host.showMessage(error.message ?: "Could not read the embedded markups in this PDF.")
             } finally {
                 busy = false
             }
@@ -1608,7 +1661,7 @@ internal fun DrawingEditor(
         if (sheetExportOpen) {
             val crop = remember { cropProvider?.invoke() }
             val bluebeamSheetFileName = remember(source) {
-                SheetExportRequest(source, null).fileName.removeSuffix("annotated.pdf") + "Bluebeam.pdf"
+                SheetExportRequest(source, null).fileName.removeSuffix("annotated.pdf") + "editable.pdf"
             }
             fun request(region: PlanExportCrop?, mode: PlanSheetExportMode, share: Boolean) {
                 sheetExportOpen = false
@@ -1645,7 +1698,7 @@ internal fun DrawingEditor(
                         }
                         HorizontalDivider(Modifier.padding(vertical = 6.dp))
                         Text(
-                            "Bluebeam PDF (editable Revu markups)",
+                            "Editable PDF (standard ISO 32000 markups & scale)",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(bottom = 2.dp),
@@ -1654,13 +1707,13 @@ internal fun DrawingEditor(
                             sheetExportOpen = false
                             prepareBluebeamExport(pageIndex = page, fileName = bluebeamSheetFileName)
                         }) {
-                            Text("Save Bluebeam sheet PDF")
+                            Text("Save editable sheet PDF")
                         }
                         TextButton(onClick = {
                             sheetExportOpen = false
                             shareBluebeamSheet(pageIndex = page, sheetSource = source, fileName = bluebeamSheetFileName)
                         }) {
-                            Text("Share Bluebeam sheet PDF")
+                            Text("Share editable sheet PDF")
                         }
                         HorizontalDivider(Modifier.padding(vertical = 6.dp))
                         Text(
@@ -1778,7 +1831,7 @@ internal fun DrawingEditor(
                         start = 8.dp,
                     )
                     PlanCanvas(
-                        file = file,
+                        file = renderFile,
                         pageIndex = page,
                         drawingId = drawing.id,
                         quarterTurns = rotation,

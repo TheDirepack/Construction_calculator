@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -55,7 +56,22 @@ class PlanFiles(private val context: Context) {
         try {
             StorageMaintenance.retainImportedMedia(pdfs = listOf(staged.sha256))
             commit(staged)
-            PlanDrawing(name = name, sha256 = staged.sha256)
+            val base = PlanDrawing(name = name, sha256 = staged.sha256)
+            val imported = runCatching {
+                PDFBoxResourceLoader.init(context.applicationContext)
+                BluebeamPdfReader.read(file(staged.sha256), skipManagedWhenPieceInfoPresent = true)
+            }.getOrNull()
+            if (imported != null && !imported.isEmpty) {
+                if (imported.photos.isNotEmpty()) {
+                    val photos = PlanPhotos(context)
+                    imported.photos.forEach { photo ->
+                        runCatching { photos.importBytes(photo.data, expectedHash = photo.sha256) }
+                    }
+                }
+                applyImportedPdfData(base, imported)
+            } else {
+                base
+            }
         } finally {
             staged.temp.delete()
         }
