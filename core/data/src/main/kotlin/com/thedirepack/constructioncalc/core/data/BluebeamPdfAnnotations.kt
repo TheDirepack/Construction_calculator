@@ -41,7 +41,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.Calendar
 import java.util.IdentityHashMap
 import java.util.Locale
@@ -308,11 +307,20 @@ internal fun formatPdfDate(millis: Long): String {
     )
 }
 
-private val secureRandom = SecureRandom()
 private val NM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
-/** Random 16-letter uppercase annotation name, per Bluebeam practice. */
-internal fun newAnnotationName(): String = buildString(16) { repeat(16) { append(NM_ALPHABET[secureRandom.nextInt(NM_ALPHABET.length)]) } }
+/**
+ * Deterministic 16-letter uppercase annotation name for [seed] (a string that already contains the
+ * drawing id and an ordinal), in the same style Bluebeam writes. Deriving names from the exported
+ * drawing instead of a random source keeps identical inputs byte-identical across runs and gives
+ * the same annotation the same /NM every time it is exported.
+ */
+internal fun newAnnotationName(seed: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest("construction-calc/annot/$seed".encodeToByteArray())
+    return buildString(16) {
+        for (i in 0 until 16) append(NM_ALPHABET[(digest[i].toInt() and 0xFF) % NM_ALPHABET.length])
+    }
+}
 
 private fun clampColorComponent(v: Float): Int = (v.coerceIn(0f, 1f) * 255f).roundToInt()
 
@@ -1846,6 +1854,7 @@ internal object BluebeamPdfWriter {
         formatLength: (Quantity) -> String,
         pageIndex: Int? = null,
         loadPhoto: ((String) -> ByteArray?)? = null,
+        createdAtEpochMs: Long = System.currentTimeMillis(),
     ) {
         val pageCount = document.numberOfPages
         val pagesToProcess = if (pageIndex != null) {
@@ -1864,11 +1873,12 @@ internal object BluebeamPdfWriter {
             referenced
         }
 
-        val now = formatPdfDate(System.currentTimeMillis())
+        val now = formatPdfDate(createdAtEpochMs)
         val usedNames = HashSet<String>()
+        var nameOrdinal = 0
         fun newName(): String {
             while (true) {
-                val candidate = newAnnotationName()
+                val candidate = newAnnotationName("${drawing.id}/${nameOrdinal++}")
                 if (usedNames.add(candidate)) return candidate
             }
         }

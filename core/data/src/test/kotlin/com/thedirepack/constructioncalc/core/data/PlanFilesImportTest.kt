@@ -4,11 +4,13 @@ import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMeasurement
+import com.thedirepack.constructioncalc.core.model.PlanOverlayAlignment
 import com.thedirepack.constructioncalc.core.model.PlanPath
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanScaleMode
+import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
 import com.thedirepack.constructioncalc.core.model.PlanZone
 import com.thedirepack.constructioncalc.core.model.SheetRevision
 import com.thedirepack.constructioncalc.core.model.stored
@@ -59,6 +61,37 @@ class PlanFilesImportTest {
         }
         assertArrayEquals(data.copyOf(1024), trickle.readNBytesCompat(1024))
         assertArrayEquals(byteArrayOf(1, 2), ByteArrayInputStream(byteArrayOf(1, 2)).readNBytesCompat(1024))
+    }
+
+    @Test fun drawingJsonRoundTripsEveryDrawingField() {
+        val first = PlanPoint(0.0, 0.0)
+        val second = PlanPoint(600.0, 400.0)
+        val drawing = PlanDrawing(
+            name = "A101 - Floor Plan.pdf",
+            sha256 = "a".repeat(64),
+            zones = listOf(
+                PlanZone(
+                    name = "Detail A", page = 0, first = first, second = second,
+                    preset = Quantity.inches(Rational.ONE).stored(),
+                ),
+            ),
+            measurements = listOf(PlanMeasurement(page = 0, first = first, second = second, label = "Corridor")),
+            marks = listOf(
+                PlanMark(page = 0, kind = PlanMarkKind.TEXT, points = listOf(first), text = "Panel LP-1"),
+                PlanMark(page = 0, kind = PlanMarkKind.SYMBOL, points = listOf(second), symbol = PlanSymbolPlacement(deviceId = "receptacle.duplex")),
+            ),
+            routes = listOf(PlanRunRoute(runId = "run-1", page = 0, points = listOf(first, second))),
+            paths = listOf(PlanPath(page = 0, points = listOf(first, second, PlanPoint(600.0, 0.0)), closed = true)),
+            sheetRevisions = mapOf(0 to SheetRevision("A101", "2", 1)),
+            overlayAlignments = listOf(
+                PlanOverlayAlignment(basePage = 0, otherDrawingId = "other", otherPage = 1),
+            ),
+            scaleLocked = true,
+        )
+        val restored = DrawingJson.decode(DrawingJson.encode(drawing))
+        assertEquals(drawing, restored)
+        // Encoding twice yields the same bytes, so exported drawing JSON is reproducible.
+        assertEquals(DrawingJson.encode(drawing), DrawingJson.encode(restored))
     }
 
     @Test fun drawingJsonRejectsMissingPagesInTheMatchingPdf() {

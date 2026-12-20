@@ -156,6 +156,60 @@ class BluebeamPdfAnnotationsTest {
     // --- Round trips ---------------------------------------------------------
 
     @Test
+    fun `exporting unchanged input twice is byte-identical apart from the export date`() {
+        val pdf = createSourcePdf("determinism.pdf")
+        val drawing = PlanDrawing(
+            name = "Determinism.pdf",
+            sha256 = "b".repeat(64),
+            marks = listOf(
+                symbolMark(0, 120.0, 140.0, "Duplex", PlanMarkStatus.VERIFIED),
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.DIMENSION,
+                    points = listOf(PlanPoint(100.0, 500.0), PlanPoint(532.0, 500.0)),
+                    text = "12'", arrowStyle = PlanArrowStyle.BOTH,
+                    status = PlanMarkStatus.IN_PROGRESS,
+                ),
+            ),
+            paths = listOf(
+                PlanPath(page = 0, points = listOf(PlanPoint(40.0, 40.0), PlanPoint(140.0, 40.0)), closed = false),
+            ),
+        )
+        fun pinnedExport(now: Long): ByteArray {
+            val out = ByteArrayOutputStream()
+            PlanExports.writeBluebeamPdf(
+                source = pdf,
+                drawing = drawing,
+                out = out,
+                formatLength = { q -> String.format(java.util.Locale.US, "%.2f in", q.value.toDouble()) },
+                cacheDir = temp.root,
+                createdAtEpochMs = now,
+            )
+            return out.toByteArray()
+        }
+        // Same input plus the same export instant → same bytes (names, dates, everything).
+        assertArrayEquals(pinnedExport(1_700_000_000_000L), pinnedExport(1_700_000_000_000L))
+        // A different export instant only shifts the annotation timestamps; the structure is unchanged.
+        val other = PDDocument.load(pinnedExport(1_700_000_100_000L).inputStream())
+        other.use { doc ->
+            val dates = doc.pages.flatMap { page ->
+                page.annotations.mapNotNull { annot -> annot.cosObject.getString(COSName.getPDFName("CreationDate")) }
+            }
+            assertTrue(dates.isNotEmpty())
+            assertTrue(dates.all { it == dates.first() })
+        }
+    }
+
+    @Test
+    fun `annotation names are deterministic 16-letter uppercase names`() {
+        val first = newAnnotationName("drawing-1/0")
+        val second = newAnnotationName("drawing-1/0")
+        val third = newAnnotationName("drawing-1/1")
+        assertEquals(first, second)
+        assertTrue(first.length == 16 && first.all { it in 'A'..'Z' })
+        assertTrue(third.length == 16)
+    }
+
+    @Test
     fun `writer then reader round-trips every mark kind`() {
         val pdf = createSourcePdf("roundtrip.pdf")
         val drawing = PlanDrawing(

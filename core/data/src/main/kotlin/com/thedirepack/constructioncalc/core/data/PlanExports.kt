@@ -30,8 +30,10 @@ import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
 import com.thedirepack.constructioncalc.core.model.measurePath
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSString
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.multipdf.LayerUtility
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -48,6 +50,7 @@ import com.tom_roush.pdfbox.util.Matrix
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -101,6 +104,21 @@ internal fun vectorSheetSourceMatrix(
 }
 
 object PlanExports {
+    /**
+     * PDFBox fills in a missing trailer /ID from the wall clock when saving, which would make two
+     * exports of unchanged input differ byte-for-byte. Stamp a deterministic, [seed]-derived /ID
+     * before saving freshly built documents; a document that already carries one is left alone.
+     */
+    internal fun stampDeterministicDocumentId(document: PDDocument, seed: String) {
+        val trailer = document.document.trailer
+        if (trailer.getItem(COSName.ID) != null) return
+        val digest = MessageDigest.getInstance("MD5").digest(seed.encodeToByteArray())
+        val id = COSArray()
+        id.add(COSString(digest))
+        id.add(COSString(digest))
+        trailer.setItem(COSName.ID, id)
+    }
+
     fun pdfBoxMemory(cacheDir: File, fileLengthBytes: Long = Long.MAX_VALUE): MemoryUsageSetting {
         val scratchDir = File(cacheDir, "pdfbox-scratch").apply { mkdirs() }
         return if (fileLengthBytes >= 16L * 1024 * 1024) {
@@ -132,7 +150,9 @@ object PlanExports {
      * [pageIndex] is non-null, only that 0-based sheet is exported as a standalone 1-page PDF. The
      * result opens in Bluebeam Revu with live count groups, calibrated measurements, review
      * statuses, and renders correctly everywhere because every annotation carries an appearance
-     * stream.
+     * stream. Exporting the same inputs twice produces byte-identical files except for the
+     * annotations' /CreationDate, which records [createdAtEpochMs] (the real export instant by
+     * default) because that date is metadata Revu displays.
      */
     fun writeBluebeamPdf(
         source: File,
@@ -143,6 +163,7 @@ object PlanExports {
         initPdfBox: () -> Unit = {},
         pageIndex: Int? = null,
         loadPhoto: ((String) -> ByteArray?)? = null,
+        createdAtEpochMs: Long = System.currentTimeMillis(),
     ) {
         validateSourcePdf(source)
         initPdfBox()
@@ -154,12 +175,14 @@ object PlanExports {
                 formatLength,
                 pageIndex = pageIndex,
                 loadPhoto = loadPhoto,
+                createdAtEpochMs = createdAtEpochMs,
             )
             if (pageIndex != null) {
                 for (i in original.numberOfPages - 1 downTo 0) {
                     if (i != pageIndex) original.removePage(i)
                 }
             }
+            stampDeterministicDocumentId(original, "bluebeam-export|$pageIndex|${DrawingJson.encode(drawing)}")
             original.save(out)
         }
     }
@@ -223,6 +246,10 @@ object PlanExports {
                         val page = original.getPage(pageNumber)
                         appendOverlayForm(original, page, layers, markup, index, sizes[index])
                     }
+                    stampDeterministicDocumentId(
+                        original,
+                        "plan-export|${DrawingJson.encode(drawing)}|${markedPages.joinToString(",")}",
+                    )
                     original.save(out)
                 }
             }
@@ -900,6 +927,10 @@ object PlanExports {
                         page.cropBox = targetCropBox
                     }
                     stampVectorHeader(exported, page, source)
+                    stampDeterministicDocumentId(
+                        exported,
+                        "sheet-export|${source.drawingId}|${source.page}|$crop|${DrawingJson.encode(drawing)}",
+                    )
                     exported.save(out)
                 }
             } finally {

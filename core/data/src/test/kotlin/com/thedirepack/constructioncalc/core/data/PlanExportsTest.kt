@@ -1,5 +1,6 @@
 package com.thedirepack.constructioncalc.core.data
 
+import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
@@ -601,6 +602,65 @@ class PlanExportsTest {
         )
         assertTrue(rasterCalled)
         assertEquals("%PDF-RASTER", rasterOut.toByteArray().decodeToString())
+    }
+
+    /** A fixed overlay for the determinism tests: same drawing pages → same overlay bytes. */
+    private fun writeVectorTestOverlayForDeterminism(
+        @Suppress("UNUSED_PARAMETER") source: File,
+        overlay: File,
+        @Suppress("UNUSED_PARAMETER") drawing: PlanDrawing,
+        pages: List<Int>,
+        @Suppress("UNUSED_PARAMETER") format: (Quantity) -> String,
+        @Suppress("UNUSED_PARAMETER") routeLabel: (String) -> String,
+    ): List<Pair<Int, Int>> = writeVectorTestOverlay(overlay, 600, 400, "MARKUP p${pages.joinToString()}")
+
+    @Test
+    fun vectorExportsAreByteIdenticalAcrossRunsForUnchangedInput() {
+        val pdfFile = createSourcePdf("determinism.pdf", pageCount = 2)
+        val hash = sha256(pdfFile)
+        val cacheDir = temp.newFolder("cache-determinism")
+        val drawing = PlanDrawing(
+            name = "Determinism.pdf",
+            sha256 = hash,
+            marks = listOf(
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.LINE,
+                    points = listOf(PlanPoint(100.0, 100.0), PlanPoint(300.0, 200.0)),
+                    text = "Run 1",
+                ),
+            ),
+        )
+        val source = PlanSheetSource(drawing.id, hash, 0, "E-1", "A")
+
+        fun wholeDoc(): ByteArray {
+            val out = ByteArrayOutputStream()
+            PlanExports.writePdf(
+                source = pdfFile,
+                cacheDir = cacheDir,
+                drawing = drawing,
+                out = out,
+                format = { it.toString() },
+                overlayWriter = ::writeVectorTestOverlayForDeterminism,
+            )
+            return out.toByteArray()
+        }
+        assertArrayEquals(wholeDoc(), wholeDoc())
+
+        fun singleSheet(): ByteArray {
+            val out = ByteArrayOutputStream()
+            PlanExports.writeSheetPdf(
+                sourceFile = pdfFile,
+                cacheDir = cacheDir,
+                drawing = drawing,
+                source = source,
+                crop = null,
+                out = out,
+                format = { it.toString() },
+                overlayWriter = ::writeVectorTestOverlayForDeterminism,
+            )
+            return out.toByteArray()
+        }
+        assertArrayEquals(singleSheet(), singleSheet())
     }
 
     @Test
