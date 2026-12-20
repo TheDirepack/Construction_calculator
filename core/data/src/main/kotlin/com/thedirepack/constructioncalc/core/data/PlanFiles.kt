@@ -108,6 +108,21 @@ class PlanFiles(private val context: Context) {
         }
     }
 
+    /**
+     * Imports a locally generated PDF file (for example, a copy with an embedded OCR text layer)
+     * into content-addressed storage, protects it against immediate GC, and returns its SHA-256.
+     */
+    fun storeLocalPdf(source: File): String {
+        val staged = source.inputStream().use { stage(it, validatePdf = false) }
+        return try {
+            StorageMaintenance.retainImportedMedia(pdfs = listOf(staged.sha256))
+            commit(staged)
+            staged.sha256
+        } finally {
+            staged.temp.delete()
+        }
+    }
+
     internal fun store(input: InputStream, expectedHash: String? = null, validatePdf: Boolean = false): String {
         val staged = stage(input, expectedHash, validatePdf)
         commit(staged)

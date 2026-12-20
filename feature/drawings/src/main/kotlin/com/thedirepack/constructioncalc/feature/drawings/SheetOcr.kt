@@ -6,15 +6,18 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.thedirepack.constructioncalc.core.data.AtomicFiles
+import com.thedirepack.constructioncalc.core.data.PlanFiles
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import java.io.File
 import java.io.IOException
+import java.util.Collections
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
@@ -25,6 +28,7 @@ import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -445,6 +449,148 @@ private fun writeOcrCache(file: File?, page: OcrPage) {
     }
 }
 
+internal fun clearOcrPageCache(cacheDir: File, sha256: String) {
+    if (!validOcrSha256.matches(sha256)) return
+    val dir = File(cacheDir, "sheet-ocr")
+    if (!dir.isDirectory) return
+    val prefix = "$sha256."
+    dir.listFiles { entry -> entry.isFile && entry.name.startsWith(prefix) && entry.name.endsWith(".json") }
+        .orEmpty()
+        .forEach { runCatching { it.delete() } }
+}
+
+private val inFlightDocumentOcr: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+
+/**
+ * Runs one-time document-wide OCR in the background when the editor is idle, embeds the recognized
+ * text as an invisible searchable PDF text layer labeled as OCR content, stores the updated PDF in
+ * [PlanFiles], and returns its new SHA-256. Returns `null` if OCR is already embedded, the PDF
+ * already has native text on every page, another pass for [sha256] is in flight, or embedding fails.
+ */
+internal suspend fun runIdleDocumentOcr(
+    context: Context,
+    sha256: String,
+    file: File,
+    files: PlanFiles,
+    isIdle: () -> Boolean,
+    initialIdleDelayMs: Long = 2_500L,
+    interPageDelayMs: Long = 250L,
+    pollDelayMs: Long = 500L,
+): String? {
+    if (!validOcrSha256.matches(sha256) || !file.isFile) return null
+    if (!inFlightDocumentOcr.add(sha256)) return null
+    val appContext = context.applicationContext
+    val cacheDir = appContext.cacheDir
+    return try {
+        withContext(Dispatchers.IO) {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            PDFBoxResourceLoader.init(appContext)
+            embedDocumentOcrWhenIdle(
+                source = file,
+                cacheDir = cacheDir,
+                isIdle = isIdle,
+                initialIdleDelayMs = initialIdleDelayMs,
+                interPageDelayMs = interPageDelayMs,
+                pollDelayMs = pollDelayMs,
+                recognizePage = { pageIndex ->
+                    ocrSheetPage(appContext, sha256, file, pageIndex, cacheDir)
+                },
+                storeEmbeddedPdf = { embeddedFile ->
+                    files.storeLocalPdf(embeddedFile)
+                },
+                onEmbedded = {
+                    clearOcrPageCache(cacheDir, sha256)
+                },
+            )
+        }
+    } finally {
+        inFlightDocumentOcr.remove(sha256)
+    }
+}
+
+internal suspend fun embedDocumentOcrWhenIdle(
+    source: File,
+    cacheDir: File?,
+    isIdle: () -> Boolean,
+    initialIdleDelayMs: Long = 2_500L,
+    interPageDelayMs: Long = 250L,
+    pollDelayMs: Long = 500L,
+    recognizePage: suspend (Int) -> OcrPage,
+    storeEmbeddedPdf: (File) -> String,
+    onEmbedded: () -> Unit = {},
+): String? {
+    if (!source.isFile) return null
+    val state = try {
+        inspectPdfOcrState(source, cacheDir)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Throwable) {
+        null
+    } ?: return null
+
+    if (state.ocrComplete || state.pagesNeedingOcr.isEmpty()) return null
+
+    waitUntilIdle(isIdle, requiredQuietMs = initialIdleDelayMs, pollDelayMs = pollDelayMs)
+
+    val ocrResults = linkedMapOf<Int, OcrPage>()
+    for (pageIndex in state.pagesNeedingOcr) {
+        currentCoroutineContext().ensureActive()
+        waitUntilIdle(isIdle, requiredQuietMs = 0L, pollDelayMs = pollDelayMs)
+        val page = try {
+            recognizePage(pageIndex)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OutOfMemoryError) {
+            return null
+        } catch (_: Throwable) {
+            // Keep partial progress? No: only mark the document complete when every scanned page ran.
+            return null
+        }
+        ocrResults[pageIndex] = page
+        if (interPageDelayMs > 0L) delay(interPageDelayMs)
+    }
+
+    currentCoroutineContext().ensureActive()
+    waitUntilIdle(isIdle, requiredQuietMs = 0L, pollDelayMs = pollDelayMs)
+
+    val tempDir = cacheDir ?: source.parentFile ?: File(".")
+    val tempOut = File.createTempFile("sheet-ocr-embed-", ".pdf", tempDir)
+    return try {
+        val embedded = embedOcrIntoPdf(source, tempOut, ocrResults, cacheDir)
+        if (!embedded || !tempOut.isFile || tempOut.length() == 0L) return null
+        val newSha = storeEmbeddedPdf(tempOut)
+        onEmbedded()
+        newSha
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Throwable) {
+        null
+    } finally {
+        tempOut.delete()
+    }
+}
+
+private suspend fun waitUntilIdle(
+    isIdle: () -> Boolean,
+    requiredQuietMs: Long,
+    pollDelayMs: Long,
+) {
+    val step = pollDelayMs.coerceAtLeast(10L)
+    var quietMs = 0L
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        if (isIdle()) {
+            if (quietMs >= requiredQuietMs) return
+            val wait = minOf(step, requiredQuietMs - quietMs)
+            delay(wait)
+            quietMs += wait
+        } else {
+            quietMs = 0L
+            delay(step)
+        }
+    }
+}
+
 /**
  * Recognizes text on one image-only PDF page with the bundled on-device Latin model. Applies
  * adaptive image pre-processing, high-resolution title-block ROI recognition on large sheets, and
@@ -539,6 +685,15 @@ internal suspend fun searchSheetPageText(
         return@withContext PageTextSearch(
             hits = findEmbeddedTextHits(embedded, normQuery),
             hasEmbeddedText = true,
+            usedOcr = embedded.isOcrContent,
+        )
+    }
+    // If one-time document OCR already ran and embedded all readable text, never re-run OCR.
+    if (embedded != null && embedded.documentOcrComplete) {
+        return@withContext PageTextSearch(
+            hits = emptyList(),
+            hasEmbeddedText = false,
+            usedOcr = true,
         )
     }
 

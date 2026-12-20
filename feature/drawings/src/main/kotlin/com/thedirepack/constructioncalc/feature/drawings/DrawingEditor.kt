@@ -405,6 +405,9 @@ internal fun DrawingEditor(
         }
         sheetSearchHits = result.hits
         sheetSearchStatus = result.status ?: when {
+            result.usedOcr && result.hasEmbeddedText && result.hits.isNotEmpty() ->
+                "OCR content (embedded) · ${result.hits.size} match${if (result.hits.size == 1) "" else "es"}"
+            result.usedOcr && result.hasEmbeddedText -> "No match in OCR content"
             result.usedOcr && result.hits.isNotEmpty() ->
                 "Scanned text (OCR) · ${result.hits.size} match${if (result.hits.size == 1) "" else "es"}"
             result.usedOcr -> "No match in scanned text (OCR)"
@@ -412,6 +415,37 @@ internal fun DrawingEditor(
         }
         sheetSearchIndex = if (result.hits.isEmpty()) 0 else sheetSearchIndex.coerceIn(0, result.hits.lastIndex)
         sheetSearching = false
+    }
+
+    // One-time background OCR: runs only when the editor is idle, embeds the recognized text into
+    // a new PDF copy labeled as OCR content, and swaps the drawing's sha256 so OCR never repeats.
+    val ocrIdle by rememberUpdatedState(
+        !indexing && !busy && !recognizing && !sheetSearching && !canvasInteraction &&
+            !exportingRevisionDiff && !sheetsOpen,
+    )
+    LaunchedEffect(file, drawing.sha256, pageCount, editable) {
+        if (!editable || pageCount == null || pageCount <= 0 || !file.isFile) return@LaunchedEffect
+        val originalSha = drawing.sha256
+        val updatedSha = try {
+            runIdleDocumentOcr(
+                context = context.applicationContext,
+                sha256 = originalSha,
+                file = file,
+                files = files,
+                isIdle = { ocrIdle },
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            null
+        }
+        if (updatedSha != null && updatedSha != originalSha) {
+            SheetNavigationStore(views, "${drawing.id}/$originalSha")
+                .copyTo("${drawing.id}/$updatedSha")
+            onChange { current ->
+                if (current.sha256 == originalSha) current.copy(sha256 = updatedSha) else current
+            }
+        }
     }
 
     var handledJumpSerial by rememberSaveable(drawing.id) { mutableStateOf(0) }

@@ -106,6 +106,7 @@ internal fun SheetBrowser(
     var ocrRequested by rememberSaveable { mutableStateOf(false) }
     var ocrMatches by remember(file, query) { mutableStateOf<Set<Int>>(emptySet()) }
     var ocrLabels by remember(file) { mutableStateOf<Map<Int, SheetLabel>>(emptyMap()) }
+    var documentOcrComplete by remember(file) { mutableStateOf(false) }
     var ocrScanning by remember(file, query, includePdfText) { mutableStateOf(false) }
     var ocrProgress by remember(file, query, includePdfText) { mutableStateOf(0 to 0) }
     var ocrStatus by remember(file, query, includePdfText) { mutableStateOf<String?>(null) }
@@ -132,7 +133,18 @@ internal fun SheetBrowser(
         }
         textMatches = detailed.matches
         textPages = detailed.textPages
-        if (!ocrRequested) {
+        val alreadyOcrComplete = try {
+            withContext(Dispatchers.IO) {
+                PDFBoxResourceLoader.init(context.applicationContext)
+                inspectPdfOcrState(file, context.applicationContext.cacheDir)?.ocrComplete == true
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            false
+        }
+        documentOcrComplete = alreadyOcrComplete
+        if (!ocrRequested || alreadyOcrComplete) {
             ocrMatches = emptySet()
             ocrScanning = false
             ocrProgress = 0 to 0
@@ -300,7 +312,7 @@ internal fun SheetBrowser(
             textMatches?.status?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
             val scannedSheets = (count - textPages.size).coerceAtLeast(0)
             if (includePdfText && query.isNotEmpty() && !searching && textMatches != null &&
-                !ocrRequested && scannedSheets > 0) {
+                !documentOcrComplete && !ocrRequested && scannedSheets > 0) {
                 TextButton(onClick = {
                     ocrRequested = true
                     listState.requestScrollToItem(0)

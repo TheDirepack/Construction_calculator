@@ -342,6 +342,8 @@ internal class EmbeddedPageText(
     val cropWidth: Double = 0.0,
     val cropHeight: Double = 0.0,
     val rotation: Int = 0,
+    val isOcrContent: Boolean = false,
+    val documentOcrComplete: Boolean = false,
 )
 
 /** Reads one page's embedded text layer and per-character positions, or null if the page is out of range. */
@@ -352,6 +354,8 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
     var cropWidth = 0.0
     var cropHeight = 0.0
     var pageRotation = 0
+    var pageIsOcr = false
+    var docOcrComplete = false
 
     val doc = if (cacheDir != null) {
         PDDocument.load(file, PlanExports.pdfBoxMemory(cacheDir, file.length()))
@@ -360,6 +364,8 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
     }
     doc.use { pdf ->
         if (pageIndex !in 0 until pdf.numberOfPages) return null
+        docOcrComplete = isDocumentOcrComplete(pdf)
+        pageIsOcr = isPageOcrContent(pdf.getPage(pageIndex))
         val stripper = object : PDFTextStripper() {
             override fun processPage(page: PDPage) {
                 val box = page.cropBox ?: page.mediaBox ?: return
@@ -428,7 +434,16 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
     }
 
     if (cropWidth <= 0.0 || cropHeight <= 0.0 || rawChars.isEmpty()) {
-        return EmbeddedPageText(pageIndex, "", emptyList(), cropWidth, cropHeight, pageRotation)
+        return EmbeddedPageText(
+            page = pageIndex,
+            text = "",
+            positions = emptyList(),
+            cropWidth = cropWidth,
+            cropHeight = cropHeight,
+            rotation = pageRotation,
+            isOcrContent = pageIsOcr,
+            documentOcrComplete = docOcrComplete,
+        )
     }
 
     val normChars = StringBuilder(rawChars.length)
@@ -448,7 +463,16 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
             normPositions.add(charPositions[i])
         }
     }
-    return EmbeddedPageText(pageIndex, normChars.toString(), normPositions, cropWidth, cropHeight, pageRotation)
+    return EmbeddedPageText(
+        page = pageIndex,
+        text = normChars.toString(),
+        positions = normPositions,
+        cropWidth = cropWidth,
+        cropHeight = cropHeight,
+        rotation = pageRotation,
+        isOcrContent = pageIsOcr,
+        documentOcrComplete = docOcrComplete,
+    )
 }
 
 internal fun findEmbeddedTextHits(embedded: EmbeddedPageText, normQuery: String): List<PdfTextHit> {

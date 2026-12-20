@@ -93,6 +93,16 @@ internal class SheetNavigationStore(private val views: SharedPreferences, privat
         edit.apply()
     }
 
+    /** Copies favorites, recent sheets, and custom labels to [targetKey] (e.g. after OCR embedding updates sha256). */
+    fun copyTo(targetKey: String) {
+        if (targetKey == key) return
+        val target = SheetNavigationStore(views, targetKey)
+        val currentVisits = visits()
+        if (currentVisits.favorites.isNotEmpty()) target.saveFavorites(currentVisits)
+        if (currentVisits.recent.isNotEmpty()) target.saveRecent(currentVisits)
+        labels().forEach { (page, label) -> target.saveLabel(page, label) }
+    }
+
     private fun readPages(field: String): List<Int> =
         views.getString("$key/$field", "").orEmpty().split(',').mapNotNull(String::toIntOrNull).distinct()
 }
