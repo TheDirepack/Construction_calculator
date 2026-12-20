@@ -15,6 +15,7 @@ import com.thedirepack.constructioncalc.core.model.PlanReference
 import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanScaleMode
 import com.thedirepack.constructioncalc.core.model.PlanZone
+import com.thedirepack.constructioncalc.core.model.SheetRevision
 import com.thedirepack.constructioncalc.core.model.StoredQuantity
 import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSDictionary
@@ -27,11 +28,13 @@ import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationUnknown
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import kotlin.math.abs
 
 class PdfDrawingPersistenceTest {
@@ -295,5 +298,123 @@ class PdfDrawingPersistenceTest {
             assertEquals(1, annots.size)
             assertEquals("External note", annots.single().cosObject.getString(COSName.CONTENTS))
         }
+    }
+
+    @Test
+    fun saveDeleteAndReloadRestoresEveryFieldExactly() {
+        val originalSource = blankPdf(pages = 2)
+        val exportedPdf = tempFolder.newFile("exported-full.pdf")
+        val original = richDrawing().copy(
+            calibration = richDrawing().calibration.copy(
+                pageModes = mapOf(1 to PlanScaleMode.DISTORTED),
+            ),
+            sheetRevisions = mapOf(
+                0 to SheetRevision(sheetId = "E1.01", revision = "Rev 2", issueOrder = 2),
+            ),
+        )
+
+        PDDocument.load(originalSource).use { doc ->
+            BluebeamPdfWriter.annotate(doc, original, ::formatLength)
+            doc.save(exportedPdf)
+        }
+        verifyWrittenPdf(
+            candidate = exportedPdf,
+            expectedPageCount = 2,
+            cacheDir = tempFolder.root,
+            expectPieceInfo = true,
+        )
+
+        // Delete the original PDF completely so reload can only come from the saved PDF.
+        assertTrue(originalSource.delete())
+        assertFalse(originalSource.exists())
+
+        // Reload from scratch (same flow as PlanFiles.import).
+        val imported = BluebeamPdfReader.read(exportedPdf, skipManagedWhenPieceInfoPresent = true)
+        val reloaded = applyImportedPdfData(
+            PlanDrawing(name = "Reloaded.pdf", sha256 = "b".repeat(64)),
+            imported,
+        )
+
+        assertEquals(original.calibration, reloaded.calibration)
+        assertEquals(original.zones, reloaded.zones)
+        assertEquals(original.measurements, reloaded.measurements)
+        assertEquals(original.routes, reloaded.routes)
+        assertEquals(original.paths, reloaded.paths)
+        assertEquals(original.marks, reloaded.marks)
+        assertEquals(original.sheetRevisions, reloaded.sheetRevisions)
+        assertEquals(original.scaleLocked, reloaded.scaleLocked)
+    }
+
+    @Test
+    fun verifyWrittenPdfRejectsTruncatedEmptyAndCorruptFiles() {
+        val cache = tempFolder.root
+
+        // 1. Empty file
+        val empty = tempFolder.newFile("empty.pdf")
+        assertThrows(IOException::class.java) {
+            verifyWrittenPdf(empty, expectedPageCount = 1, cacheDir = cache, expectPieceInfo = false)
+        }
+
+        // 2. Garbage non-PDF file
+        val garbage = tempFolder.newFile("garbage.pdf").apply { writeText("not a pdf at all") }
+        assertThrows(IOException::class.java) {
+            verifyWrittenPdf(garbage, expectedPageCount = 1, cacheDir = cache, expectPieceInfo = false)
+        }
+
+        // 3. Valid PDF truncated mid-write (missing %%EOF)
+        val valid = blankPdf(pages = 2)
+        val raw = valid.readBytes()
+        val truncated = tempFolder.newFile("truncated.pdf").apply {
+            writeBytes(raw.copyOf(raw.size / 2))
+        }
+        assertThrows(IOException::class.java) {
+            verifyWrittenPdf(truncated, expectedPageCount = 2, cacheDir = cache, expectPieceInfo = false)
+        }
+
+        // 4. Page count mismatch
+        assertThrows(IOException::class.java) {
+            verifyWrittenPdf(valid, expectedPageCount = 3, cacheDir = cache, expectPieceInfo = false)
+        }
+
+        // 5. Missing /PieceInfo when expected
+        assertThrows(IOException::class.java) {
+            verifyWrittenPdf(valid, expectedPageCount = 2, cacheDir = cache, expectPieceInfo = true)
+        }
+    }
+
+    @Test
+    fun ensureEnoughDiskSpaceRejectsExcessiveRequirement() {
+        assertThrows(IOException::class.java) {
+            ensureEnoughDiskSpace(Long.MAX_VALUE / 4, tempFolder.root)
+        }
+    }
+
+    @Test
+    fun cleanupOrphanedPdfSaveTempsDeletesOnlyStaleTemps() {
+        val now = System.currentTimeMillis()
+        val staleSave = File(tempFolder.root, "cc-pdf-save-stale.pdf").apply {
+            writeText("partial")
+            setLastModified(now - 10L * 60 * 1000)
+        }
+        val activeSave = File(tempFolder.root, "cc-pdf-save-active.pdf").apply {
+            writeText("in-progress")
+            setLastModified(now)
+        }
+        val renderDir = File(tempFolder.root, "plan-render-base").apply { mkdirs() }
+        val staleStrip = File(renderDir, ".strip-old.tmp").apply {
+            writeText("partial")
+            setLastModified(now - 10L * 60 * 1000)
+        }
+        val keepBase = File(renderDir, "${"a".repeat(64)}.pdf").apply {
+            writeText("good-base")
+            setLastModified(now - 10L * 60 * 1000)
+        }
+
+        val deleted = cleanupOrphanedPdfSaveTemps(tempFolder.root, nowMs = now)
+        assertEquals(2, deleted)
+        assertFalse(staleSave.exists())
+        assertFalse(staleStrip.exists())
+        assertTrue(activeSave.exists())
+        assertTrue(keepBase.exists())
     }
 }

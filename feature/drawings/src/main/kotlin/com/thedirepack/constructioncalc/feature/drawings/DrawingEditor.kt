@@ -461,11 +461,14 @@ internal fun DrawingEditor(
 
     // Automatically persist edits (ISO 32000 annotations, /VP page & zone scales, /Names /Dests,
     // and /PieceInfo /ConstructionCalc) directly into the PDF itself once the editor goes idle.
+    // On any error (OOM, low disk, I/O), the previous PDF stays untouched and we back off until
+    // the next edit rather than retrying in a loop.
     val pdfContentState = remember(drawing) { PlanDrawingPdfState.from(drawing) }
     var lastSavedPdfState by remember(drawing.id) { mutableStateOf(pdfContentState) }
+    var lastAttemptedPdfState by remember(drawing.id) { mutableStateOf(pdfContentState) }
     LaunchedEffect(pdfContentState, editable, pageCount) {
         if (!editable || pageCount == null || pageCount <= 0 || !file.isFile) return@LaunchedEffect
-        if (pdfContentState == lastSavedPdfState) return@LaunchedEffect
+        if (pdfContentState == lastSavedPdfState || pdfContentState == lastAttemptedPdfState) return@LaunchedEffect
         delay(2_000L)
         while (!ocrIdle) {
             delay(400L)
@@ -474,6 +477,7 @@ internal fun DrawingEditor(
         val originalSha = snapshot.sha256
         val sourceFile = files.file(originalSha)
         if (!sourceFile.isFile) return@LaunchedEffect
+        lastAttemptedPdfState = pdfContentState
         val savedSha = try {
             PdfWork.render {
                 saveDrawingIntoPdf(
@@ -484,7 +488,12 @@ internal fun DrawingEditor(
                 )
             }
         } catch (cancelled: CancellationException) {
+            // Cancelled before completion (e.g. user started another edit); allow retry when settled.
+            lastAttemptedPdfState = lastSavedPdfState
             throw cancelled
+        } catch (_: OutOfMemoryError) {
+            trimDrawingsMemory(aggressive = true)
+            null
         } catch (_: Throwable) {
             null
         }
@@ -1495,9 +1504,8 @@ internal fun DrawingEditor(
                 visibilityFilterActive = visibilityFilter.isActive,
                 onVisibilityFilter = { session = session.open(EditorDialog.VisibilityFilter) },
                 onExportSheet = { sheetExportOpen = true },
-                onExportPdf = ::preparePdfExport,
+                onExportPdf = { prepareBluebeamExport() },
                 onExportJson = { json.launch("$baseName.drawing.json") },
-                onExportBluebeam = { prepareBluebeamExport() },
                 onImportMarkups = if (editable) ({ importBluebeamMarkups() }) else null,
                 onRecognize = if (editable) ({ recognizeOpen = true }) else null,
                 pendingSymbols = pagePending,
@@ -1660,8 +1668,8 @@ internal fun DrawingEditor(
         }
         if (sheetExportOpen) {
             val crop = remember { cropProvider?.invoke() }
-            val bluebeamSheetFileName = remember(source) {
-                SheetExportRequest(source, null).fileName.removeSuffix("annotated.pdf") + "editable.pdf"
+            val sheetPdfFileName = remember(source) {
+                SheetExportRequest(source, null).fileName
             }
             fun request(region: PlanExportCrop?, mode: PlanSheetExportMode, share: Boolean) {
                 sheetExportOpen = false
@@ -1677,15 +1685,21 @@ internal fun DrawingEditor(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            "Searchable vector PDF (text & crisp lines)",
+                            "PDF (searchable & editable markups)",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
                         )
-                        TextButton(onClick = { request(null, PlanSheetExportMode.VECTOR, false) }) {
+                        TextButton(onClick = {
+                            sheetExportOpen = false
+                            prepareBluebeamExport(pageIndex = page, fileName = sheetPdfFileName)
+                        }) {
                             Text("Save sheet PDF")
                         }
-                        TextButton(onClick = { request(null, PlanSheetExportMode.VECTOR, true) }) {
+                        TextButton(onClick = {
+                            sheetExportOpen = false
+                            shareBluebeamSheet(pageIndex = page, sheetSource = source, fileName = sheetPdfFileName)
+                        }) {
                             Text("Share sheet PDF")
                         }
                         if (crop != null) {
@@ -1695,25 +1709,6 @@ internal fun DrawingEditor(
                             TextButton(onClick = { request(crop, PlanSheetExportMode.VECTOR, true) }) {
                                 Text("Share current crop PDF")
                             }
-                        }
-                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                        Text(
-                            "Editable PDF (standard ISO 32000 markups & scale)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(bottom = 2.dp),
-                        )
-                        TextButton(onClick = {
-                            sheetExportOpen = false
-                            prepareBluebeamExport(pageIndex = page, fileName = bluebeamSheetFileName)
-                        }) {
-                            Text("Save editable sheet PDF")
-                        }
-                        TextButton(onClick = {
-                            sheetExportOpen = false
-                            shareBluebeamSheet(pageIndex = page, sheetSource = source, fileName = bluebeamSheetFileName)
-                        }) {
-                            Text("Share editable sheet PDF")
                         }
                         HorizontalDivider(Modifier.padding(vertical = 6.dp))
                         Text(
