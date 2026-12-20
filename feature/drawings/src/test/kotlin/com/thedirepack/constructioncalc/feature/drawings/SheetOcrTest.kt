@@ -103,4 +103,25 @@ class SheetOcrTest {
         assertTrue(result.textPages.isEmpty())
         assertTrue(result.matches.status!!.contains("OCR"))
     }
+
+    @Test
+    fun titleBlockLabelFiltersBoilerplateAndGarbledCoverFragments() {
+        val noisy = """
+            PROJECT NO.
+            80479.32
+            ISSUE DATE
+            08.28.26
+            DRAWN BY
+            Author
+            CHECKED BY
+            MO
+            A1.51
+        """.trimIndent()
+        val label = titleBlockLabel(noisy)
+        assertEquals("A1.51", label?.number)
+        assertEquals("", label?.title)
+
+        // Garbled vertical cover-page fragment with spaces must not match as a sheet number.
+        assertNull(titleBlockLabel("ERIT ECT NO.804"))
+    }
 }

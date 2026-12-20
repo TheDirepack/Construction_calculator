@@ -198,6 +198,7 @@ internal fun EditorCompactTopBar(
     status: @Composable () -> Unit,
     overflow: @Composable () -> Unit,
 ) {
+    Surface(color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -261,6 +262,7 @@ internal fun EditorCompactTopBar(
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -277,6 +279,7 @@ internal fun EditorHeader(
     onSearch: (() -> Unit)? = null,
     overflow: @Composable () -> Unit,
 ) {
+    Surface(color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = onSheets, modifier = Modifier.weight(1f)) {
             Text(
@@ -327,6 +330,7 @@ internal fun EditorHeader(
                 Icon(painterResource(R.drawable.ic_plan_settings), "Drawing settings")
             }
         }
+    }
     }
 }
 
@@ -735,7 +739,7 @@ internal fun EditorTools(
         return
     }
 
-    val buttonSize = if (vertical) 44.dp else 40.dp
+    val buttonSize = if (vertical) 44.dp else 36.dp
 
     val pinnedButtons: @Composable () -> Unit = {
         for (tool in effectivePinned) {
@@ -841,13 +845,13 @@ internal fun EditorTools(
             }
         } else {
             Row(
-                Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(1.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(1.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     pinnedButtons()
@@ -856,7 +860,7 @@ internal fun EditorTools(
                 ToolTooltipIconButton(
                     label = "Collapse toolbar",
                     iconRes = R.drawable.ic_plan_expand,
-                    buttonSize = 36.dp,
+                    buttonSize = 34.dp,
                     onClick = { onCollapsedChange(true) },
                 )
             }

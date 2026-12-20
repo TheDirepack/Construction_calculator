@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -175,7 +176,21 @@ private fun DrawingsScreen(host: ToolHost) {
     val runRoute = remember(project?.id, runTarget) {
         runTarget?.let { target -> project?.takeIf { it.id == target.projectId }?.planRouteFor(target.runId) }
     }
-    var activeDrawingId by rememberSaveable(project?.id) { mutableStateOf(runRoute?.first?.id) }
+    val views = remember(context) { context.getSharedPreferences("drawing-views", 0) }
+    var activeDrawingId by rememberSaveable(project?.id) {
+        mutableStateOf(
+            runRoute?.first?.id ?: views.getString("pendingOpenDrawingId", null)?.also {
+                views.edit().remove("pendingOpenDrawingId").apply()
+            },
+        )
+    }
+    LaunchedEffect(project?.drawings) {
+        val pendingId = views.getString("pendingOpenDrawingId", null)
+        if (pendingId != null && project?.drawings?.any { it.id == pendingId } == true) {
+            activeDrawingId = pendingId
+            views.edit().remove("pendingOpenDrawingId").apply()
+        }
+    }
     var returnTarget by rememberSaveable(project?.id, stateSaver = DetailJumpSaver) { mutableStateOf<DetailJumpTarget?>(null) }
     var pendingJumpPage by rememberSaveable(project?.id) { mutableStateOf<Int?>(null) }
     var jumpSerial by rememberSaveable(project?.id) { mutableStateOf(0) }
@@ -240,10 +255,6 @@ private fun DrawingsScreen(host: ToolHost) {
                     }
                     if (asJson && existing.any { it.id == source.id || it.name.equals(source.name, ignoreCase = true) }) {
                         pendingJsonImport = source
-                        return@launch
-                    }
-                    if (!asJson) {
-                        pendingPdfImport = source
                         return@launch
                     }
                     attachImportedDrawing(source, projectId, asJson = asJson)

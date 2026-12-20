@@ -53,6 +53,7 @@ import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolDetec
 import com.thedirepack.constructioncalc.feature.drawings.recognition.detectionCorrectionFor
 import com.thedirepack.constructioncalc.feature.drawings.recognition.SymbolDetectors
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.style.TextOverflow
 import com.thedirepack.constructioncalc.core.model.newId
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -1763,7 +1764,7 @@ internal fun DrawingEditor(
                         routePoints.isNotEmpty() || session.firstPoint != null ||
                         mode == DrawingMode.Adjust || mode == DrawingMode.Reference || mode == DrawingMode.Zone || mode == DrawingMode.Measure ||
                         hasPasteAction
-                    val contextualVisible = !fullScreen && (hasActions || mode == DrawingMode.Route || mode == DrawingMode.Area ||
+                    val contextualVisible = !fullScreen && !sheetSearchOpen && (hasActions || mode == DrawingMode.Route || mode == DrawingMode.Area ||
                         mode == DrawingMode.Eraser || (mode == DrawingMode.Symbol && symbol != null) || activeToolStyle != null)
                     // Chrome drawn over this canvas box, so the precision loupe can pick a free corner:
                     // the tool dock and page stepper below, the contextual card above them, the
@@ -1924,7 +1925,7 @@ internal fun DrawingEditor(
                         onCanvasInteraction = { canvasInteraction = it },
                         searchHits = if (sheetSearchOpen) sheetSearchHits else emptyList(),
                         activeSearchHitIndex = if (sheetSearchOpen) sheetSearchIndex else -1,
-                        showViewportHud = !fullScreen,
+                        showViewportHud = !fullScreen && !sheetSearchOpen,
                         onBlankPanTap = { fullScreen = !fullScreen },
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1968,7 +1969,8 @@ internal fun DrawingEditor(
                             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .padding(bottom = 12.dp),
+                                .zIndex(20f)
+                                .padding(bottom = 24.dp),
                         ) {
                             Row(
                                 Modifier.padding(horizontal = 4.dp),
@@ -2629,7 +2631,7 @@ internal fun DrawingEditor(
                             )
                         }
                     }
-                    if (editable && !fullScreen) {
+                    if (editable && !fullScreen && !sheetSearchOpen) {
                         EditorTools(
                             mode = mode,
                             vertical = verticalToolbar,

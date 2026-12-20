@@ -18,9 +18,11 @@ import androidx.compose.ui.platform.compositionContext
 import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.thedirepack.constructioncalc.core.data.PlanFiles
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
 import com.thedirepack.constructioncalc.core.data.ThemeMode
 import com.thedirepack.constructioncalc.core.model.AppFile
+import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.ui.theme.ConstructionCalcTheme
 import com.thedirepack.constructioncalc.core.ui.tool.LocalAppServices
 import com.thedirepack.constructioncalc.core.ui.tool.LocalTools
@@ -47,6 +49,8 @@ class MainActivity : ComponentActivity() {
      */
     private val imports = Channel<Result<AppFile>>(Channel.BUFFERED)
     private val importFlow = imports.receiveAsFlow()
+    private val pdfImports = Channel<Result<PlanDrawing>>(Channel.BUFFERED)
+    private val pdfImportFlow = pdfImports.receiveAsFlow()
 
     /** Scales every Compose animation: 1 normally, 0 when the user turns animations off. */
     private val motion = object : MotionDurationScale {
@@ -82,7 +86,7 @@ class MainActivity : ComponentActivity() {
             ConstructionCalcTheme(darkTheme = dark) {
                 CompositionLocalProvider(LocalAppServices provides services, LocalTools provides ToolRegistry.all) {
                     if (settings.setupDone) {
-                        AppShell(imports = importFlow)
+                        AppShell(imports = importFlow, pdfImports = pdfImportFlow)
                     } else {
                         QuickSetupScreen(onDone = { services.settings.setSetupDone(true) })
                     }
@@ -117,7 +121,7 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** Reads a project or backup file opened with or shared to the app; the shell asks what to do. */
+    /** Reads a project, backup, or PDF file opened with or shared to the app. */
     private fun handleIntent(intent: Intent?) {
         val uri: Uri = when (intent?.action) {
             Intent.ACTION_VIEW -> intent.data
@@ -128,8 +132,15 @@ class MainActivity : ComponentActivity() {
             }
             else -> null
         } ?: return
+        val mime = intent?.type ?: runCatching { contentResolver.getType(uri) }.getOrNull()
+        val isPdf = mime.equals("application/pdf", ignoreCase = true) ||
+            uri.lastPathSegment?.endsWith(".pdf", ignoreCase = true) == true
         lifecycleScope.launch {
-            imports.send(runCatching { withContext(Dispatchers.IO) { ProjectSharing.readAppFile(this@MainActivity, uri) } })
+            if (isPdf) {
+                pdfImports.send(runCatching { withContext(Dispatchers.IO) { PlanFiles(this@MainActivity).import(uri) } })
+            } else {
+                imports.send(runCatching { withContext(Dispatchers.IO) { ProjectSharing.readAppFile(this@MainActivity, uri) } })
+            }
         }
     }
 }

@@ -30,7 +30,11 @@ internal data class CachedPdfText(
     val nextUncachedPage: Int? = null,
 )
 
-private val sheetNumber = Regex("""[A-Z]{1,4}[- .]?\d{1,3}(?:[.-]\d{1,2})?[A-Z]?""")
+private val sheetNumber = Regex("""[A-Z]{1,3}[-.]?\d{1,3}(?:[.-]\d{1,2})?[A-Z]?""")
+private val sheetTitleBoilerplate = Regex(
+    """^(?:PROJECT\s*NO\.?|ISSUE\s*DATE|DRAWN\s*BY|CHECKED\s*BY|APPROVED\s*BY|SCALE|DATE|REV(?:ISION)?|SHEET\s*(?:NO\.?|NUMBER)|DWG\s*NO\.?|AUTHOR|CAD\s*FILE)\b.*""",
+    RegexOption.IGNORE_CASE,
+)
 private val validSha256 = Regex("^[0-9a-f]{64}$")
 
 private const val LABELS_CACHE_HEADER = "CC-SHEET-LABELS-V1"
@@ -60,7 +64,9 @@ internal fun titleBlockLabel(text: String): SheetLabel? {
     } else above.takeLast(4)
     val title = titleLines.takeWhile { !it.startsWith("SHEET NUMBER:", ignoreCase = true) }
         .filter { line ->
-            line.count(Char::isLetter) >= 3 && ':' !in line
+            val words = line.split(' ').filter { it.isNotEmpty() }
+            val hasRealWord = words.any { w -> w.count(Char::isLetter) >= 3 && !sheetTitleBoilerplate.matches(w) }
+            hasRealWord && ':' !in line && !sheetTitleBoilerplate.matches(line)
         }
         .takeLast(3).joinToString(" ")
     return SheetLabel(lines[index], title.take(120))
@@ -335,6 +341,14 @@ private fun mapCropUserPointToDisplay(
     else -> ux to (cropHeight - uy)
 }
 
+internal data class AnnotationTextBox(
+    val text: String,
+    val left: Double,
+    val top: Double,
+    val right: Double,
+    val bottom: Double,
+)
+
 internal class EmbeddedPageText(
     val page: Int,
     val text: String,
@@ -344,6 +358,7 @@ internal class EmbeddedPageText(
     val rotation: Int = 0,
     val isOcrContent: Boolean = false,
     val documentOcrComplete: Boolean = false,
+    val annotations: List<AnnotationTextBox> = emptyList(),
 )
 
 /** Reads one page's embedded text layer and per-character positions, or null if the page is out of range. */
@@ -353,9 +368,12 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
     val charPositions = ArrayList<TextPosition?>()
     var cropWidth = 0.0
     var cropHeight = 0.0
+    var cropLowerLeftX = 0.0
+    var cropLowerLeftY = 0.0
     var pageRotation = 0
     var pageIsOcr = false
     var docOcrComplete = false
+    val annotationBoxes = mutableListOf<AnnotationTextBox>()
 
     val doc = if (cacheDir != null) {
         PDDocument.load(file, PlanExports.pdfBoxMemory(cacheDir, file.length()))
@@ -365,10 +383,13 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
     doc.use { pdf ->
         if (pageIndex !in 0 until pdf.numberOfPages) return null
         docOcrComplete = isDocumentOcrComplete(pdf)
-        pageIsOcr = isPageOcrContent(pdf.getPage(pageIndex))
+        val targetPage = pdf.getPage(pageIndex)
+        pageIsOcr = isPageOcrContent(targetPage)
         val stripper = object : PDFTextStripper() {
             override fun processPage(page: PDPage) {
                 val box = page.cropBox ?: page.mediaBox ?: return
+                cropLowerLeftX = box.lowerLeftX.toDouble()
+                cropLowerLeftY = box.lowerLeftY.toDouble()
                 cropWidth = box.width.toDouble()
                 cropHeight = box.height.toDouble()
                 val rawRot = ((page.rotation % 360) + 360) % 360
@@ -431,6 +452,38 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
             endPage = pageIndex + 1
         }
         stripper.writeText(pdf, NullWriter)
+        // Collect searchable PDF annotation text (e.g. Bluebeam FreeText / Callout markups).
+        if (cropWidth > 0.0 && cropHeight > 0.0) {
+            for (annot in targetPage.annotations.orEmpty()) {
+                val content = normalizeSheetText(annot.contents.orEmpty())
+                val rect = annot.rectangle ?: continue
+                if (content.isEmpty()) continue
+                val ux1 = rect.lowerLeftX.toDouble() - cropLowerLeftX
+                val uy1 = rect.lowerLeftY.toDouble() - cropLowerLeftY
+                val ux2 = rect.upperRightX.toDouble() - cropLowerLeftX
+                val uy2 = rect.upperRightY.toDouble() - cropLowerLeftY
+                val corners = arrayOf(
+                    ux1 to uy1,
+                    ux2 to uy1,
+                    ux2 to uy2,
+                    ux1 to uy2,
+                )
+                var minX = Double.POSITIVE_INFINITY
+                var minY = Double.POSITIVE_INFINITY
+                var maxX = Double.NEGATIVE_INFINITY
+                var maxY = Double.NEGATIVE_INFINITY
+                for ((cx, cy) in corners) {
+                    val (dx, dy) = mapCropUserPointToDisplay(cx, cy, cropWidth, cropHeight, pageRotation)
+                    if (dx < minX) minX = dx
+                    if (dy < minY) minY = dy
+                    if (dx > maxX) maxX = dx
+                    if (dy > maxY) maxY = dy
+                }
+                if (minX.isFinite() && maxX > minX && maxY > minY) {
+                    annotationBoxes += AnnotationTextBox(content, minX, minY, maxX, maxY)
+                }
+            }
+        }
     }
 
     if (cropWidth <= 0.0 || cropHeight <= 0.0 || rawChars.isEmpty()) {
@@ -443,6 +496,7 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
             rotation = pageRotation,
             isOcrContent = pageIsOcr,
             documentOcrComplete = docOcrComplete,
+            annotations = annotationBoxes,
         )
     }
 
@@ -472,12 +526,13 @@ internal fun readEmbeddedPageText(file: File, pageIndex: Int, cacheDir: File? = 
         rotation = pageRotation,
         isOcrContent = pageIsOcr,
         documentOcrComplete = docOcrComplete,
+        annotations = annotationBoxes,
     )
 }
 
 internal fun findEmbeddedTextHits(embedded: EmbeddedPageText, normQuery: String): List<PdfTextHit> {
+    if (normQuery.isEmpty()) return emptyList()
     val normText = embedded.text
-    if (normQuery.isEmpty() || normText.length < normQuery.length) return emptyList()
     val normPositions = embedded.positions
     val hits = mutableListOf<PdfTextHit>()
     var searchFrom = 0
@@ -529,6 +584,19 @@ internal fun findEmbeddedTextHits(embedded: EmbeddedPageText, normQuery: String)
             }
         }
         searchFrom = end
+    }
+    // Also match PDF annotation text (e.g. Bluebeam FreeText / Callout circuit tags).
+    for (annot in embedded.annotations) {
+        if (annot.text.contains(normQuery, ignoreCase = true)) {
+            hits += PdfTextHit(
+                page = embedded.page,
+                left = annot.left,
+                top = annot.top,
+                right = annot.right,
+                bottom = annot.bottom,
+                text = annot.text,
+            )
+        }
     }
     return hits
 }
