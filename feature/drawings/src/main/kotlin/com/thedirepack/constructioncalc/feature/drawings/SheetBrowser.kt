@@ -105,6 +105,7 @@ internal fun SheetBrowser(
     var textPages by remember(file, query, includePdfText) { mutableStateOf<Set<Int>>(emptySet()) }
     var ocrRequested by rememberSaveable { mutableStateOf(false) }
     var ocrMatches by remember(file, query) { mutableStateOf<Set<Int>>(emptySet()) }
+    var ocrLabels by remember(file) { mutableStateOf<Map<Int, SheetLabel>>(emptyMap()) }
     var ocrScanning by remember(file, query, includePdfText) { mutableStateOf(false) }
     var ocrProgress by remember(file, query, includePdfText) { mutableStateOf(0 to 0) }
     var ocrStatus by remember(file, query, includePdfText) { mutableStateOf<String?>(null) }
@@ -162,6 +163,9 @@ internal fun SheetBrowser(
                         )
                     }
                     scanned++
+                    extractOcrTitleBlockLabel(page)?.let { inferred ->
+                        if (index !in ocrLabels) ocrLabels = ocrLabels + (index to inferred)
+                    }
                     if (findOcrTextHits(page, query).isNotEmpty()) {
                         found.add(index)
                         ocrMatches = found.toSet()
@@ -185,7 +189,7 @@ internal fun SheetBrowser(
             else -> null
         }
     }
-    val sheetLabels = remember(labels, customLabels) { labels + customLabels }
+    val sheetLabels = remember(ocrLabels, labels, customLabels) { ocrLabels + labels + customLabels }
     val disciplines = remember(sheetLabels) { sheetLabels.mapValues { sheetDiscipline(it.value) } }
     val pages = remember(count, scope, visits, disciplines, discipline, query, sheetLabels, textMatches, ocrMatches) {
         visits.pages(count, scope).filter { index ->
