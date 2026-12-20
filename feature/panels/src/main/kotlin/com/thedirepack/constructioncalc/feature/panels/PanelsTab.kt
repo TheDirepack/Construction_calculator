@@ -1,5 +1,8 @@
 package com.thedirepack.constructioncalc.feature.panels
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -76,6 +79,7 @@ import com.thedirepack.constructioncalc.feature.panels.domain.suggestedPanelName
 
 private sealed interface PanelPrompt {
     data object Add : PanelPrompt
+    data class ScanPhoto(val uri: Uri) : PanelPrompt
     data class Rename(val panel: Panel) : PanelPrompt
     data class SaveTemplate(val panel: Panel) : PanelPrompt
     data class Delete(val panel: Panel) : PanelPrompt
@@ -85,6 +89,9 @@ private sealed interface PanelPrompt {
 @Composable
 internal fun PanelsTab(ctx: PanelsContext, export: ExportActions, onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
     var prompt by remember { mutableStateOf<PanelPrompt?>(null) }
+    val pickPanelPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) prompt = PanelPrompt.ScanPhoto(uri)
+    }
     val services = LocalAppServices.current
     val templateStore = remember(services) { services.settings.module(PanelsTool.ID) }
     val customTemplates = rememberCustomPanelTemplates()
@@ -118,7 +125,12 @@ internal fun PanelsTab(ctx: PanelsContext, export: ExportActions, onOpen: (Strin
             }
         }
         if (!ctx.readOnly) {
-            item(key = "add") { Button(onClick = { prompt = PanelPrompt.Add }) { Text("Add panel") } }
+            item(key = "add") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { prompt = PanelPrompt.Add }) { Text("Add panel") }
+                    OutlinedButton(onClick = { pickPanelPhoto.launch("image/*") }) { Text("Scan photo") }
+                }
+            }
         }
         if (ctx.project.panels.isEmpty()) {
             item(key = "empty") {
@@ -187,6 +199,16 @@ internal fun PanelsTab(ctx: PanelsContext, export: ExportActions, onOpen: (Strin
                 onOpen(panel.id)
             },
             onDismiss = { prompt = null },
+        )
+        is PanelPrompt.ScanPhoto -> PanelOcrImportDialog(
+            imageUri = p.uri,
+            defaultPanelName = ctx.project.suggestedPanelName(),
+            onDismiss = { prompt = null },
+            onConfirmNewPanel = { panel ->
+                ctx.edit { project, now -> project.addPanel(panel, now) }
+                prompt = null
+                onOpen(panel.id)
+            },
         )
         is PanelPrompt.Rename -> TextInputDialog("Rename panel", p.panel.name, "Rename", { name ->
             ctx.edit { project, now -> project.updatePanel(p.panel.id, now) { it.copy(name = name) } }

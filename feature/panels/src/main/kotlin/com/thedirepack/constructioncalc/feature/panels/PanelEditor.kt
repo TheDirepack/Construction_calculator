@@ -1,5 +1,8 @@
 package com.thedirepack.constructioncalc.feature.panels
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -59,6 +62,10 @@ private data class SheetTarget(val circuit: Circuit, val isNew: Boolean)
 internal fun PanelEditor(ctx: PanelsContext, panel: Panel, modifier: Modifier = Modifier) {
     var section by rememberSaveable { mutableStateOf(EditorSection.SCHEDULE) }
     var sheet by remember { mutableStateOf<SheetTarget?>(null) }
+    var scanPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    val pickPanelPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) scanPhotoUri = uri
+    }
     val pd = ctx.design.panels.firstOrNull { it.panel.id == panel.id }
 
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -74,13 +81,26 @@ internal fun PanelEditor(ctx: PanelsContext, panel: Panel, modifier: Modifier = 
             EditorSection.SCHEDULE -> ScheduleSection(ctx, panel, pd, onAddAt = { slot ->
                 val c = newCircuit(panel, 1, slot)
                 if (c == null) ctx.host.showMessage("${panel.name} has no free positions") else sheet = SheetTarget(c, true)
-            }, onOpen = { sheet = SheetTarget(it, false) })
+            }, onOpen = { sheet = SheetTarget(it, false) }, onScanPhoto = { pickPanelPhoto.launch("image/*") })
             EditorSection.SETTINGS -> PanelSettings(ctx, panel)
         }
     }
 
     sheet?.let { target ->
         CircuitSheet(ctx, panel.id, target.circuit, target.isNew, onDismiss = { sheet = null })
+    }
+    scanPhotoUri?.let { uri ->
+        PanelOcrImportDialog(
+            imageUri = uri,
+            defaultPanelName = panel.name,
+            existingPanel = panel,
+            onDismiss = { scanPhotoUri = null },
+            onConfirmMerge = { merged ->
+                ctx.edit { project, now -> project.updatePanel(panel.id, now) { merged } }
+                scanPhotoUri = null
+                ctx.host.showMessage("Imported scanned circuits into ${panel.name}.")
+            },
+        )
     }
 }
 
@@ -92,17 +112,23 @@ private fun ScheduleSection(
     pd: PanelDesign?,
     onAddAt: (Int) -> Unit,
     onOpen: (Circuit) -> Unit,
+    onScanPhoto: () -> Unit,
 ) {
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
     val activeFilter = filter?.takeIf { id -> ctx.project.groups.any { it.id == id } }
 
     if (!ctx.readOnly) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Button(onClick = { onAddAt(-1) }) { Text("Add circuit") }
+            OutlinedButton(onClick = onScanPhoto) { Text("Scan photo") }
             Text(
                 "Tap a position to add or edit.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.align(Alignment.CenterVertically),
             )
         }
     }
