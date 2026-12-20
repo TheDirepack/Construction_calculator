@@ -888,9 +888,7 @@ internal fun EditorOptions(
     onExportSheet: () -> Unit,
     onExportPdf: () -> Unit,
     onExportJson: () -> Unit,
-    /** Bluebeam-compatible export with embedded markups (count groups, dimensions, replies). */
-    onExportBluebeam: () -> Unit,
-    /** Import Bluebeam markups embedded in this drawing's source PDF. Shown only when editable. */
+    /** Import ISO 32000-1 markups embedded in this drawing's source PDF. Shown only when editable. */
     onImportMarkups: ( () -> Unit )? = null,
     onRecognize: (() -> Unit)? = null,
     pendingSymbols: Int = 0,
@@ -972,8 +970,7 @@ internal fun EditorOptions(
             }
             HorizontalDivider()
             MenuItem("Export or share this sheet…", close, CoreR.drawable.ic_share, action = onExportSheet)
-            MenuItem("Export whole PDF (searchable)", close, R.drawable.ic_plan_export, action = onExportPdf)
-            MenuItem("Export Bluebeam PDF", close, R.drawable.ic_plan_export, action = onExportBluebeam)
+            MenuItem("Export annotated PDF", close, R.drawable.ic_plan_export, action = onExportPdf)
             MenuItem("Export drawing JSON", close, R.drawable.ic_plan_export, action = onExportJson)
         }
     }

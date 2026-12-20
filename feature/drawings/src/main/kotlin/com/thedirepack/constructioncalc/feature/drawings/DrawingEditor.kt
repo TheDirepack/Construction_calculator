@@ -953,6 +953,14 @@ internal fun DrawingEditor(
     }
 
     val routeLabel = project::drawingRunName
+    LaunchedEffect(drawing, settings) {
+        kotlinx.coroutines.delay(600L)
+        withContext(Dispatchers.IO) {
+            runCatching {
+                files.syncAnnotatedPdf(drawing, { settings.format(it) }, routeLabel)
+            }
+        }
+    }
     fun finalizeStagedSave(file: File?, uri: Uri?, successMessage: String, errorFallback: String) {
         if (file == null) return
         busy = true
@@ -1023,101 +1031,19 @@ internal fun DrawingEditor(
         }
     }
 
-    fun prepareBluebeamExport(pageIndex: Int? = null, fileName: String = "$baseName Bluebeam.pdf") {
-        if (pendingPdf != null || busy) return
-        busy = true
-        val exportFile = File(context.cacheDir, "plan-export-${UUID.randomUUID()}.pdf")
-        scope.launch {
-            try {
-                PdfWork.render {
-                    exportFile.outputStream().use { stream ->
-                        PlanExports.writeBluebeamPdf(
-                            source = file,
-                            drawing = drawing,
-                            out = stream,
-                            formatLength = { settings.format(it) },
-                            cacheDir = context.cacheDir,
-                            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
-                            pageIndex = pageIndex,
-                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
-                        )
-                        stream.flush()
-                        runCatching { stream.fd.sync() }
-                    }
-                }
-                pendingPdf = exportFile.name
-                pendingPdfMessage = if (pageIndex != null) "Bluebeam sheet PDF saved." else "Bluebeam PDF saved."
-                pdf.launch(fileName)
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable + Dispatchers.IO) { exportFile.delete() }
-                throw cancelled
-            } catch (_: OutOfMemoryError) {
-                pendingPdf = null
-                withContext(NonCancellable + Dispatchers.IO) { exportFile.delete() }
-                trimDrawingsMemory(aggressive = true)
-                host.showMessage("Not enough memory to export the drawing.")
-            } catch (error: Exception) {
-                pendingPdf = null
-                withContext(NonCancellable + Dispatchers.IO) { exportFile.delete() }
-                host.showMessage(error.message ?: "Could not export the drawing.")
-            } finally {
-                busy = false
-            }
-        }
-    }
-
-    fun shareBluebeamSheet(pageIndex: Int, sheetSource: PlanSheetSource, fileName: String) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            try {
-                val chooser = PdfWork.render {
-                    ProjectSharing.shareFileIntent(
-                        context,
-                        fileName,
-                        "application/pdf",
-                        sheetSource.label,
-                        drawing.name,
-                    ) { stream ->
-                        PlanExports.writeBluebeamPdf(
-                            source = file,
-                            drawing = drawing,
-                            out = stream,
-                            formatLength = { settings.format(it) },
-                            cacheDir = context.cacheDir,
-                            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
-                            pageIndex = pageIndex,
-                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
-                        )
-                    }
-                }
-                context.startActivity(chooser)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: OutOfMemoryError) {
-                trimDrawingsMemory(aggressive = true)
-                host.showMessage("Not enough memory to share this sheet.")
-            } catch (error: Exception) {
-                host.showMessage(error.message ?: "Could not export this sheet.")
-            } finally {
-                busy = false
-            }
-        }
-    }
-
     /**
-     * Reads Bluebeam/ISO-32000 annotations embedded in this drawing's source PDF and merges them
-     * into the drawing as marks. Runs off the main thread; a single undo removes everything that
-     * was imported.
+     * Reads ISO 32000-1 annotations (Construction Calc or Bluebeam) embedded in this drawing's
+     * source PDF and merges them into the drawing as marks. Runs off the main thread; a single
+     * undo removes everything that was imported.
      */
-    fun importBluebeamMarkups() {
+    fun importEmbeddedMarkups() {
         if (busy) return
         busy = true
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) { BluebeamPdfReader.read(file) }
                 if (result.marks.isEmpty()) {
-                    host.showMessage("No Bluebeam markups were found in this PDF.")
+                    host.showMessage("No embedded markups were found in this PDF.")
                     return@launch
                 }
                 if (result.photos.isNotEmpty()) {
@@ -1147,11 +1073,11 @@ internal fun DrawingEditor(
                 val summary = counts.joinToString(", ")
                 val warningSuffix = if (result.warnings.isEmpty()) "" else " (${result.warnings.size} warning(s) logged)"
                 host.showMessage("Imported ${result.marks.size} markups ($summary)$warningSuffix.")
-                result.warnings.take(5).forEach { android.util.Log.w("BluebeamImport", it) }
+                result.warnings.take(5).forEach { android.util.Log.w("MarkupImport", it) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                host.showMessage(error.message ?: "Could not read the Bluebeam markups in this PDF.")
+                host.showMessage(error.message ?: "Could not read the markups in this PDF.")
             } finally {
                 busy = false
             }
@@ -1409,8 +1335,7 @@ internal fun DrawingEditor(
                 onExportSheet = { sheetExportOpen = true },
                 onExportPdf = ::preparePdfExport,
                 onExportJson = { json.launch("$baseName.drawing.json") },
-                onExportBluebeam = { prepareBluebeamExport() },
-                onImportMarkups = if (editable) ({ importBluebeamMarkups() }) else null,
+                onImportMarkups = if (editable) ({ importEmbeddedMarkups() }) else null,
                 onRecognize = if (editable) ({ recognizeOpen = true }) else null,
                 pendingSymbols = pagePending,
                 onReview = { reviewOpen = true },
@@ -1572,9 +1497,6 @@ internal fun DrawingEditor(
         }
         if (sheetExportOpen) {
             val crop = remember { cropProvider?.invoke() }
-            val bluebeamSheetFileName = remember(source) {
-                SheetExportRequest(source, null).fileName.removeSuffix("annotated.pdf") + "Bluebeam.pdf"
-            }
             fun request(region: PlanExportCrop?, mode: PlanSheetExportMode, share: Boolean) {
                 sheetExportOpen = false
                 val req = SheetExportRequest(source, region, mode)
@@ -1589,7 +1511,7 @@ internal fun DrawingEditor(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            "Searchable vector PDF (text & crisp lines)",
+                            "Annotated PDF (editable vector & markups)",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
@@ -1607,25 +1529,6 @@ internal fun DrawingEditor(
                             TextButton(onClick = { request(crop, PlanSheetExportMode.VECTOR, true) }) {
                                 Text("Share current crop PDF")
                             }
-                        }
-                        HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                        Text(
-                            "Bluebeam PDF (editable Revu markups)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(bottom = 2.dp),
-                        )
-                        TextButton(onClick = {
-                            sheetExportOpen = false
-                            prepareBluebeamExport(pageIndex = page, fileName = bluebeamSheetFileName)
-                        }) {
-                            Text("Save Bluebeam sheet PDF")
-                        }
-                        TextButton(onClick = {
-                            sheetExportOpen = false
-                            shareBluebeamSheet(pageIndex = page, sheetSource = source, fileName = bluebeamSheetFileName)
-                        }) {
-                            Text("Share Bluebeam sheet PDF")
                         }
                         HorizontalDivider(Modifier.padding(vertical = 6.dp))
                         Text(
@@ -1653,7 +1556,7 @@ internal fun DrawingEditor(
                             sheetExportOpen = false
                             preparePdfExport()
                         }) {
-                            Text("Export whole document (searchable PDF)")
+                            Text("Export whole document (annotated PDF)")
                         }
                     }
                 },

@@ -77,10 +77,13 @@ object StorageMaintenance {
                 synchronized(protectLock) {
                     val drawings = currentProjects.flatMap { it.drawings }
                     val pdfHashes = drawings.mapTo(importedPdfs.toMutableSet()) { it.sha256 }
+                    val drawingIds = drawings.mapTo(mutableSetOf()) { it.id }
                     val photoHashes = drawings.flatMapTo(importedPhotos.toMutableSet()) { it.referencedPhotoHashes() }
                     pdfHashes.addAll(protectedPdfs.keys)
                     photoHashes.addAll(protectedPhotos.keys)
-                    PlanFiles(app).garbageCollect(pdfHashes) to PlanPhotos(app).garbageCollect(photoHashes)
+                    val planFiles = PlanFiles(app)
+                    planFiles.garbageCollectAnnotated(drawingIds)
+                    planFiles.garbageCollect(pdfHashes) to PlanPhotos(app).garbageCollect(photoHashes)
                 }
             }
         }
@@ -93,6 +96,7 @@ object StorageMaintenance {
 
     internal fun cleanupStaleTemps(filesDir: File, cacheDir: File?, processStartMs: Long = System.currentTimeMillis()) {
         PlanFiles.cleanupOrphanedTemps(File(filesDir, "plan-pdfs"), olderThanMs = processStartMs)
+        PlanFiles.cleanupOrphanedTemps(File(filesDir, "plan-annotated"), olderThanMs = processStartMs)
         PlanPhotos.cleanupOrphanedTemps(File(filesDir, "plan-photos"), olderThanMs = processStartMs)
         PlanSymbols.cleanupOrphanedTemps(File(filesDir, "plan-symbols"), olderThanMs = processStartMs)
 

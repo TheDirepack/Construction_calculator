@@ -5,8 +5,10 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import com.thedirepack.constructioncalc.core.measure.Quantity
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -21,10 +23,42 @@ import java.security.MessageDigest
 
 class PlanFiles(private val context: Context) {
     private val directory = File(context.filesDir, "plan-pdfs")
+    private val annotatedDirectory = File(context.filesDir, "plan-annotated")
 
     fun file(sha256: String): File {
         require(isValidHash(sha256))
         return File(directory, "$sha256.pdf")
+    }
+
+    /**
+     * Internal working copy of a drawing with Construction Calc's ISO 32000-1 annotations
+     * injected directly into the PDF (per `docs/research/bluebeam-pdf-annotations.md`).
+     * The original PDF at [file] stays immutable so its SHA-256 never changes.
+     */
+    fun annotatedFile(drawingId: String): File = annotatedFile(annotatedDirectory, drawingId)
+
+    /**
+     * Atomically writes [drawing]'s ISO 32000-1 injected PDF into [annotatedDirectory].
+     * Safe to call after any drawing edit; a failure leaves any prior annotated copy intact.
+     */
+    fun syncAnnotatedPdf(
+        drawing: PlanDrawing,
+        formatLength: (Quantity) -> String,
+        routeLabel: (String) -> String = { "Run" },
+        createdAtEpochMs: Long = System.currentTimeMillis(),
+    ): File {
+        val photos = PlanPhotos(context.applicationContext)
+        return syncAnnotatedPdf(
+            source = file(drawing.sha256),
+            annotatedDir = annotatedDirectory,
+            cacheDir = context.cacheDir,
+            drawing = drawing,
+            formatLength = formatLength,
+            routeLabel = routeLabel,
+            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
+            loadPhoto = { sha -> runCatching { photos.file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
+            createdAtEpochMs = createdAtEpochMs,
+        )
     }
 
     /**
@@ -33,8 +67,12 @@ class PlanFiles(private val context: Context) {
      */
     fun garbageCollect(referencedHashes: Set<String>): Int = garbageCollect(directory, referencedHashes)
 
+    /** Deletes internal annotated PDFs whose drawing id is no longer in [referencedDrawingIds]. */
+    fun garbageCollectAnnotated(referencedDrawingIds: Set<String>): Int =
+        garbageCollectAnnotated(annotatedDirectory, referencedDrawingIds)
+
     internal fun cleanupOrphanedTemps(olderThanMs: Long = Long.MAX_VALUE): Int =
-        cleanupOrphanedTemps(directory, olderThanMs)
+        cleanupOrphanedTemps(directory, olderThanMs) + cleanupOrphanedTemps(annotatedDirectory, olderThanMs)
 
     /**
      * Copies a picked PDF into app storage (so no persistable URI permission is needed and the plan
@@ -195,6 +233,74 @@ class PlanFiles(private val context: Context) {
             var deleted = 0
             directory.listFiles { f -> f.isFile && f.name.endsWith(".tmp") }.orEmpty().forEach { entry ->
                 if (entry.lastModified() < olderThanMs && entry.delete()) deleted++
+            }
+            if (deleted > 0) AtomicFiles.syncDirectory(directory)
+            return deleted
+        }
+
+        internal fun isValidDrawingId(value: String): Boolean =
+            value.isNotEmpty() && value.length <= 128 && value.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+
+        internal fun annotatedFile(directory: File, drawingId: String): File {
+            require(isValidDrawingId(drawingId)) { "Invalid drawing id." }
+            return File(directory, "$drawingId.pdf")
+        }
+
+        internal fun syncAnnotatedPdf(
+            source: File,
+            annotatedDir: File,
+            cacheDir: File,
+            drawing: PlanDrawing,
+            formatLength: (Quantity) -> String,
+            routeLabel: (String) -> String = { "Run" },
+            initPdfBox: () -> Unit = {},
+            loadPhoto: ((String) -> ByteArray?)? = null,
+            createdAtEpochMs: Long = System.currentTimeMillis(),
+        ): File {
+            if (!annotatedDir.isDirectory && !annotatedDir.mkdirs() && !annotatedDir.isDirectory) {
+                throw IOException("Couldn't create annotated drawing storage.")
+            }
+            val destination = annotatedFile(annotatedDir, drawing.id)
+            val temp = File.createTempFile("annotated-", ".tmp", annotatedDir)
+            try {
+                temp.outputStream().use { out ->
+                    // PDDocument.save closes the stream it receives; keep the underlying FileOutputStream open so fd.sync() runs before rename.
+                    val nonClosing = object : OutputStream() {
+                        override fun write(b: Int) = out.write(b)
+                        override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+                        override fun flush() = out.flush()
+                        override fun close() = out.flush()
+                    }
+                    PlanExports.writePdf(
+                        source = source,
+                        cacheDir = cacheDir,
+                        drawing = drawing,
+                        out = nonClosing,
+                        format = formatLength,
+                        routeLabel = routeLabel,
+                        initPdfBox = initPdfBox,
+                        loadPhoto = loadPhoto,
+                        createdAtEpochMs = createdAtEpochMs,
+                    )
+                    out.flush()
+                    out.fd.sync()
+                }
+                AtomicFiles.moveIntoPlace(temp, destination)
+                return destination
+            } catch (error: Throwable) {
+                temp.delete()
+                throw error
+            }
+        }
+
+        internal fun garbageCollectAnnotated(directory: File, referencedDrawingIds: Set<String>): Int {
+            if (!directory.isDirectory) return 0
+            var deleted = 0
+            directory.listFiles().orEmpty().forEach { entry ->
+                if (!entry.isFile || !entry.name.endsWith(".pdf")) return@forEach
+                val id = entry.name.removeSuffix(".pdf")
+                if (!isValidDrawingId(id)) return@forEach
+                if (id !in referencedDrawingIds && entry.delete()) deleted++
             }
             if (deleted > 0) AtomicFiles.syncDirectory(directory)
             return deleted

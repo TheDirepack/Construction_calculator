@@ -9,15 +9,15 @@ tests listed at the end. [ProjectSharing](../../core/data/src/main/kotlin/com/th
 | What is written | Format | Extension | MIME | Writer | Read back by |
 |---|---|---|---|---|---|
 | Original drawing PDFs | PDF (stored verbatim) | `<sha256>.pdf` | internal store | `PlanFiles.stage/commit` | `PdfRenderer`, PDFBox |
+| Saved annotated PDFs | PDF, ISO 32000-1 injected annotations | `plan-annotated/<id>.pdf` | internal store | `PlanFiles.syncAnnotatedPdf` | Construction Calc, Bluebeam Revu, any reader |
 | Field photos | JPEG (normal) or PNG (extracted stamps) | `<sha256>.jpg` | internal store | `PlanPhotos` | `BitmapFactory` |
 | One project, no drawings | pretty JSON envelope | `Name.project.json` | `application/json` | `ProjectCodec.encode` | `ProjectCodec.decode` |
 | One project with drawings | ZIP: document + PDFs + photos + manifest | `Name.project.zip` | `application/zip` | `ProjectArchive.write` | `ProjectArchive.read` |
 | Full backup | same ZIP layout, `backup.json` first | `Label 2026-12-19.backup.zip` | `application/zip` | `BackupArchive.write` | `BackupArchive.read` |
 | Settings-only backup | pretty JSON envelope | `….backup.json` | `application/json` | `AppFileCodec` | `AppFileCodec.decode` |
 | Drawing JSON (markups) | JSON, `construction-calc/drawing` v1 | `Name.drawing.json` | `application/json` | `PlanExports.writeJson` | `PlanFiles.importDrawingJson` |
-| Annotated PDF (whole document) | PDF, source pages + vector overlay | `Name annotated.pdf` | `application/pdf` | `PlanExports.writePdf` | any PDF reader |
-| Bluebeam markup PDF | PDF, ISO 32000 annotations | `Name Bluebeam.pdf` | `application/pdf` | `PlanExports.writeBluebeamPdf` | Bluebeam Revu, any reader |
-| One sheet, vector | PDF, imported page + overlay | `Sheet - Rev N - annotated.pdf` | `application/pdf` | `PlanExports.writeSheetPdf(VECTOR)` | any PDF reader |
+| Annotated PDF (whole document) | PDF, ISO 32000-1 injected annotations | `Name annotated.pdf` | `application/pdf` | `PlanExports.writePdf` | Construction Calc, Bluebeam Revu, any reader |
+| One sheet, vector | PDF, imported page + ISO 32000-1 annotations | `Sheet - Rev N - annotated.pdf` | `application/pdf` | `PlanExports.writeSheetPdf(VECTOR)` | Construction Calc, Bluebeam Revu, any reader |
 | One sheet, raster snapshot | PDF, rendered bitmap page | `Sheet - Rev N - snapshot.pdf` | `application/pdf` | `PlanExports.writeSheetPdf(RASTER)` | any PDF reader |
 | Revision diff | PDF, grayscale base + blue overlay | `Sheet-rev-diff.pdf` | `application/pdf` | `PlanExports.writeRevisionOverlayPdf` | any PDF reader |
 | Panel schedule | PDF (Skia `PdfDocument`, Letter) | `Project panel schedule.pdf` | `application/pdf` | `PanelPdf.write` | any PDF reader |
@@ -74,43 +74,25 @@ format/version envelope, size-capped at 20 MB, encoded fully in memory before an
 a failure cannot truncate the destination. Import requires the matching original PDF and validates
 every page reference (marks, detail links, zones, calibration, revisions, alignments) against it.
 
-### Annotated PDF export (whole document)
+### Annotated PDF export & internal annotated PDFs (ISO 32000-1 injected data)
 
-With no markups the source is copied verbatim, byte for byte. With markups, an overlay PDF (rendered
-markups as vector pages via `PdfDocument`) is merged under the source pages as form XObjects with
-[PDFBox](https://pdfbox.apache.org/), then saved. The source is never modified and is re-validated
-first. See "Reproducibility" for the `/ID` stamping.
+All vector PDF exports — whole-document (`PlanExports.writePdf`), single-sheet (`PlanExports.writeSheetPdf(VECTOR)`), and internal saved annotated PDFs (`plan-annotated/<drawingId>.pdf` via `PlanFiles.syncAnnotatedPdf`) — use the same **ISO 32000-1 embedded annotation format** specified in [bluebeam-pdf-annotations.md](bluebeam-pdf-annotations.md):
+
+- Markups, count groups (`/PolygonCount` + `/GroupNesting` + `/IRT` + `/RT /Group`), calibrated measurements and routes (`/LineDimension`, `/PolyLineDimension`, `/PolygonDimension` with `/Measure /RL`), callouts (`/FreeTextCallout`), clouds (`/PolygonCloud`), photo stamps (`/SquareImage` with original JPEG/PNG bytes), ink/highlights, detail links (`/Link` + catalog `/Names /Dests`), review states (hidden `/Text` replies with `/F 30`, `/StateModel`, `/State`), and calibrated scale zones (page `/VP` viewports) are injected directly into the PDF's `/Annots` and `/VP` structures.
+- Every annotation carries an `/AP /N` vector appearance stream (base-14 Helvetica-Bold, no font embedding needed) so it renders identically in Android `PdfRenderer`, Preview, Chrome, Acrobat, and Bluebeam Revu, while remaining live and editable in Construction Calc and Bluebeam Revu.
+- All emitted metadata is branded for Construction Calc (`/T (Construction Calc)`, `xfa:APIVersion="ConstructionCalc:1.0"` in `/RC`, `/R (Construction Calc calibration)`), while keeping the exact ISO 32000-1 / Bluebeam-compatible dictionary keys.
+- When a drawing has no markups, measurements, routes, paths, or zones, `PlanExports.writePdf` copies the source PDF verbatim byte for byte. The immutable original PDF at `plan-pdfs/<sha256>.pdf` is never modified; `plan-annotated/<drawingId>.pdf` is atomically updated alongside `projects/<id>.json` and garbage-collected by `StorageMaintenance`.
 
 ### Single-sheet export (vector and raster)
 
-Vector mode imports the single source page into a fresh document, optionally crops it by mapping the
-display-space crop through the page rotation ([cropBoxInUserSpace](../../core/data/src/main/kotlin/com/thedirepack/constructioncalc/core/data/PlanExports.kt#L1122)), stamps a
-sheet/revision badge in Helvetica-Bold (raw Type 1 dictionary, no embedding needed), and saves.
-Raster mode renders the page with `PdfRenderer` (2048 px, falling back to 1024 px on memory
-pressure), draws the markups on the bitmap, and wraps it in a `PdfDocument` with a text header. Both
-validate the page index and dimensions before writing; crop bounds are clamped and re-checked. The
-mode and crop also drive the suggested file name (`-annotated` / `-crop` / `-snapshot` /
-`-crop-snapshot`).
+Vector mode injects the sheet's ISO 32000-1 annotations onto the source page, imports that single page into a fresh document, optionally crops it by mapping the display-space crop through the page rotation ([cropBoxInUserSpace](../../core/data/src/main/kotlin/com/thedirepack/constructioncalc/core/data/PlanExports.kt#L1122)), stamps a sheet/revision badge in Helvetica-Bold (raw Type 1 dictionary, no embedding needed), and saves.
+Raster mode renders the page with `PdfRenderer` (2048 px, falling back to 1024 px on memory pressure), draws the markups on the bitmap, and wraps it in a `PdfDocument` with a text header. Both validate the page index and dimensions before writing; crop bounds are clamped and re-checked. The mode and crop also drive the suggested file name (`-annotated` / `-crop` / `-snapshot` / `-crop-snapshot`).
 
 ### Revision diff PDF
 
 Renders the base page in grayscale and the overlay page tinted blue ([blueTintColorMatrixValues](../../core/data/src/main/kotlin/com/thedirepack/constructioncalc/core/data/PlanExports.kt#L821)),
 composited with `DARKEN` so white stays neutral, with the alignment (offset/scale/rotation) applied
 per [revisionOverlayTransformValues](../../core/data/src/main/kotlin/com/thedirepack/constructioncalc/core/data/PlanExports.kt#L795). An optional header band labels the comparison.
-
-### Bluebeam ISO 32000 export
-
-[BluebeamPdfWriter](../../core/data/src/main/kotlin/com/thedirepack/constructioncalc/core/data/BluebeamPdfAnnotations.kt) writes real annotation dictionaries —
-`/PolygonCount` count groups with checkmark pins and `/RT /Group` children, `/LineDimension`,
-`/PolyLineDimension`, `/PolygonDimension` with `/Measure /RL` calibrated scales, `/FreeTextCallout`,
-`/PolygonCloud`, `/SquareImage` photo stamps with the original JPEG/PNG bytes, `/Ink`, `/Link` with
-named destinations, and hidden `/Text` state replies carrying review status. Every annotation gets a
-`/AP /N` appearance stream so it renders in viewers that ignore the annotation model, using the
-base-14 Helvetica-Bold (no embedding: universally available, and Revu substitutes identically).
-Page rotation and crop-box offsets are handled by `PageGeometry`, and calibrated scale zones become
-page `/VP` viewports. The reader side (`BluebeamPdfReader`) round-trips all of it back into marks,
-including embedded photos. The export date is metadata Revu displays, so it records the real export
-instant; see "Reproducibility".
 
 ### Reports (panel schedules, pull report)
 

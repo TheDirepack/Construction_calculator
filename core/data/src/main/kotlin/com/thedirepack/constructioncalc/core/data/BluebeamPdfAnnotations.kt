@@ -8,10 +8,12 @@ import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
+import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPath
 import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReviewState
+import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
 import com.thedirepack.constructioncalc.core.model.PlanSymbolSource
 import com.thedirepack.constructioncalc.core.model.measurePath
@@ -1852,6 +1854,7 @@ internal object BluebeamPdfWriter {
         document: PDDocument,
         drawing: PlanDrawing,
         formatLength: (Quantity) -> String,
+        routeLabel: (String) -> String = { "Run" },
         pageIndex: Int? = null,
         loadPhoto: ((String) -> ByteArray?)? = null,
         createdAtEpochMs: Long = System.currentTimeMillis(),
@@ -1865,6 +1868,8 @@ internal object BluebeamPdfWriter {
         } else {
             val referenced = (
                 drawing.marks.map { it.page } +
+                    drawing.measurements.map { it.page } +
+                    drawing.routes.map { it.page } +
                     drawing.paths.map { it.page } +
                     drawing.zones.map { it.page }
                 ).distinct().sorted()
@@ -1885,6 +1890,8 @@ internal object BluebeamPdfWriter {
         val detailDestinations = mutableListOf<Pair<String, COSArray>>()
 
         val marksByPage = drawing.marks.groupBy { it.page }
+        val measurementsByPage = drawing.measurements.groupBy { it.page }
+        val routesByPage = drawing.routes.groupBy { it.page }
         val pathsByPage = drawing.paths.groupBy { it.page }
 
         for (p in pagesToProcess) {
@@ -1926,6 +1933,14 @@ internal object BluebeamPdfWriter {
 
             for (savedPath in pathsByPage[p].orEmpty()) {
                 writePath(document, drawing, geo, p, savedPath, now, ::newName, annots, formatLength)
+            }
+
+            for (measurement in measurementsByPage[p].orEmpty()) {
+                writeMeasurement(document, drawing, geo, p, measurement, now, ::newName, annots, formatLength)
+            }
+
+            for (route in routesByPage[p].orEmpty()) {
+                writeRoute(document, drawing, geo, p, route, now, ::newName, annots, formatLength, routeLabel)
             }
 
             for ((target, status) in replyTargets) {
@@ -2253,11 +2268,16 @@ internal object BluebeamPdfWriter {
         }
     }
 
+    /**
+     * XFA XHTML rich text string (`/RC`, ISO 32000-1 §12.7.3.4; see
+     * `docs/research/bluebeam-pdf-annotations.md` §3.1/§3.4) branded for Construction Calc while
+     * preserving full Bluebeam Revu compatibility.
+     */
     private fun rcDocument(lines: List<String>, r: Float, g: Float, b: Float): String {
         val colorHex = String.format(Locale.US, "#%02X%02X%02X", clampColorComponent(r), clampColorComponent(g), clampColorComponent(b))
         val body = lines.joinToString("") { "<p>${xmlEscape(it)}</p>" }
         return """<?xml version="1.0"?><body xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/" """ +
-            """xfa:contentType="text/html" xfa:APIVersion="BluebeamPDFRevu:3.10.18.79" xfa:spec="2.2.0" """ +
+            """xfa:contentType="text/html" xfa:APIVersion="ConstructionCalc:1.0" xfa:spec="2.2.0" """ +
             """style="font:Helvetica 12pt; text-align:center; color:$colorHex" xmlns="http://www.w3.org/1999/xhtml">$body</body>"""
     }
 
@@ -2619,6 +2639,142 @@ internal object BluebeamPdfWriter {
             } else {
                 canvas.polygon(local, close = false, fill = false, stroke = true)
             }
+            if (safeCaption.isNotEmpty()) {
+                canvas.text(
+                    captionStart[0] - rect[0],
+                    captionStart[1] - rect[1],
+                    right,
+                    up,
+                    safeCaption,
+                    fontSize,
+                    r,
+                    g,
+                    b,
+                )
+            }
+        }
+        out += PDAnnotationUnknown(d)
+    }
+
+    private const val DEFAULT_ROUTE_COLOR = 0xFFD97706L
+
+    /**
+     * Emits a saved [PlanMeasurement] as an ISO 32000 `/Line` with `/IT /LineDimension` and
+     * `/Measure /RL` (see `docs/research/bluebeam-pdf-annotations.md` §3.3).
+     */
+    private fun writeMeasurement(
+        document: PDDocument,
+        drawing: PlanDrawing,
+        geo: PageGeometry,
+        pageIndex: Int,
+        measurement: PlanMeasurement,
+        now: String,
+        newName: () -> String,
+        out: MutableList<PDAnnotation>,
+        formatLength: (Quantity) -> String,
+    ) {
+        val fit = measurement.zoneId?.let { zid -> drawing.zones.firstOrNull { it.id == zid }?.fit() }
+            ?: drawing.calibrationFor(pageIndex, measurement.first, measurement.second)
+        val lengthText = fit?.distance(measurement.first, measurement.second)?.let(formatLength)
+        val label = measurement.label.trim()
+        val caption = listOfNotNull(label.takeIf { it.isNotEmpty() }, lengthText).joinToString(" · ")
+        val synthetic = PlanMark(
+            page = pageIndex,
+            kind = PlanMarkKind.DIMENSION,
+            points = listOf(measurement.first, measurement.second),
+            text = caption,
+            color = DEFAULT_DIMENSION_COLOR,
+        )
+        writeDimension(document, drawing, geo, pageIndex, synthetic, now, newName, out, mutableListOf(), formatLength)
+    }
+
+    /**
+     * Emits a traced [PlanRunRoute] as an ISO 32000 `/PolyLine` with `/IT /PolyLineDimension`,
+     * `/Measure /RL`, `/Label`, and `/AP /N` (see `docs/research/bluebeam-pdf-annotations.md` §3.3).
+     */
+    private fun writeRoute(
+        document: PDDocument,
+        drawing: PlanDrawing,
+        geo: PageGeometry,
+        pageIndex: Int,
+        route: PlanRunRoute,
+        now: String,
+        newName: () -> String,
+        out: MutableList<PDAnnotation>,
+        formatLength: (Quantity) -> String,
+        routeLabel: (String) -> String,
+    ) {
+        if (route.points.size < 2) return
+        val userPoints = route.points.map { geo.pointToUserSpace(it) }
+        val baseLabel = PlanExports.routeAnnotationLabel(route, routeLabel)
+        val fit = drawing.calibration.fit(pageIndex)
+        val measured = if (fit != null) {
+            val totalInches = (0 until route.points.lastIndex).sumOf { i ->
+                fit.distance(route.points[i], route.points[i + 1]).value.toDouble()
+            }
+            if (totalInches.isFinite() && totalInches > 0.0) {
+                formatLength(Quantity.inches(com.thedirepack.constructioncalc.core.math.Rational.of(totalInches)))
+            } else null
+        } else null
+        val contents = listOfNotNull(baseLabel.takeIf { it.isNotBlank() }, measured).joinToString(" · ")
+        val safeCaption = pdfSafeText(contents)
+
+        val (cxFtPerPt, cyFtPerPt) = if (fit != null) {
+            val cxDisp = route.points.sumOf { it.x } / route.points.size
+            val cyDisp = route.points.sumOf { it.y } / route.points.size
+            val centerDisplay = PlanPoint(cxDisp, cyDisp)
+            val centerUser = geo.pointToUserSpace(centerDisplay)
+            val stepX = geo.toDisplay(centerUser[0] + 100f, centerUser[1])
+            val stepY = geo.toDisplay(centerUser[0], centerUser[1] + 100f)
+            val cx = (fit.distance(centerDisplay, stepX).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            val cy = (fit.distance(centerDisplay, stepY).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            val validX = if (cx.isFinite() && cx > 0.0) cx else 1.0 / 864.0
+            val validY = if (cy.isFinite() && cy > 0.0) cy else validX
+            validX to validY
+        } else {
+            (1.0 / 864.0) to (1.0 / 864.0)
+        }
+
+        val (right, down) = geo.displayAxes()
+        val up = floatArrayOf(-down[0], -down[1])
+        val fontSize = 10f
+        val captionWidth = PlanExports.measureHelveticaBoldPoints(safeCaption, fontSize)
+        val anchorUser = floatArrayOf(
+            (userPoints[0][0] + userPoints[1][0]) / 2f + up[0] * 7f,
+            (userPoints[0][1] + userPoints[1][1]) / 2f + up[1] * 7f,
+        )
+        val captionStart = floatArrayOf(
+            anchorUser[0] - right[0] * (captionWidth / 2f),
+            anchorUser[1] - right[1] * (captionWidth / 2f),
+        )
+        val captionEnd = floatArrayOf(
+            captionStart[0] + right[0] * captionWidth,
+            captionStart[1] + right[1] * captionWidth,
+        )
+        val captionTopStart = floatArrayOf(captionStart[0] + up[0] * fontSize, captionStart[1] + up[1] * fontSize)
+        val captionTopEnd = floatArrayOf(captionEnd[0] + up[0] * fontSize, captionEnd[1] + up[1] * fontSize)
+        val rect = inflate(unionPoints(userPoints + listOf(captionStart, captionEnd, captionTopStart, captionTopEnd)), 8f)
+
+        val (r, g, b) = longToRgbFloats(DEFAULT_ROUTE_COLOR)
+        val d = baseDictionary("PolyLine", LENGTH_MEASUREMENT_SUBJECT, rect, now, newName()).apply {
+            setName(name("IT"), "PolyLineDimension")
+            setString(name("Label"), baseLabel)
+        }
+        setVertices(d, userPoints)
+        setColor(d, "C", DEFAULT_ROUTE_COLOR)
+        borderStyle(d, 2.5f)
+        d.setString(name("Contents"), contents.replace("\n", "\r"))
+        d.setString(name("DS"), dsStyle(DEFAULT_ROUTE_COLOR, align = "center"))
+        d.setString(name("RC"), rcDocument(listOf(contents), r, g, b))
+        d.setItem(name("Measure"), rectilinearMeasure(cxFtPerPt, cyFtPerPt))
+
+        val local = userPoints.map { floatArrayOf(it[0] - rect[0], it[1] - rect[1]) }
+        attachAppearance(document, d, rect, withFont = safeCaption.isNotEmpty()) { canvas ->
+            canvas.setStrokeColor(r, g, b)
+            canvas.setFillColor(r, g, b)
+            canvas.setLineWidth(2.5f)
+            canvas.setLineJoinRound()
+            canvas.polygon(local, close = false, fill = false, stroke = true)
             if (safeCaption.isNotEmpty()) {
                 canvas.text(
                     captionStart[0] - rect[0],

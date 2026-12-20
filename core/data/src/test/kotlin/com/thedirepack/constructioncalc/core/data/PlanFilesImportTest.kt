@@ -16,6 +16,10 @@ import com.thedirepack.constructioncalc.core.model.SheetRevision
 import com.thedirepack.constructioncalc.core.model.stored
 import com.thedirepack.constructioncalc.core.math.Rational
 import com.thedirepack.constructioncalc.core.measure.Quantity
+import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -166,5 +170,73 @@ class PlanFilesImportTest {
         assertTrue("Exports under 24h must survive for SAF Save", freshExport.isFile)
         assertFalse(staleExport.exists())
         assertFalse(scratchFile.exists())
+    }
+
+    @Test fun syncAnnotatedPdfInjectsIso32000DataLeavesSourceUntouchedAndGarbageCollects() {
+        val source = temp.newFile("source-plan.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle(600f, 400f)))
+            doc.save(source)
+        }
+        val originalBytes = source.readBytes()
+        val annotatedDir = temp.newFolder("plan-annotated")
+        val cacheDir = temp.newFolder("sync-cache")
+        val drawing = PlanDrawing(
+            id = "drawing-sync-1",
+            name = "E101.pdf",
+            sha256 = "a".repeat(64),
+            marks = listOf(
+                PlanMark(
+                    page = 0,
+                    kind = PlanMarkKind.TEXT,
+                    points = listOf(PlanPoint(120.0, 140.0)),
+                    text = "Panel LP-1",
+                ),
+            ),
+            measurements = listOf(
+                PlanMeasurement(
+                    page = 0,
+                    first = PlanPoint(50.0, 80.0),
+                    second = PlanPoint(250.0, 80.0),
+                    label = "Feeder",
+                ),
+            ),
+            routes = listOf(
+                PlanRunRoute(
+                    runId = "run-1",
+                    page = 0,
+                    points = listOf(PlanPoint(40.0, 200.0), PlanPoint(180.0, 200.0)),
+                    circuitTag = "Ckt 1",
+                ),
+            ),
+        )
+
+        val saved = PlanFiles.syncAnnotatedPdf(
+            source = source,
+            annotatedDir = annotatedDir,
+            cacheDir = cacheDir,
+            drawing = drawing,
+            formatLength = { it.toString() },
+            routeLabel = { "Home Run" },
+            createdAtEpochMs = 1_700_000_000_000L,
+        )
+        assertTrue(saved.isFile)
+        assertArrayEquals(originalBytes, source.readBytes())
+
+        PDDocument.load(saved).use { doc ->
+            val annots = doc.getPage(0).annotations
+            assertEquals(3, annots.size)
+            assertTrue(annots.all { it.cosObject.getString(COSName.T) == "Construction Calc" })
+            assertTrue(annots.all { it.cosObject.getString(COSName.getPDFName("RC"))?.contains("ConstructionCalc:1.0") == true })
+        }
+
+        val imported = BluebeamPdfReader.read(saved)
+        assertTrue(imported.marks.any { it.text.contains("Panel LP-1") })
+        assertTrue(imported.dimensions.isNotEmpty())
+
+        assertEquals(0, PlanFiles.garbageCollectAnnotated(annotatedDir, setOf(drawing.id)))
+        assertTrue(saved.isFile)
+        assertEquals(1, PlanFiles.garbageCollectAnnotated(annotatedDir, emptySet()))
+        assertFalse(saved.exists())
     }
 }
