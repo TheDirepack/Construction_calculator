@@ -132,6 +132,8 @@ private val explicitPolesPattern = Regex("""\b([23])\s*-?\s*(?:P|POLE)\b""", Reg
 private val dittoOnlyPattern = Regex("""^["'`]{1,3}$|^(?:SAME|DO\.?|DITTO)$""", RegexOption.IGNORE_CASE)
 private val sparePattern = Regex("""^SPARES?$""", RegexOption.IGNORE_CASE)
 private val spacePattern = Regex("""^(?:SPACES?|OPEN|BLANK|EMPTY|UNUSED|NONE)$""", RegexOption.IGNORE_CASE)
+private val pureNumericPattern = Regex("""^[\d\s.,/-]+$""")
+private val centerPairPattern = Regex("""^(\d{2,4})$""")
 private val panelCodeCandidate = Regex("""^[A-Z]{1,4}[- ]?\d{1,3}[A-Z]?$""")
 
 private val nonPanelWords = setOf(
@@ -168,33 +170,29 @@ object PanelScheduleOcrParser {
         val width = if (imageWidth > 0.0) imageWidth else lines.maxOf { it.right }
         val height = if (imageHeight > 0.0) imageHeight else lines.maxOf { it.bottom }
 
-        // 1. Extract header/footer metadata before filtering boilerplate.
-        val meta = extractMetadata(lines, height)
-
-        // 2. Filter out manufacturer warnings and directory boilerplate.
+        // 1. Filter out manufacturer warnings and directory boilerplate, then find slot anchors.
         val contentLines = lines.filterNot { isBoilerplate(it.text) }
-
-        // 3. Identify slot-number anchors (standalone or glued) to discover the table layout.
         val anchors = detectSlotAnchors(contentLines)
-        val tableMinY = anchors.minOfOrNull { it.line.top }?.let { it - medianLineHeight(contentLines) * 1.2 } ?: 0.0
-        val tableMaxY = anchors.maxOfOrNull { it.line.bottom }?.let { it + medianLineHeight(contentLines) * 1.2 } ?: height
 
-        val tableLines = contentLines.filter { it.centerY in tableMinY..tableMaxY }
-        val nonTableLines = contentLines.filter { it.centerY !in tableMinY..tableMaxY }
+        // 2. Parse table first so we know where the directory rows live, then extract metadata from non-row lines.
+        val (leftCircuits, rightCircuits, consumedIds, maxAnchorSlot) = parseTwoColumnTable(contentLines, anchors, width)
+        val headerFooterLines = lines.filter { line ->
+            val idx = contentLines.indexOf(line)
+            idx < 0 || idx !in consumedIds
+        }
+        val meta = extractMetadata(headerFooterLines.ifEmpty { lines }, height)
 
-        // 4. Split table into left and right columns (or single column if only one side is present).
-        val (leftCircuits, rightCircuits, consumedIds) = parseTwoColumnTable(tableLines, anchors, width)
-
-        // 5. Post-process each side independently (ditto expansion, SPARE/SPACE, multi-pole merge).
+        // 3. Post-process each side independently (ditto expansion, SPARE/SPACE, multi-pole merge).
         val processedLeft = postProcessSide(leftCircuits)
         val processedRight = postProcessSide(rightCircuits)
         val allCircuits = (processedLeft + processedRight).sortedBy { it.slot }
 
-        val highestSlot = allCircuits.maxOfOrNull { it.slot + 2 * (it.poles - 1) } ?: 0
+        val highestCircuitSlot = allCircuits.maxOfOrNull { it.slot + 2 * (it.poles - 1) } ?: 0
+        val highestSlot = max(highestCircuitSlot, maxAnchorSlot)
         val phases = meta.system?.phases ?: 3
         val spaces = if (highestSlot > 0) Panel.snapSpacesToBus(max(highestSlot, 12), phases) else 42
 
-        val unassigned = (nonTableLines + tableLines.filterIndexed { idx, _ -> idx !in consumedIds })
+        val unassigned = contentLines.filterIndexed { idx, _ -> idx !in consumedIds }
             .map { it.text }
             .filter { it.length >= 2 && !isMetadataLine(it) && !standaloneSlotPattern.matches(it) }
             .distinct()
@@ -243,15 +241,12 @@ object PanelScheduleOcrParser {
                 system = detectPanelSystem(upper)
             }
 
-            // Bus / main amp ratings from header or footer lines (top 30% or bottom 20%).
-            val inHeaderOrFooter = line.centerY <= height * 0.35 || line.centerY >= height * 0.80
-            if (inHeaderOrFooter) {
-                busAmpPattern.find(t)?.groupValues?.get(1)?.toIntOrNull()?.let { amps ->
-                    if (amps in standardBusAmps) {
-                        if (busAmps == null) busAmps = amps
-                        if (upper.contains("MAIN") && !upper.contains("LUG") && !upper.contains("MLO")) {
-                            mainAmps = amps
-                        }
+            // Bus / main amp ratings from non-circuit header/footer lines.
+            busAmpPattern.find(t)?.groupValues?.get(1)?.toIntOrNull()?.let { amps ->
+                if (amps in standardBusAmps) {
+                    if (busAmps == null) busAmps = amps
+                    if (upper.contains("MAIN") && !upper.contains("LUG") && !upper.contains("MLO")) {
+                        mainAmps = amps
                     }
                 }
             }
@@ -264,30 +259,30 @@ object PanelScheduleOcrParser {
                 } ?: labeledName.find(t)?.groupValues?.get(1)?.trim()?.let { cand ->
                     val cleaned = busAmpPattern.replace(cand, "").trim().trimEnd('-', ':')
                     if (cleaned.isNotEmpty()) {
-                        val parts = cleaned.split(" - ", limit = 2)
+                        val parts = cleaned.split(Regex("""\s*-\s*"""), limit = 2)
                         name = parts[0].trim()
                         if (parts.size == 2 && location.isEmpty()) location = parts[1].trim()
                     }
-                } ?: if (sawCircuitDirectoryHeader && line.centerY <= height * 0.35 && panelCodeCandidate.matches(upper)) {
+                } ?: if (sawCircuitDirectoryHeader && panelCodeCandidate.matches(upper)) {
                     name = upper
                 } else Unit
-            } else if (location.isEmpty() && line.centerY <= height * 0.35) {
+            } else if (location.isEmpty()) {
                 labeledName.find(t)?.groupValues?.get(1)?.trim()?.let { cand ->
                     val cleaned = busAmpPattern.replace(cand, "").trim().trimEnd('-', ':')
-                    val parts = cleaned.split(" - ", limit = 2)
+                    val parts = cleaned.split(Regex("""\s*-\s*"""), limit = 2)
                     if (parts.size == 2 && parts[1].isNotBlank()) location = parts[1].trim()
                 }
             }
 
-            if (location.isEmpty() && line.centerY <= height * 0.35) {
+            if (location.isEmpty()) {
                 labeledLocation.find(t)?.groupValues?.get(1)?.trim()?.let { loc ->
                     if (loc.length >= 2) location = loc
-                } ?: if (roomLine.matches(t) && !t.any { it == ':' } && !upper.contains("DIRECTORY")) {
+                } ?: if (roomLine.matches(t) && !t.any { it == ':' } && !upper.contains("DIRECTORY") && t.length >= 6) {
                     location = t
                 } else Unit
             }
 
-            if (fedFrom.isEmpty() && line.centerY <= height * 0.35) {
+            if (fedFrom.isEmpty()) {
                 labeledFedFrom.find(t)?.groupValues?.get(1)?.trim()?.let { src ->
                     if (src.isNotEmpty() && src.uppercase() !in nonPanelWords) fedFrom = src
                 }
@@ -332,6 +327,13 @@ object PanelScheduleOcrParser {
                 }
                 return@let
             }
+            // Center-numbered cards often fuse adjacent odd+even numbers ("12", "34", "910", "1718").
+            parseCenterSlotPair(t)?.let { (oddSlot, evenSlot) ->
+                val midX = line.centerX
+                raw += SlotAnchor(oddSlot, i, line.copy(right = midX))
+                raw += SlotAnchor(evenSlot, i, line.copy(left = midX))
+                return@let
+            }
             gluedLeadingSlotPattern.matchEntire(t)?.let { m ->
                 val num = m.groupValues[1].toIntOrNull()
                 val desc = m.groupValues[2].trim()
@@ -361,37 +363,41 @@ object PanelScheduleOcrParser {
         val inferred: Boolean = false,
     )
 
+    private data class TwoColumnParseResult(
+        val oddEntries: List<RawSideEntry>,
+        val evenEntries: List<RawSideEntry>,
+        val consumedIndices: Set<Int>,
+        val maxAnchorSlot: Int,
+    )
+
     private fun parseTwoColumnTable(
         tableLines: List<OcrTextLine>,
         allAnchors: List<SlotAnchor>,
         width: Double,
-    ): Triple<List<RawSideEntry>, List<RawSideEntry>, Set<Int>> {
-        if (tableLines.isEmpty()) return Triple(emptyList(), emptyList(), emptySet())
-
-        // Map original lines into tableLines indices.
-        val tableSet = tableLines.toIdentityOrEqMap()
-        val anchors = allAnchors.mapNotNull { a ->
-            val idx = tableSet[a.line] ?: return@mapNotNull null
-            a.copy(lineIndex = idx)
-        }
+    ): TwoColumnParseResult {
+        if (tableLines.isEmpty()) return TwoColumnParseResult(emptyList(), emptyList(), emptySet(), 0)
 
         // Separate odd anchors vs even anchors (preferring non-trailing anchors to find column geometry).
-        val rawOddAnchors = anchors.filter { it.slot % 2 == 1 && !it.trailingSlot }
-        val rawEvenAnchors = anchors.filter { it.slot % 2 == 0 && !it.trailingSlot }
-        val trailingEvenAnchors = anchors.filter { it.slot % 2 == 0 && it.trailingSlot }
-        val oddAnchors = selectBestSlotColumn(rawOddAnchors, width)
-        val evenAnchors = selectBestSlotColumn(
-            if (rawEvenAnchors.size >= 2) rawEvenAnchors else rawEvenAnchors + trailingEvenAnchors,
-            width,
+        val rawOddAnchors = allAnchors.filter { it.slot % 2 == 1 && !it.trailingSlot }
+        val rawEvenAnchors = allAnchors.filter { it.slot % 2 == 0 && !it.trailingSlot }
+        val trailingEvenAnchors = allAnchors.filter { it.slot % 2 == 0 && it.trailingSlot }
+        val oddAnchors = filterConsistentAnchors(selectBestSlotColumn(rawOddAnchors, width))
+        val evenAnchors = filterConsistentAnchors(
+            selectBestSlotColumn(
+                if (rawEvenAnchors.size >= 2) rawEvenAnchors else rawEvenAnchors + trailingEvenAnchors,
+                width,
+            ),
         )
         val effectiveEvenAnchors = evenAnchors
+        val maxAnchorSlot = (oddAnchors + effectiveEvenAnchors).maxOfOrNull { it.slot } ?: 0
 
         val hasBothSides = oddAnchors.isNotEmpty() && effectiveEvenAnchors.isNotEmpty()
         if (!hasBothSides) {
-            val (entries, consumed) = parseSingleSide(tableLines, anchors, parity = null)
+            val singleAnchors = filterConsistentAnchors(oddAnchors.ifEmpty { effectiveEvenAnchors })
+            val (entries, consumed) = parseSingleSide(tableLines, singleAnchors, parity = null)
             val left = entries.filter { it.slot % 2 == 1 }
             val right = entries.filter { it.slot % 2 == 0 }
-            return Triple(left, right, consumed)
+            return TwoColumnParseResult(left, right, consumed, maxAnchorSlot)
         }
 
         val oddX = medianOf(oddAnchors.map { it.line.left })
@@ -404,38 +410,39 @@ object PanelScheduleOcrParser {
         val leftParity = if (oddIsLeft) 1 else 0
         val rightParity = if (oddIsLeft) 0 else 1
 
-        // Compute the horizontal split between left side and right side based on layout:
-        // - Standard CIR|DESC|CIR|DESC: left anchor at ~5%, right anchor at ~50% -> split just left of rightAnchor
-        // - Center DESC|ODD|EVEN|DESC: left anchor at ~45%, right anchor at ~52% -> split between leftAnchor.right and rightAnchor.left
-        // - Outer ODD|DESC|AMPS|AMPS|DESC|EVEN: left anchor at ~5%, right anchor at ~95% -> split at midpoint
+        // Restrict table rows vertically to the span of consistent anchors so header/cabinet text is excluded.
+        val medianH = medianLineHeight(tableLines)
+        val minAnchorY = (leftAnchors + rightAnchors).minOf { it.line.top } - medianH * 1.1
+        val maxAnchorY = (leftAnchors + rightAnchors).maxOf { it.line.bottom } + medianH * 1.1
+
         val leftAnchorMedianLeft = medianOf(leftAnchors.map { it.line.left })
         val leftAnchorMedianRight = medianOf(leftAnchors.map { it.line.right })
         val rightAnchorMedianLeft = medianOf(rightAnchors.map { it.line.left })
         val rightAnchorMedianRight = medianOf(rightAnchors.map { it.line.right })
 
         val splitX = when {
-            // Center-numbered (DESC | ODD | EVEN | DESC): both anchor columns sit near each other in the middle.
             abs(rightAnchorMedianLeft - leftAnchorMedianRight) < width * 0.14 -> {
                 (leftAnchorMedianRight + rightAnchorMedianLeft) * 0.5
             }
-            // Outer-numbered (ODD | DESC | AMPS | AMPS | DESC | EVEN): right anchors sit near the far right edge.
             rightAnchorMedianLeft > width * 0.72 -> {
                 (leftAnchorMedianLeft + rightAnchorMedianRight) * 0.5
             }
-            // Standard (CIR | DESC | CIR | DESC): right anchors start the right half.
             else -> {
                 rightAnchorMedianLeft - max(4.0, width * 0.015)
             }
         }
 
+        val leftAnchorIndices = leftAnchors.map { it.lineIndex }.toSet()
+        val rightAnchorIndices = rightAnchors.map { it.lineIndex }.toSet()
+
         val leftIndices = mutableListOf<Int>()
         val rightIndices = mutableListOf<Int>()
         for (i in tableLines.indices) {
             val line = tableLines[i]
-            val anchor = anchors.firstOrNull { it.lineIndex == i }
+            if (line.centerY !in minAnchorY..maxAnchorY) continue
             val goesLeft = when {
-                anchor != null && anchor in leftAnchors -> true
-                anchor != null && anchor in rightAnchors -> false
+                i in leftAnchorIndices && i !in rightAnchorIndices -> true
+                i in rightAnchorIndices && i !in leftAnchorIndices -> false
                 else -> line.centerX < splitX
             }
             if (goesLeft) leftIndices += i else rightIndices += i
@@ -462,7 +469,67 @@ object PanelScheduleOcrParser {
 
         val oddEntries = if (oddIsLeft) leftEntries else rightEntries
         val evenEntries = if (oddIsLeft) rightEntries else leftEntries
-        return Triple(oddEntries, evenEntries, consumed)
+        return TwoColumnParseResult(oddEntries, evenEntries, consumed, maxAnchorSlot)
+    }
+
+    private fun parseCenterSlotPair(text: String): Pair<Int, Int>? {
+        if (!centerPairPattern.matches(text)) return null
+        if (text.length == 2) {
+            val a = text.substring(0, 1).toInt()
+            val b = text.substring(1, 2).toInt()
+            if (a % 2 == 1 && b == a + 1) return a to b
+        } else if (text.length == 3) {
+            val a = text.substring(0, 1).toInt()
+            val b = text.substring(1, 3).toInt()
+            if (a == 9 && b == 10) return 9 to 10
+        } else if (text.length == 4) {
+            val a = text.substring(0, 2).toInt()
+            val b = text.substring(2, 4).toInt()
+            if (a in 11..83 && a % 2 == 1 && b == a + 1) return a to b
+        }
+        return null
+    }
+
+    /**
+     * Rejects outlier anchors (such as street numbers or cabinet labels above the directory) whose
+     * slot number breaks monotonic progression down the column (tolerating perspective foreshortening).
+     */
+    private fun filterConsistentAnchors(anchors: List<SlotAnchor>): List<SlotAnchor> {
+        if (anchors.size <= 2) return anchors
+        val byY = anchors.sortedBy { it.line.centerY }
+        val ascending = longestMonotonicAnchors(byY, increasing = true)
+        val descending = longestMonotonicAnchors(byY, increasing = false)
+        val best = if (ascending.size >= descending.size) ascending else descending
+        return if (best.size >= 2) best else anchors
+    }
+
+    private fun longestMonotonicAnchors(byY: List<SlotAnchor>, increasing: Boolean): List<SlotAnchor> {
+        val n = byY.size
+        val dp = IntArray(n) { 1 }
+        val prev = IntArray(n) { -1 }
+        for (i in 0 until n) {
+            for (j in 0 until i) {
+                val a = byY[j]
+                val b = byY[i]
+                val delta = if (increasing) b.slot - a.slot else a.slot - b.slot
+                if (delta <= 0 || delta % 2 != 0) continue
+                val dy = b.line.centerY - a.line.centerY
+                val pitch = dy / (delta / 2.0)
+                if (pitch in 6.0..300.0 && dp[j] + 1 > dp[i]) {
+                    dp[i] = dp[j] + 1
+                    prev[i] = j
+                }
+            }
+        }
+        var bestIdx = 0
+        for (i in 1 until n) if (dp[i] > dp[bestIdx]) bestIdx = i
+        val chain = mutableListOf<SlotAnchor>()
+        var cur = bestIdx
+        while (cur >= 0) {
+            chain += byY[cur]
+            cur = prev[cur]
+        }
+        return chain.asReversed()
     }
 
     /**
@@ -550,14 +617,21 @@ object PanelScheduleOcrParser {
                         bySlot.getOrPut(nearestAnchor.slot) { mutableListOf() } += idx to desc
                     }
                 }
-            } else if (rowPitch != null && validAnchors.size >= 2 && ampOnly == null) {
-                // Occluded slot interpolation (e.g. tape or key covering the printed slot number).
-                val interpolated = interpolateSlot(line.centerY, validAnchors, rowPitch, parity)
+            } else if (rowPitch != null && validAnchors.size >= 2 && ampOnly == null && !pureNumericPattern.matches(t)) {
+                // Occluded slot interpolation ONLY strictly between the first and last known anchors on this side.
+                val minY = validAnchors.first().line.centerY
+                val maxY = validAnchors.last().line.centerY
+                val interpolated = if (line.centerY in minY..maxY) {
+                    interpolateSlot(line.centerY, validAnchors, rowPitch, parity)
+                } else {
+                    null
+                }
                 if (interpolated != null && interpolated in 1..84) {
                     consumed += idx
                     inferredSlots += interpolated
                     yBySlot.putIfAbsent(interpolated, line.centerY)
-                    val (desc, inlineAmps) = splitDescriptionAndAmps(t)
+                    val stripped = t.removePrefix("$interpolated ").removePrefix("$interpolated").trim()
+                    val (desc, inlineAmps) = splitDescriptionAndAmps(if (t.startsWith("$interpolated ")) stripped else t)
                     if (inlineAmps != null) ampsBySlot.putIfAbsent(interpolated, inlineAmps)
                     if (desc.isNotEmpty()) {
                         bySlot.getOrPut(interpolated) { mutableListOf() } += idx to desc
@@ -570,14 +644,18 @@ object PanelScheduleOcrParser {
             val parts = bySlot[slot].orEmpty()
                 .sortedWith(compareBy({ sideLines[it.first].top }, { sideLines[it.first].left }))
                 .map { it.second }
-            val joined = parts.joinToString(" ").replace(panelWhitespace, " ").trim()
+            var joined = parts.joinToString(" ").replace(panelWhitespace, " ").trim()
+            // On 2-column cards, ML Kit occasionally merges the adjacent right-column slot number (slot+1) onto an odd row.
+            if (slot % 2 == 1 && joined.endsWith(" ${slot + 1}")) {
+                joined = joined.removeSuffix(" ${slot + 1}").trim()
+            }
             val amps = ampsBySlot[slot]
-            if (joined.isEmpty() && amps == null) {
+            if ((joined.isEmpty() || pureNumericPattern.matches(joined)) && amps == null) {
                 null
             } else {
                 RawSideEntry(
                     slot = slot,
-                    description = joined,
+                    description = if (pureNumericPattern.matches(joined)) "" else joined,
                     breakerAmps = amps,
                     centerY = yBySlot[slot] ?: 0.0,
                     inferred = slot in inferredSlots,
@@ -751,9 +829,6 @@ object PanelScheduleOcrParser {
             detectPanelSystem(upper) != null ||
             (busAmpPattern.containsMatchIn(text) && text.length <= 24)
     }
-
-    private fun List<OcrTextLine>.toIdentityOrEqMap(): Map<OcrTextLine, Int> =
-        withIndex().associate { (i, line) -> line to i }
 
     private fun medianLineHeight(lines: List<OcrTextLine>): Double {
         if (lines.isEmpty()) return 14.0

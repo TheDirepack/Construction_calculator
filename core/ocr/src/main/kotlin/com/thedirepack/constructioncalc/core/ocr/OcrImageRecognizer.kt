@@ -43,6 +43,7 @@ import org.opencv.imgproc.Imgproc
 object OcrImageRecognizer {
     private const val MAX_PHOTO_SIDE = 3000
     private const val MAX_PHOTO_PIXELS = 6_000_000.0
+    private const val MIN_UPSCALE_LONG_SIDE = 1400
     private const val MAX_LINES = 4_000
 
     private val latinRecognizer: TextRecognizer by lazy {
@@ -190,6 +191,7 @@ object OcrImageRecognizer {
         val small = Mat()
         var workingGray: Mat? = null
         var deskewed: Mat? = null
+        var upscaled: Mat? = null
         var outRgba: Mat? = null
         try {
             Utils.bitmapToMat(source, rgba)
@@ -202,7 +204,13 @@ object OcrImageRecognizer {
 
             val needsIlluminationFix = needsIlluminationNormalization(small)
             val skewAngle = estimateSkewFromGray(small)
-            if (!needsIlluminationFix && skewAngle == 0.0) {
+            val longSide = max(source.width, source.height)
+            val upscaleFactor = if (longSide < MIN_UPSCALE_LONG_SIDE) {
+                min(2.0, MIN_UPSCALE_LONG_SIDE.toDouble() / longSide)
+            } else {
+                1.0
+            }
+            if (!needsIlluminationFix && skewAngle == 0.0 && upscaleFactor <= 1.01) {
                 return Preprocessed(source, baseTransform, ownsBitmap = false)
             }
 
@@ -211,10 +219,20 @@ object OcrImageRecognizer {
             } else {
                 gray
             }
-            val finalGray = if (skewAngle != 0.0) {
+            val oriented = if (skewAngle != 0.0) {
                 rotateGrayKeepingBounds(enhanced, skewAngle).also { deskewed = it }
             } else {
                 enhanced
+            }
+            val finalGray = if (upscaleFactor > 1.01) {
+                val upW = max(1, (oriented.cols() * upscaleFactor).roundToInt())
+                val upH = max(1, (oriented.rows() * upscaleFactor).roundToInt())
+                Mat().also { dst ->
+                    Imgproc.resize(oriented, dst, Size(upW.toDouble(), upH.toDouble()), 0.0, 0.0, Imgproc.INTER_CUBIC)
+                    upscaled = dst
+                }
+            } else {
+                oriented
             }
 
             outRgba = Mat()
@@ -225,9 +243,11 @@ object OcrImageRecognizer {
             return Preprocessed(
                 bitmap = outBitmap,
                 transform = baseTransform.copy(
+                    scaleX = baseTransform.scaleX * (outBitmap.width.toDouble() / source.width),
+                    scaleY = baseTransform.scaleY * (outBitmap.height.toDouble() / source.height),
                     deskewDegrees = skewAngle,
-                    pivotX = source.width * 0.5,
-                    pivotY = source.height * 0.5,
+                    pivotX = outBitmap.width * 0.5,
+                    pivotY = outBitmap.height * 0.5,
                 ),
                 ownsBitmap = true,
             )
@@ -239,6 +259,7 @@ object OcrImageRecognizer {
             small.release()
             workingGray?.release()
             deskewed?.release()
+            upscaled?.release()
             outRgba?.release()
         }
     }

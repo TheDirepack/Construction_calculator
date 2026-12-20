@@ -8,4 +8,6 @@ android {
 
 dependencies {
     implementation(project(":core:ocr"))
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
 }
