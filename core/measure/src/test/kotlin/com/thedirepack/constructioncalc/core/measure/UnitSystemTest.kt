@@ -66,6 +66,17 @@ class UnitSystemTest {
     }
 
     @Test
+    fun metricAutoUnitSwitchesAtOneMeter() {
+        val mm = { value: Long -> Quantity.inches(Rational.of(value) / Units.MM_PER_INCH) }
+        assertEquals("999 mm", MeasureFormat.primary(mm(999), metric))
+        assertEquals("−999 mm", MeasureFormat.primary(mm(-999), metric))
+        assertEquals("1.000 m", MeasureFormat.primary(mm(1000), metric))
+        assertEquals("−1.000 m", MeasureFormat.primary(mm(-1000), metric))
+        assertEquals(MetricLengthUnit.MILLIMETERS, MetricFormat.unitFor(Rational.of(999), MetricDisplay.AUTO))
+        assertEquals(MetricLengthUnit.METERS, MetricFormat.unitFor(Rational.of(1000), MetricDisplay.AUTO))
+    }
+
+    @Test
     fun imperialFormatIsUnchanged() {
         assertEquals("1' 0\"", MeasureFormat.primary(inches(12), LengthFormat()))
         assertEquals("12\"", MeasureFormat.primary(inches(12), LengthFormat(style = LengthStyle.INCHES)))
@@ -103,6 +114,15 @@ class UnitSystemTest {
         Measure.entries.forEach { m ->
             UnitSystem.entries.forEach { sys -> assertEquals("$m $sys", 12.5, m.toBase(m.fromBase(12.5, sys), sys), 1e-9) }
         }
+    }
+
+    @Test
+    fun nonFiniteMeasureValuesKeepTheirDoubleResult() {
+        assertTrue(Measure.TEMPERATURE.fromBase(Double.POSITIVE_INFINITY, UnitSystem.IMPERIAL).isInfinite())
+        assertTrue(Measure.TEMPERATURE.fromBase(Double.NaN, UnitSystem.METRIC).isNaN())
+        assertTrue(Measure.TEMPERATURE.toBase(Double.NEGATIVE_INFINITY, UnitSystem.IMPERIAL).isInfinite())
+        assertTrue(MeasureUnit("zero", 0.0).toBase(1.0).isInfinite())
+        assertEquals("Infinity N", Measure.FORCE.format(Double.POSITIVE_INFINITY, UnitSystem.METRIC))
     }
 
     @Test

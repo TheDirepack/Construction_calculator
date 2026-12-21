@@ -29,7 +29,7 @@ import time
 from contextlib import nullcontext
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import torch
@@ -114,6 +114,32 @@ def assert_ssl_partition_isolation(train_manifest: dict, val_manifest: dict) -> 
         )
 
 
+def _normalize_bucket_weights(buckets: dict[str, dict[str, Any]]) -> dict[str, float]:
+    """Scale bucket weights to sum to 1 and report the resulting shares.
+
+    Bucket weights are declared as *shares* of the epoch ("real_pdf_pages:
+    0.62" means 62% of samples). Left unnormalized, adding one more bucket
+    silently re-scales every other bucket's share (0.62 of a 1.61-weight mix
+    is 38% of the samples, not 62%), so the declared number stops describing
+    the data the model actually sees. Normalizing here keeps the manifest
+    self-describing and keeps ``BlueprintSSLDataset``'s own normalization a
+    no-op.
+    """
+    if not buckets:
+        return {}
+    total = sum(float(info.get("weight", 1.0)) for info in buckets.values())
+    if not math.isfinite(total) or total <= 0:
+        raise ValueError("SSL bucket weights must sum to a positive finite value")
+    for info in buckets.values():
+        info["weight"] = float(info.get("weight", 1.0)) / total
+    return {name: float(info["weight"]) for name, info in buckets.items()}
+
+
+# 30% of all samples when every source is present: the labelled pages are under
+# 1% of the PDF pages but are each drawn far more often than an unlabelled one.
+LABELED_WEIGHT = 0.69
+
+
 def build_pretrain_manifests(
     data_root: Path,
     work_root: Path,
@@ -122,6 +148,8 @@ def build_pretrain_manifests(
     pool_val_fraction: float = 0.10,
     include_reserve: bool = False,
     labeled_annotations: list[Path] | None = None,
+    label_stores: list[Path] | None = None,
+    duplicate_index=None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Discover all eligible blueprint training images and strictly exclude val/test plans."""
     pool_dir = work_root / 'pool'
@@ -143,10 +171,13 @@ def build_pretrain_manifests(
     # Training drawings are the PDFs directly in 1_blueprints, evaluation
     # drawings those in 1_blueprints/evaluation; both read from disk now
     # (blueprint_sets), no index or held-out manifest. Every PDF page is
-    # rendered on demand at the chosen training scale.
+    # rendered on demand at the chosen training scale. A duplicate-page skip
+    # index (--duplicate-index / $DUPLICATE_PAGE_INDEX) enumerates each sheet
+    # once: fully duplicate PDFs disappear and duplicate_of pages are left
+    # out of the pool.
     from blueprint_symbols.blueprint_sets import BlueprintSets, blueprint_sets, pdf_page_entries
     try:
-        sets = blueprint_sets(data_root)
+        sets = blueprint_sets(data_root, index=duplicate_index)
     except FileNotFoundError:            # a data root of other sources only
         sets = BlueprintSets(root=data_root / '1_blueprints', train={}, evaluation={})
     eval_sources = set(sets.evaluation)
@@ -154,7 +185,6 @@ def build_pretrain_manifests(
         re.sub(r'[^a-zA-Z0-9_-]+', '_', Path(name).stem).strip('_').lower()
         for name in eval_sources
     )
-    source_groups: dict[str, set[str]] = defaultdict(set)
     for role in ('label_queue', 'background', 'reserve', 'negative'):
         for jpath in (pool_dir / role).glob('*.json'):
             try:
@@ -164,7 +194,6 @@ def build_pretrain_manifests(
             source = str((doc.get('pool') or {}).get('source_path') or '')
             gid = str(doc.get('project_family_id') or '').strip()
             if source and gid:
-                source_groups[Path(source).name.casefold()].add(gid)
                 if Path(source).name.casefold() in eval_sources or '/evaluation/' in source.lower():
                     locked_eval_groups.add(gid)
 
@@ -174,7 +203,7 @@ def build_pretrain_manifests(
     unreadable_pdfs = 0
     for pdf in sets.training_pdfs():
         try:
-            pages = pdf_page_entries(pdf)
+            pages = pdf_page_entries(pdf, index=duplicate_index)
         except Exception:
             unreadable_pdfs += 1
             continue
@@ -279,22 +308,24 @@ def build_pretrain_manifests(
                     audit['included_counts']['pool_other_background'] += 1
 
     if pdf_train:
-        train_buckets['real_pdf_pages'] = {'weight': 0.62, 'groups': dict(pdf_train)}
+        # Half the draws follow plain page count: enough for one pass over all
+        # 76,000 pages in a 60-epoch run at one sample per page visit.
+        train_buckets['real_pdf_pages'] = {'weight': 0.80, 'page_share': 0.5, 'groups': dict(pdf_train)}
         audit['included_counts']['direct_pdf_pages'] = sum(
             len(v) for v in pdf_train.values()
         )
     if pdf_val:
-        val_buckets['real_pdf_pages'] = {'weight': 0.62, 'groups': dict(pdf_val)}
+        val_buckets['real_pdf_pages'] = {'weight': 0.80, 'groups': dict(pdf_val)}
         audit['val_monitor_counts']['direct_pdf_pages'] = sum(
             len(v) for v in pdf_val.values()
         )
     if real_tr:
         train_buckets['real_construction_drawings'] = {
-            'weight': 0.30 if pdf_train else 0.55, 'groups': dict(real_tr)
+            'weight': 0.12 if pdf_train else 0.55, 'groups': dict(real_tr)
         }
     if real_va:
         val_buckets['real_construction_drawings'] = {
-            'weight': 0.30 if pdf_val else 0.55, 'groups': dict(real_va)
+            'weight': 0.12 if pdf_val else 0.55, 'groups': dict(real_va)
         }
     if other_tr:
         train_buckets['pool_other_background'] = {'weight': 0.08, 'groups': dict(other_tr)}
@@ -414,33 +445,62 @@ def build_pretrain_manifests(
             train_buckets['rendered_layouts_train'] = {'weight': 0.06, 'symbol_free': True,
                                                        'groups': bl_groups}
 
-    # 5. Real, verified positive device boxes guide SSL crop selection. This
-    # does NOT assert that all symbols have been labeled, and it never turns
-    # unannotated regions into supervised detection negatives.
+    # 5. Labelled pages. Boxes only say where devices are, so that pretraining
+    # looks there more often: unreviewed model boxes count too, nothing is
+    # taught as a class and unlabelled regions never become negatives. Pages of
+    # training PDFs reuse their direct-PDF entry (and its project group and
+    # partition) and are rendered on demand. Held-out test pages stay out.
+    from annotator import label_store
+    labeled_paths: list[Path] = []
+    held_out: set[tuple[str, int]] = set()
+    for store in label_stores or []:
+        roles = label_store.labeled_pages(store, data_root=data_root)
+        labeled_paths += roles['train']
+        for ref in roles['holdout']:
+            doc, number = label_store.page_source(ref)
+            held_out.add((Path(doc.source).name.casefold(), number - 1))
+    pdf_pages = {
+        (Path(page['source_pdf']).name.casefold(), page['pdf_page_index']): (page, is_val)
+        for groups, is_val in ((pdf_train, False), (pdf_val, True))
+        for pages in groups.values() for page in pages
+    }
+    seen_labeled: set[tuple[str, int]] = set()
     labeled_tr: dict[str, list[dict[str, Any]]] = defaultdict(list)
     labeled_va: dict[str, list[dict[str, Any]]] = defaultdict(list)
     from blueprint_symbols.label_schema import expand_page_paths, read_page
-    for jpath in sorted(set(expand_page_paths(labeled_annotations or []))):
+    # Human labels first: they win over model boxes on the same page.
+    labeled_paths += sorted(set(expand_page_paths(labeled_annotations or [])))
+    for jpath in labeled_paths:
         try:
             doc = read_page(jpath)
         except (OSError, ValueError):
             audit['excluded_counts']['invalid_labeled_json'] += 1
+            continue
+        if doc.get('verified_no_symbols') is True:
+            audit['excluded_counts']['labeled_blank_page'] += 1
             continue
         if not doc.get('source_group_verified'):
             audit['excluded_counts']['unverified_labeled_group'] += 1
             continue
         gid = str(doc.get('project_family_id') or '').strip()
         source = str(doc.get('source_pdf_path') or '')
+        document = str(doc.get('document_id') or '')
+        if not source and document.lower().endswith('.pdf'):
+            source = document
         source_name = Path(source).name.casefold()
-        groups = source_groups.get(source_name, set()) if source else set()
         if source and (source_name in eval_sources or '/evaluation/' in source.lower()):
             audit['excluded_counts']['labeled_evaluation_source'] += 1
             continue
-        if len(groups) > 1:
-            audit['excluded_counts']['labeled_ambiguous_source_groups'] += 1
+        pdf_key = (source_name, int(doc.get('page_index') or 0))
+        if pdf_key in held_out:
+            audit['excluded_counts']['labeled_held_out_test_page'] += 1
             continue
-        if groups:
-            gid = next(iter(groups))
+        if pdf_key in seen_labeled:
+            audit['excluded_counts']['labeled_page_repeated'] += 1
+            continue
+        pdf_page, pdf_is_val = pdf_pages.get(pdf_key, (None, False))
+        if pdf_page is not None:
+            gid = pdf_page['project_family_id']
         if source and sets.role(source) != 'train':
             audit['excluded_counts']['labeled_not_a_training_drawing'] += 1
             continue
@@ -448,13 +508,13 @@ def build_pretrain_manifests(
             audit['excluded_counts']['labeled_locked_or_missing_group'] += 1
             continue
         imgpath = (jpath.parent / str(doc.get('image_path', ''))).resolve()
-        if not imgpath.is_file():
+        if pdf_page is None and not imgpath.is_file():
             audit['excluded_counts']['labeled_image_missing'] += 1
             continue
         boxes = []
         w, h = doc.get('image_width', 0), doc.get('image_height', 0)
         for inst in doc.get('instances', []):
-            if inst.get('uncertain') or inst.get('review_required'):
+            if inst.get('review_required'):
                 continue
             box = inst.get('bbox_xyxy')
             if not isinstance(box, list) or len(box) != 4:
@@ -468,20 +528,40 @@ def build_pretrain_manifests(
         if not boxes:
             audit['excluded_counts']['labeled_no_usable_boxes'] += 1
             continue
-        record = {'image_path': str(imgpath), 'boxes': boxes}
-        target = labeled_va if group_is_holdout(gid, val_fraction=pool_val_fraction) else labeled_tr
+        if pdf_page is not None:
+            sx, sy = pdf_page['pdf_width_pt'] / w, pdf_page['pdf_height_pt'] / h
+            if abs(sx / sy - 1) > .01:       # labelled on a different page than this one
+                audit['excluded_counts']['labeled_page_shape_changed'] += 1
+                continue
+            record = {**pdf_page, 'boxes_pt': [
+                [round(x0 * sx, 3), round(y0 * sy, 3), round(x1 * sx, 3), round(y1 * sy, 3)]
+                for x0, y0, x1, y1 in boxes]}
+            is_val = pdf_is_val
+            seen_labeled.add(pdf_key)
+        else:
+            record = {'image_path': str(imgpath), 'boxes': boxes}
+            is_val = group_is_holdout(gid, val_fraction=pool_val_fraction)
+        target = labeled_va if is_val else labeled_tr
         target[gid].append(record)
+        audit['labeled_boxes'] = audit.get('labeled_boxes', 0) + len(boxes)
         key = 'labeled_devices_train' if target is labeled_tr else 'labeled_devices_val'
         audit['included_counts' if target is labeled_tr else 'val_monitor_counts'][key] += 1
 
+    if labeled_paths and not (labeled_tr or labeled_va):
+        # pretrain_v5 to v10 rejected every labelled page and trained on without
+        # them; the only trace was these counts in the audit.
+        rejected = {k: v for k, v in audit['excluded_counts'].items() if 'labeled' in k}
+        raise ValueError(f'none of the {len(labeled_paths)} labelled pages is usable: {rejected}')
     if labeled_tr:
-        train_buckets['labeled_devices'] = {'weight': 0.24, 'groups': dict(labeled_tr)}
+        train_buckets['labeled_devices'] = {'weight': LABELED_WEIGHT, 'groups': dict(labeled_tr)}
     if labeled_va:
-        val_buckets['labeled_devices'] = {'weight': 0.24, 'groups': dict(labeled_va)}
+        val_buckets['labeled_devices'] = {'weight': LABELED_WEIGHT, 'groups': dict(labeled_va)}
 
     audit['excluded_counts'] = dict(audit['excluded_counts'])
     audit['included_counts'] = dict(audit['included_counts'])
     audit['val_monitor_counts'] = dict(audit['val_monitor_counts'])
+    audit['train_bucket_probabilities'] = _normalize_bucket_weights(train_buckets)
+    audit['val_bucket_probabilities'] = _normalize_bucket_weights(val_buckets)
     audit['total_train_images'] = sum(audit['included_counts'].values())
     audit['total_train_groups'] = sum(len(b['groups']) for b in train_buckets.values())
     audit['total_val_monitor_images'] = sum(audit['val_monitor_counts'].values())
@@ -535,7 +615,8 @@ def load_extra_glyphs(args: argparse.Namespace) -> tuple[list, dict]:
     if stores:
         from annotator import label_store
         from blueprint_symbols.verified_symbols import verified_symbol_glyphs
-        pages = [p for store in stores for p in label_store.training_pages(store, data_root=args.data_root)]
+        pages = [p for store in stores for p in label_store.training_pages(
+            store, data_root=args.data_root, index=_duplicate_index(getattr(args, 'duplicate_index', None)))]
         got, rep = verified_symbol_glyphs(pages, allow_complete=True)
         glyphs += got
         report['verified_labels'] = rep['counts']
@@ -573,15 +654,19 @@ def run_fingerprint(train_manifest: dict, val_manifest: dict, args: argparse.Nam
     # Changing loss weighting changes the trained representation; old
     # optimizer state must not be resumed across objective revisions.
     conf["ssl_objective"] = "ink-paper-balanced-v2"
-    conf["training_step_policy"] = "effective_batch_gradient_accumulation_v1"
-    conf["source_sampling_policy"] = "replayed_spatial_crop_bank_cycling_v3"
-    conf["native_pdf_rendering"] = "random_100_to_400_per_view_per_epoch_fixed_source_anchor_v6"
+    # Views of one crop burst are spread a physical batch apart by the dataset
+    # plan (batch_interleave), so an optimizer resume from a run that emitted
+    # consecutive views would restore different BatchNorm statistics.
+    conf["training_step_policy"] = "effective_batch_interleaved_crop_views_v2"
+    conf["source_sampling_policy"] = "every_page_before_repeats_across_epochs_v5"
+    conf["labeled_device_sampling"] = "even_over_crop_v1"
+    conf["native_pdf_rendering"] = "random_100_to_400_per_view_per_epoch_to_page_edge_v7"
     conf["neca_composition_policy"] = "standalone_figure_variants_v2"
     conf["synthetic_placement_policy"] = "contextual_class_mount_odds_v1"
     conf["wall_alignment_policy"] = "raster_hough_tangent_alpha_contact_v1"
     conf["symbol_rendering_policy"] = "shared_200dpi_reference_and_local_ink_v1"
     conf["symbol_geometry_augmentation"] = "bounded_chaos_v1"
-    conf["page_geometry_augmentation"] = "aligned_multiwarp_v2_ink_retention"
+    conf["page_geometry_augmentation"] = "aligned_multiwarp_v3_no_mirrors"
     conf["scan_photometric_augmentation"] = "independent_bloom_contrast_mix_faint_line_rescue_v2"
     conf["clean_sampling_policy"] = "end_to_end_undistorted_crop_v1"
     conf["mask_visibility_policy"] = "known_inserted_symbols_max_60_percent_v1"
@@ -830,6 +915,101 @@ def ssl_checkpoint_monitor(train_loss: float, val_loss: float, *, has_validation
     return value if math.isfinite(value) else float('inf')
 
 
+def _duplicate_index(path: Path | None):
+    """The page near-duplicate skip index for this run: the explicit
+    ``--duplicate-index``, else ``$DUPLICATE_PAGE_INDEX``, else None (each
+    sheet enumerated as before)."""
+    from blueprint_symbols.duplicate_page_index import DuplicatePageIndex, from_env
+    if path is not None:
+        return DuplicatePageIndex.load(path)
+    return from_env()
+
+
+def build_ssl_lr_lambda(epochs: int, warmup_epochs: int | None = None) -> tuple[Callable[[int], float], int]:
+    """Linear warmup into a cosine decay, as a ``LambdaLR`` factory.
+
+    ``lr_lambda(0)`` is the factor applied to the *first* epoch's optimizer
+    steps (LambdaLR seeds epoch 0 at construction), so warmup really starts at
+    ``1 / warmup_epochs`` of the peak instead of jumping straight to it.
+    """
+    if epochs < 1:
+        raise ValueError("epochs must be >= 1")
+    if warmup_epochs is None:
+        warmup_epochs = min(3, max(1, epochs // 15))
+    warmup_epochs = int(warmup_epochs)
+    if not 1 <= warmup_epochs <= epochs:
+        raise ValueError("warmup epochs must fit inside the schedule")
+
+    def lr_lambda(ep: int) -> float:
+        if ep < warmup_epochs:
+            return float(ep + 1) / float(warmup_epochs)
+        prog = (ep - warmup_epochs) / max(1, epochs - warmup_epochs)
+        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    return lr_lambda, warmup_epochs
+
+
+def build_ssl_dataloaders(train_ds, val_ds, args: argparse.Namespace, microbatch: int):
+    """Build the SSL train/val loaders.
+
+    ``shuffle=False`` is deliberate: the dataset preplans the epoch's source
+    *bursts*, and shuffling here would scatter each burst's views across the
+    whole epoch. Batch diversity comes from ``batch_interleave`` on the
+    dataset instead, which spreads one burst's views across the epoch while
+    keeping every physical batch made of distinct source crops.
+    Workers are recycled every epoch on purpose. Their caches are small
+    (~120 MB) and each epoch plans new sources, while native PDF/image memory
+    keeps growing in a long-lived worker: with ``persistent_workers`` one
+    validation worker reached ~4.6 GB by epoch 5 and the kernel OOM-killed the
+    run on the 7.7 GB training machine (pretrain_v9, 2026-12-07).
+    """
+    workers = int(getattr(args, "workers", 0))
+    common = {
+        "batch_size": microbatch,
+        "shuffle": False,
+        "pin_memory": torch.cuda.is_available() and bool(getattr(args, "pin_memory", True)),
+        "worker_init_fn": _worker_init,
+        "persistent_workers": False,
+    }
+    train_loader = DataLoader(train_ds, num_workers=workers, drop_last=True, **common)
+    val_loader = (
+        DataLoader(val_ds, num_workers=min(2, workers), drop_last=False, **common)
+        if val_ds is not None else None
+    )
+    return train_loader, val_loader
+
+
+def evaluate_ssl_model(model, criterion, loader, *, device: torch.device) -> dict[str, float]:
+    """Read-only validation pass: no gradients, no weight updates, no BN drift."""
+    model.eval()
+    totals = {"loss": 0.0, "l1": 0.0, "edge": 0.0}
+    items = 0
+    context = torch.inference_mode()
+    with context:
+        for deg, clean, mask in loader:
+            deg, clean, mask = batch_to_device(deg, clean, mask, device,
+                                               non_blocking=device.type == "cuda")
+            autocast = (torch.amp.autocast("cuda", dtype=torch.float16)
+                        if device.type == "cuda" else nullcontext())
+            with autocast:
+                pred = model(deg)
+                _, stats = criterion(pred, clean, mask)
+            count = int(deg.shape[0])
+            for key in totals:
+                value = stats[key]
+                totals[key] += (value.detach() if isinstance(value, torch.Tensor)
+                                else float(value)) * count
+            items += count
+    if not items:
+        return {"loss": float("nan"), "l1": float("nan"), "edge": float("nan")}
+    if any(isinstance(v, torch.Tensor) for v in totals.values()):
+        vals = torch.stack(
+            [torch.as_tensor(v, device=device, dtype=torch.float32) / items for v in totals.values()]
+        ).cpu().tolist()
+        return {key: float(val) for key, val in zip(totals.keys(), vals)}
+    return {key: float(value) / items for key, value in totals.items()}
+
+
 def train(args: argparse.Namespace) -> None:
     validate_pretrain_settings(args)
     out_dir: Path = args.out.resolve()
@@ -843,6 +1023,8 @@ def train(args: argparse.Namespace) -> None:
         labeled_annotations=[
             Path(f) for pattern in args.labeled_annotations for f in glob.glob(pattern, recursive=True)
         ],
+        duplicate_index=_duplicate_index(getattr(args, 'duplicate_index', None)),
+        label_stores=getattr(args, 'label_store', None),
     )
     extra_glyphs, extra_report = load_extra_glyphs(args)
     audit['extra_symbol_glyphs'] = {'total': len(extra_glyphs), 'sources': extra_report,
@@ -898,7 +1080,8 @@ def train(args: argparse.Namespace) -> None:
     page_hash_cache = Path(args.work_root) / 'pdf_page_hashes.sqlite'
     try:
         claimed = PageHashCache(page_hash_cache).register_evaluation(
-            blueprint_sets(args.data_root).pdfs('evaluation'))
+            blueprint_sets(args.data_root, index=_duplicate_index(
+                getattr(args, 'duplicate_index', None))).pdfs('evaluation'))
         print(f'Evaluation page fingerprints claimed: {claimed}', flush=True)
     except FileNotFoundError:
         pass
@@ -928,30 +1111,28 @@ def train(args: argparse.Namespace) -> None:
         'library_symbol_share': getattr(args, 'library_symbol_share', 0.5),
         'page_hash_cache': page_hash_cache,
     }
-    train_ds = BlueprintSSLDataset(
-        train_manifest, size=args.imgsz, items_per_epoch=args.items_per_epoch,
-        seed=args.seed, uint8_output=True,
-        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **data_opts,
-    )
-    val_ds = BlueprintSSLDataset(
-        val_manifest, size=args.imgsz, items_per_epoch=args.val_items,
-        seed=args.seed + 9999, deterministic_eval=True, uint8_output=True,
-        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **data_opts,
-    ) if val_manifest['buckets'] else None
-
     microbatch, accumulate = resolve_batch_plan(
         args.batch, configured_microbatch(args)
     )
-    train_loader = DataLoader(
-        # Epoch-specific randomized source pairs are preplanned inside the
-        # dataset. Shuffling here would destroy consecutive PDF cache hits.
-        train_ds, batch_size=microbatch, shuffle=False, num_workers=args.workers,
-        pin_memory=True, drop_last=True, worker_init_fn=_worker_init,
+    # Views of one source burst are spread `args.batch` items apart so every
+    # physical microbatch and every accumulated optimizer step sees distinct
+    # source crops instead of repeated views of a single drawing.
+    train_opts = {**data_opts, 'batch_interleave': max(microbatch, int(args.batch))}
+    train_ds = BlueprintSSLDataset(
+        train_manifest, size=args.imgsz, items_per_epoch=args.items_per_epoch,
+        seed=args.seed, uint8_output=True,
+        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache', **train_opts,
     )
-    val_loader = DataLoader(
-        val_ds, batch_size=microbatch, shuffle=False, num_workers=min(2, args.workers),
-        pin_memory=True, drop_last=False, worker_init_fn=_worker_init,
-    ) if val_ds is not None else None
+    # The validation monitor is read-only: it must never claim a page's
+    # fingerprint as a training owner in the shared cache.
+    val_ds = BlueprintSSLDataset(
+        val_manifest, size=args.imgsz, items_per_epoch=args.val_items,
+        seed=args.seed + 9999, deterministic_eval=True, uint8_output=True,
+        pdf_thumbnail_cache_dir=Path(args.work_root) / 'pdf_thumbnail_cache',
+        batch_interleave=microbatch, claim_page_ownership=False, **data_opts,
+    ) if val_manifest['buckets'] else None
+
+    train_loader, val_loader = build_ssl_dataloaders(train_ds, val_ds, args, microbatch)
 
     model = Yolo26P2SSLModel('yolo26n-p2.yaml', imgsz=args.imgsz).to(device)
     # Detect is never called during SSL reconstruction. Do not optimize its
@@ -966,14 +1147,7 @@ def train(args: argparse.Namespace) -> None:
     criterion = BlueprintSSLLoss(tensor_stats=True).to(device)
     optimizer = build_ssl_optimizer(model, args.optimizer, lr=args.lr)
 
-    warmup_epochs = min(3, max(1, args.epochs // 15))
-
-    def lr_lambda(ep: int) -> float:
-        if ep < warmup_epochs:
-            return float(ep + 1) / float(warmup_epochs)
-        prog = (ep - warmup_epochs) / max(1, args.epochs - warmup_epochs)
-        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
-
+    lr_lambda, warmup_epochs = build_ssl_lr_lambda(args.epochs)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     scaler = torch.amp.GradScaler('cuda')
 
@@ -983,20 +1157,27 @@ def train(args: argparse.Namespace) -> None:
 
     resume_ckpt = out_dir / 'last_pretrain.pt'
     if args.resume and resume_ckpt.is_file():
-        ckpt = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        # Load on CPU first so resuming on a 6 GiB GPU never allocates a duplicate
+        # model + MuSGD optimizer copy on CUDA alongside the live training model.
+        ckpt = torch.load(resume_ckpt, map_location="cpu", weights_only=False)
         if ckpt.get('run_fingerprint') != identity:
+            del ckpt
             raise ValueError('SSL resume dataset/configuration fingerprint differs from checkpoint')
         model.load_state_dict(ckpt['model'])
         optimizer.load_state_dict(ckpt['optimizer'])
         scheduler.load_state_dict(ckpt['scheduler'])
         scaler.load_state_dict(ckpt['scaler'])
         start_epoch = int(ckpt['epoch']) + 1
-        best_val = float(ckpt.get('best_val', float('inf')))
+        raw_best = float(ckpt.get('best_val', float('inf')))
+        best_val = raw_best if math.isfinite(raw_best) else float('inf')
         history = list(ckpt.get('history', []))
         if 'torch_rng_state' in ckpt:
             torch.set_rng_state(ckpt['torch_rng_state'].cpu())
-        if 'cuda_rng_state_all' in ckpt:
+        if 'cuda_rng_state_all' in ckpt and torch.cuda.is_available():
             torch.cuda.set_rng_state_all([state.cpu() for state in ckpt['cuda_rng_state_all']])
+        del ckpt
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         print(f'Resumed from epoch {start_epoch} (best_val={best_val:.5f})', flush=True)
 
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -1059,28 +1240,18 @@ def train(args: argparse.Namespace) -> None:
                     flush=True,
                 )
 
+        # Exits the training workers now; otherwise they stay resident next to
+        # the validation workers until the next epoch rebinds the iterator.
+        del loader_iter
+
         epoch_lr = optimizer.param_groups[0]['lr']
         scheduler.step()
 
         # Read-only validation monitor (no gradients, no weight updates)
         val_loss = val_l1 = val_edge = float('nan')
         if val_loader is not None:
-            model.eval()
-            vl = vl1 = ve = 0.0
-            vitems = 0
-            with torch.inference_mode():
-                for deg, clean, mask in val_loader:
-                    deg, clean, mask = batch_to_device(deg, clean, mask, device)
-                    with torch.amp.autocast('cuda', dtype=torch.float16):
-                        pred = model(deg)
-                        _, vstats = criterion(pred, clean, mask)
-                    count = int(deg.shape[0])
-                    vl += vstats['loss'] * count
-                    vl1 += vstats['l1'] * count
-                    ve += vstats['edge'] * count
-                    vitems += count
-            if vitems:
-                val_loss, val_l1, val_edge = torch.stack((vl, vl1, ve)).div(vitems).cpu().tolist()
+            val_stats = evaluate_ssl_model(model, criterion, val_loader, device=device)
+            val_loss, val_l1, val_edge = val_stats['loss'], val_stats['l1'], val_stats['edge']
 
         dt = time.time() - t0
         monitor = ssl_checkpoint_monitor(tr_loss / max(1, steps), val_loss,
@@ -1140,15 +1311,20 @@ def main() -> None:
     p.add_argument('--pool-val-fraction', type=float, default=0.10)
     p.add_argument('--seed', type=int, default=2026)
     p.add_argument('--labeled-annotations', action='append', default=[], metavar='GLOB',
-                   help='Verified positive device JSONs used for device-centered SSL crops')
+                   help='Page JSONs with device boxes (reviewed or not); these pages and the areas '
+                        'around their boxes are sampled more often')
     p.add_argument('--neca-dir', type=Path, default=None,
                    help='NECA_100_Vector_Library containing symbols.json and all vector SVGs')
     p.add_argument('--symbol-library', type=Path, action='append', default=[],
                    help='Crop library (legend_symbol_crops, harvested_symbols) whose non-rejected drawings '
                         'are composited next to NECA glyphs; repeatable')
     p.add_argument('--label-store', type=Path, action='append', default=[],
-                   help='Also composite crops of human-verified boxes from this label store '
+                   help='Sample this label store\'s labelled pages and areas more often, and composite '
+                        'crops of its human-verified boxes '
                         '(training drawings only: 1_blueprints/*.pdf, never 1_blueprints/evaluation)')
+    p.add_argument('--duplicate-index', type=Path, default=None,
+                   help='Page near-duplicate skip index (scripts_dedup_pages.py): each sheet '
+                        'enumerates once. Default $DUPLICATE_PAGE_INDEX, else no filtering')
     p.add_argument('--library-symbol-share', type=float, default=0.5,
                    help='Probability an inserted symbol comes from the libraries instead of NECA')
     p.add_argument('--max-symbols', type=int, default=16,
@@ -1158,8 +1334,8 @@ def main() -> None:
     p.add_argument('--symbol-augment-probability', type=float, default=1.00)
     p.add_argument('--procedural-fraction', type=float, default=0.25)
     p.add_argument('--clean-fraction', type=float, default=0.20)
-    p.add_argument('--crop-reuse-views', type=int, default=4,
-                   help='Independent augmentations of each exact source crop before selecting a new page/site')
+    p.add_argument('--crop-reuse-views', type=int, default=1,
+                   help='Samples taken from one spot before moving to the next page; 1 uses the most pages')
     p.add_argument('--crop-bank-size', type=int, default=32,
                    help='Stable region slots per PDF page or source image; reused across epochs')
     p.add_argument('--fresh-crop-probability', type=float, default=.20,

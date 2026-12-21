@@ -715,9 +715,12 @@ data class PlanDrawing(
         zones.singleOrNull { it.page == page && it.contains(first) && it.contains(second) }
 
     fun crossesZoneBoundary(page: Int, first: PlanPoint, second: PlanPoint): Boolean {
-        val a = zones.firstOrNull { it.page == page && it.contains(first) }
-        val b = zones.firstOrNull { it.page == page && it.contains(second) }
-        return a != b
+        val pageZones = zones.filter { it.page == page }
+        val a = pageZones.firstOrNull { it.contains(first) }
+        val b = pageZones.firstOrNull { it.contains(second) }
+        if (a != b) return true
+        if (a != null) return false
+        return pageZones.any { segmentIntersectsZone(first, second, it) }
     }
 
     /** Fits the calibration governing a span from [first] to [second] on [page]. */

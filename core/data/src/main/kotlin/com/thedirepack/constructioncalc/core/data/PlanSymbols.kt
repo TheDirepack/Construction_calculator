@@ -83,6 +83,15 @@ class PlanSymbols internal constructor(
 
     fun readMeta(): SymbolLibraryMeta = metaQueue.enqueueSync { readMetaUnlocked() }
 
+    /** Clears the whole library (symbols + metadata). Used by backup rollback to undo a partial restore. */
+    fun clearAll() {
+        val deleted = directory.listFiles().orEmpty()
+            .filter { it.isFile && it.extension == "json" && isValidUuid(it.nameWithoutExtension) }
+            .count { it.delete() }
+        if (deleted > 0) AtomicFiles.syncDirectory(directory)
+        metaQueue.enqueueSync { AtomicFiles.delete(File(directory, META_FILE_NAME)) }
+    }
+
     fun writeMeta(meta: SymbolLibraryMeta) {
         metaQueue.enqueueSync { writeMetaUnlocked(meta) }
     }
@@ -254,6 +263,8 @@ class PlanSymbols internal constructor(
                 }
             }
         }
+
+        override fun clear() = clearAll()
     }
 
     internal fun writeSymbol(symbol: PlanSymbol) {

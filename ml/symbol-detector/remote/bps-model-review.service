@@ -1,0 +1,14 @@
+[Unit]
+Description=Model proposal review server (proposals only, separate from the training label store)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/max/Projects/blueprint-symbols/code
+ExecStart=/home/max/Projects/blueprint-symbols/.venv/bin/python -m annotator.model_review --proposals-dir /home/max/Projects/blueprint-symbols/work/model_proposals_store --data-root /home/max/Projects/blueprint-symbols/data/blueprints_and_libraries --weights /home/max/Projects/blueprint-symbols/work/phase2_v10_r1/runs/phase2_v10_r1/weights/best_real.pt --host 0.0.0.0 --port 8766
+Environment=MODEL_TAG=prelabel_v10_r1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

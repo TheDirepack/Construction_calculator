@@ -98,7 +98,7 @@ def test_unlabeled_plan_is_warped_without_fabricating_boxes():
 
 def test_full_dataset_keeps_page_input_target_alignment(tmp_path):
     import json
-    import torch
+    torch = pytest.importorskip("torch")
     from blueprint_symbols.ssl_pretrain import BlueprintSSLDataset
 
     source = tmp_path / "drawing.png"

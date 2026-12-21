@@ -14,6 +14,7 @@ mining only re-weights entries that are already verified negatives.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 # Precision-first negative weighting (all values are floats: Ultralytics
@@ -47,7 +48,34 @@ DEFAULT_PHASE2_LOSS_CFG = {
     'hard_neg_base_weight': 1.0,
     # Optional focal-style weighting of ordinary verified far negatives only.
     'easy_neg_gamma': 0.0,
+    # Independent far-background reduction and confidence-gated mining bonus.
+    # The server launcher enables them; raw criterion defaults retain legacy behavior.
+    'far_neg_normalize': 0.0,
+    'hard_neg_bonus_gamma': 0.0,
     'hard_neg_tile_cap': 2.0,
+    # Weight of the separately-normalised negative term of the classification
+    # loss (see PartialDetectionLoss._classification_loss). 1.0 preserves the
+    # historical relative negative strength without the head/batch imbalance
+    # of dividing the whole BCE sum by the positive count.
+    'cls_neg_scale': 1.0,
+    # 'upstream' divides the whole weighted BCE sum by the head's positive count
+    # (Ultralytics' v8DetectionLoss normalisation). 'balanced' normalises the
+    # positive and negative terms over their own supports, which removes the
+    # one2one amplification and the 0-positive-microbatch spike but measured
+    # worse on this dataset's own metrics (mAP50 0 at epochs 1-2 for scales
+    # 0.25/1.0 against 0.0006/0.00445 for upstream), so it is opt-in.
+    'cls_normalization': 'upstream',
+    # Weight of the shape-prior term (PartialDetectionLoss._shape_prior_loss):
+    # a soft reward for assigned-positive boxes that keep their device class's
+    # ideal aspect (a 2x2 troffer square, a 2x4 twice as long). Each positive
+    # adds weight * log(a' / r')^2, weighted by the assignment score and
+    # normalised like the CIoU term it joins, inside the graph so the gradient
+    # reaches the box head; a' = max(a, 1/a) and r' = max(r, 1/r) make it
+    # rotation-independent, so a 2x4 drawn either way round is on-shape.
+    # 0.0 (default) is inert, and without BPS_SHAPE_PRIORS every class ideal
+    # is unknown and the term stays at exactly zero, so existing runs are
+    # bit-identical.
+    'shape_prior_weight': 0.0,
 }
 
 
@@ -103,12 +131,21 @@ def read_supervision(data_yaml: Path) -> dict | None:
         if (not isinstance(roles, dict) or set(roles) != seen
                 or any(role not in valid_roles for role in roles.values())):
             raise ValueError('invalid phase-two sample_roles metadata')
+    weights = raw.get('sample_weights')
+    if weights is not None:
+        if (not isinstance(weights, dict)
+                or any(not isinstance(stem, str) or stem not in seen for stem in weights)
+                or any(type(w) not in (int, float) or not math.isfinite(w)
+                       or not 0.0 < float(w) <= 2.0 for w in weights.values())):
+            raise ValueError('invalid phase-two sample_weights metadata')
     return raw
 
 
 def uses_role_aware_loss(supervision: dict | None) -> bool:
     """Complete annotated datasets still need source-role weighting."""
-    return supervision is not None and (supervision['has_partial'] or supervision.get('sample_roles') is not None)
+    return supervision is not None and (supervision['has_partial']
+                                        or supervision.get('sample_roles') is not None
+                                        or supervision.get('sample_weights') is not None)
 
 
 def build_masked_detection_trainer(
@@ -170,6 +207,7 @@ def build_masked_detection_trainer(
                 tile=cfg.tile, coverage=supervision['samples'],
                 num_classes=nc,
                 sample_roles=supervision.get('sample_roles'),
+                sample_weights=supervision.get('sample_weights'),
             )
 
         def get_model(self, cfg=None, weights=None, verbose=True):
@@ -177,7 +215,8 @@ def build_masked_detection_trainer(
             if type(model).__name__ != 'DetectionModel':
                 raise TypeError('unrecognized model type for phase-two partial supervision')
             if loss_cfg:
-                model.phase2_loss_cfg = {k: float(v) for k, v in loss_cfg.items()}
+                model.phase2_loss_cfg = {k: (v if k == 'cls_normalization' else float(v))
+                                for k, v in loss_cfg.items()}
             # Replace the method through a globally importable subclass.
             # Avoid setting a locally defined bound init_criterion function:
             # torch.save()/Ultralytics checkpoints must pickle this model.

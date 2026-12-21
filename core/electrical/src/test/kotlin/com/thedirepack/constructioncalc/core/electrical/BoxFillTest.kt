@@ -78,6 +78,17 @@ class BoxFillTest {
     }
 
     @Test
+    fun largeDeviceCountDoesNotWrapIntegerArithmetic() {
+        val res = BoxFill.calculate(
+            BoxFillRequest(conductors = emptyList(), devices = listOf(BoxDeviceEntry(1_073_741_824, ConductorSize.AWG_12))),
+        )!!
+        assertEquals(4_831_838_208.0, res.deviceVolumeCuIn, 1e-6)
+        assertEquals(res.deviceVolumeCuIn, res.totalVolumeCuIn, 0.0)
+        assertTrue(res.totalVolumeCuIn > 0.0)
+        assertTrue(res.suitableBoxes.isEmpty())
+    }
+
+    @Test
     fun rejectsConductorLargerThan6Awg() {
         assertNull(
             BoxFill.calculate(BoxFillRequest(conductors = listOf(BoxConductorEntry(ConductorSize.AWG_4, 2)))),

@@ -36,6 +36,7 @@ import numpy as np
 from .dataset_manifest import assign_holdout_eval_sets, trusted_training_instance
 from .label_schema import load_training_page, parse_page_ref
 from .multiscale import plan_pyramid_tiles
+from . import shape_priors as _shape_priors
 from .page_detector import (LocalPageDetector, decode_onnx_tile_outputs, merge_tile_detections,
                             tile_raw_detections)
 
@@ -230,12 +231,23 @@ def predict_full_page_torch(
     try:
         model.eval()
         param = next(model.parameters(), None)
-        target_device = device if device is not None else (
-            param.device if param is not None else torch.device("cpu")
-        )
+        if device is None:
+            target_device = param.device if param is not None else torch.device("cpu")
+        elif isinstance(device, torch.device):
+            target_device = device
+        elif isinstance(device, int) or (isinstance(device, str) and device.isdigit()):
+            target_device = torch.device(f"cuda:{device}")
+        else:
+            target_device = torch.device(device)
+        if param is not None and param.device != target_device:
+            model.to(target_device)
+            param = next(model.parameters(), None)
         target_dtype = (
             param.dtype if (param is not None and param.is_floating_point()) else torch.float32
         )
+        if target_device.type == "cpu" and target_dtype == torch.float16:
+            model.float()
+            target_dtype = torch.float32
         layers = getattr(model, "model", None)
         detect = layers[-1] if layers is not None and len(layers) > 0 else None
         output_layout = (
@@ -319,26 +331,63 @@ def _iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         return np.where(union > 0, inter / np.where(union > 0, union, 1.0), 0.0)
 
 
+_SHAPE_PRIORS_ENV = 'BPS_SHAPE_PRIORS'
+_env_priors_cache: dict | None = None
+_env_priors_loaded = False
+
+
+def _env_shape_priors() -> dict | None:
+    """Shape priors from $BPS_SHAPE_PRIORS, loaded once (set ``BPS_SHAPE_PRIORS``
+    to a priors JSON so real-page scoring reports shape consistency)."""
+    global _env_priors_cache, _env_priors_loaded
+    if not _env_priors_loaded:
+        _env_priors_loaded = True
+        path = os.environ.get(_SHAPE_PRIORS_ENV)
+        if path and Path(path).is_file():
+            try:
+                _env_priors_cache = _shape_priors.load_priors(path)
+            except (OSError, ValueError):
+                _env_priors_cache = None
+    return _env_priors_cache
+
+
+def shape_priors_class(instance: dict, priors: dict | None) -> float | None:
+    """The ideal aspect for an instance's class, or None."""
+    if not priors:
+        return None
+    return _shape_priors.ideal_aspect(
+        _shape_priors.class_name(str(instance.get('symbol_family')),
+                                 instance.get('symbol_variant')), priors)
+
+
+def shape_priors_dev(box, ideal: float) -> float | None:
+    """Signed log aspect deviation of a box from its class ideal."""
+    return _shape_priors.shape_deviation(box, ideal)
+
+
 class _PageMatcher:
     """One labelled page's detections against its truth, IoUs computed once,
     scored at any cutoff (``score``) with ``score_complete_page`` semantics."""
 
     def __init__(self, detections: list[dict], gt_instances: list[dict], *, class_names: set[str],
-                 match_iou: float = 0.50, near_iou: float = 0.10) -> None:
+                 match_iou: float = 0.50, near_iou: float = 0.10,
+                 shape_priors: dict | None = None) -> None:
         self.dets = sorted((d for d in detections if d.get("symbol_family") in class_names),
                            key=_det_sort_key)
         self.conf = np.array([float(d["confidence"]) for d in self.dets], dtype=np.float64)
         self.cls = [str(d["symbol_family"]) for d in self.dets]
-        gts = [(list(map(float, g["bbox_xyxy"])), str(g["symbol_family"]))
+        gts = [(list(map(float, g["bbox_xyxy"])), str(g["symbol_family"]),
+                shape_priors_class(g, shape_priors))
                for g in gt_instances
                if g.get("symbol_family") in class_names and trusted_training_instance(g)]
-        self.gt_cls = np.array([c for _, c in gts], dtype=object)
+        self.gt_cls = np.array([c for _, c, _ in gts], dtype=object)
+        self.gt_ideal = [ideal for _, _, ideal in gts]
         self.n_gt = len(gts)
         self.match_iou = float(match_iou)
         self.near_iou = float(near_iou)
         self.iou = _iou_matrix(
             np.array([[float(v) for v in d["bbox_xyxy"]] for d in self.dets], dtype=np.float64).reshape(-1, 4),
-            np.array([b for b, _ in gts], dtype=np.float64).reshape(-1, 4))
+            np.array([b for b, _, _ in gts], dtype=np.float64).reshape(-1, 4))
 
     def keep(self, threshold: float, class_cutoffs: dict[str, float] | None = None) -> np.ndarray:
         if class_cutoffs:
@@ -353,6 +402,7 @@ class _PageMatcher:
         tp_exact = tp_wrong = 0
         exact_classes = Counter()
         confusion = Counter()
+        shape_devs: list[float] = []
         if self.n_gt:
             for exact in (True, False):
                 for di in idx:
@@ -368,6 +418,11 @@ class _PageMatcher:
                     matched.add(di)
                     if exact:
                         tp_exact += 1
+                        ideal = self.gt_ideal[gi]
+                        if ideal:
+                            dev = shape_priors_dev(self.dets[di].get("bbox_xyxy"), ideal)
+                            if dev is not None:
+                                shape_devs.append(dev)
                         if detail:
                             exact_classes[self.cls[di]] += 1
                     else:
@@ -391,6 +446,13 @@ class _PageMatcher:
             "fp_off_label": fp_off,
             "fn_missed": self.n_gt - tp_exact - tp_wrong,
         }
+        if shape_devs:
+            # Shape-consistency of placed boxes (the human's ask: a 2x2 is
+            # square, a 2x4 is twice one dimension, the learned mean covers
+            # the rest). 0 is on-shape; |dev| is log aspect error.
+            result["shape_matches"] = len(shape_devs)
+            result["shape_deviation_sum"] = sum(abs(d) for d in shape_devs)
+            result["shape_within_25"] = sum(1 for d in shape_devs if abs(d) <= 0.2231)
         if detail:
             result["gt_by_class"] = dict(Counter(map(str, self.gt_cls)))
             result["predicted_by_class"] = dict(Counter(self.cls[i] for i in idx))
@@ -407,10 +469,12 @@ def score_complete_page(
     conf_threshold: float = 0.25,
     match_iou: float = 0.50,
     near_iou: float = 0.10,
+    shape_priors: dict | None = None,
 ) -> dict:
     """Match page detections against ground-truth instances by location and class."""
     m = _PageMatcher(detections, gt_instances, class_names=class_names,
-                     match_iou=match_iou, near_iou=near_iou)
+                     match_iou=match_iou, near_iou=near_iou,
+                     shape_priors=shape_priors if shape_priors is not None else _env_shape_priors())
     return m.score(m.keep(conf_threshold))
 
 
@@ -422,6 +486,9 @@ def _aggregate_complete_scores(per_page: list[dict]) -> dict:
     fp_near = sum(p["fp_near_gt"] for p in per_page)
     fp_off = sum(p["fp_off_label"] for p in per_page)
     fn_missed = sum(p["fn_missed"] for p in per_page)
+    shape_matches = sum(p.get("shape_matches", 0) for p in per_page)
+    shape_sum = sum(p.get("shape_deviation_sum", 0.0) for p in per_page)
+    shape_within = sum(p.get("shape_within_25", 0) for p in per_page)
     precision = float(tp_exact / dets) if dets > 0 else 0.0
     recall = float(tp_exact / gt_total) if gt_total > 0 else 0.0
     f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
@@ -444,6 +511,9 @@ def _aggregate_complete_scores(per_page: list[dict]) -> dict:
         "f1_exact": round(f1, 5),
         "f05_exact": round(f05, 5),
         "location_recall": round(loc_recall, 5),
+        **({"shape_deviation_mean": round(shape_sum / shape_matches, 5),
+            "shape_within_25_share": round(shape_within / shape_matches, 5)}
+           if shape_matches else {}),
     }
 
 
@@ -564,7 +634,8 @@ def _complete_record(row: dict, dets: list[dict], instances: list[dict], class_s
         "eval_set": row.get("eval_set"),
         "tiles": tiles,
         "blank": False,
-        "matcher": _PageMatcher(dets, instances, class_names=class_set),
+        "matcher": _PageMatcher(dets, instances, class_names=class_set,
+                                shape_priors=_env_shape_priors()),
     }
 
 
@@ -709,7 +780,9 @@ def choose_operating_point(records: list[dict], *, margin: float = DEFAULT_BLANK
     2: the best ``fp_score`` cutoff that clears the blank maximum by ``margin``
        and reaches ``min_recall`` (with at least one symbol found);
     1: no cutoff does both: the fewest-blank-FP cutoff reaching ``min_recall``
-       (``margin_ok`` false);
+       (``margin_ok`` false). A tier-1 *global* cutoff is never selected from on
+       its own - only a per-class calibration with zero blank false positives
+       rescues it, via ``checkpoint_selection_score`` returning tier 2;
     0: nothing reaches ``min_recall`` (or there are no labelled pages): never
        saved as ``best_real.pt`` and no recommended cutoff.
 
@@ -1037,16 +1110,26 @@ def evaluate_selection(model, selected: dict, *, names: dict[int, str], imgsz: i
         "fp_score_beta": FP_SCORE_BETA,
         "sweep": sweep,
         "chosen_threshold": chosen,
-        "selection_tier": choice["tier"],
-        "eligible": choice["eligible"],
-        "ineligible_reason": choice["reason"] if not choice["eligible"] else None,
+        "selection_tier": score_tier,
+        # Selection and export read THIS field, not choose_operating_point's
+        # tier-1 diagnostic eligibility. A tier-1 global cutoff does not clear
+        # the blank-page maximum - it predicts false positives on sheets known
+        # to be empty, which is exactly how a margin-failing checkpoint (r11:
+        # real_score -0.644, 31 blank false positives on the locked test pages)
+        # became the deployed best_real.pt. checkpoint_selection_score returns
+        # tier 2 only when a per-class calibration reaches zero blank FPs, so
+        # score_tier >= 2 keeps that legitimate rescue path.
+        "eligible": score_tier >= 2,
+        "ineligible_reason": (
+            choice["reason"] if score_tier < 2 else None),
+        "global_tier": int(choice["tier"]),
         "selection_note": choice["reason"],
         "margin": margin,
         "min_recall": min_recall,
         "blank_max_conf_bound": choice["blank_max_conf_bound"],
         "margin_cutoff": choice["margin_cutoff"],
         "blank_margin_gap": choice["margin_gap"],
-        "margin_ok": choice["margin_ok"],
+        "margin_ok": score_tier == 2,
         "recommended_confidence": threshold,
         "recommended_class_base_confidence": class_base,
         "recommended_class_confidence": class_cut,
@@ -1206,16 +1289,43 @@ def build_real_eval_callback(
     if margin < 0 or not 0 <= min_recall <= 1 or stress_every < 0 or report_every < 0:
         raise ValueError("margin >= 0, 0 <= min_recall <= 1, stress_every >= 0, report_every >= 0")
     manifest_path = Path(manifest_path).resolve()
-    state = {"best_score": None, "evaluations": 0, "selected": None}
+    state = {"best_score": None, "evaluations": 0, "selected": None, "done": False, "seen_epochs": set()}
 
     def on_fit_epoch_end(trainer) -> None:
         import torch
 
+        if int(os.environ.get("RANK", -1)) not in (-1, 0):
+            return
+        if state["done"]:
+            return
         epoch_0 = int(getattr(trainer, "epoch", 0))
         total_epochs = int(getattr(trainer, "epochs", 0) or 0)
+        stopped = bool(getattr(trainer, "stop", False))
+        if epoch_0 in state["seen_epochs"]:
+            if stopped:
+                state["done"] = True
+            return
         is_first = epoch_0 == 0
         is_periodic = ((epoch_0 + 1) % every_epochs) == 0
         is_last = total_epochs > 0 and (epoch_0 + 1) >= total_epochs
+        if stopped:
+            # Ultralytics final_eval() re-fires on_fit_epoch_end after early stop
+            # or after the final epoch. On a normal final epoch, Ultralytics may
+            # set trainer.stop=True before callbacks run; still run that final
+            # epoch unless real selection already stopped training earlier.
+            if not (total_epochs > 0 and epoch_0 == total_epochs - 1):
+                state["done"] = True
+                return
+            save_dir_attr = getattr(trainer, "save_dir", None)
+            if save_dir_attr is not None:
+                sel_path = Path(save_dir_attr) / "real_selection.json"
+                if sel_path.is_file():
+                    try:
+                        if json.loads(sel_path.read_text(encoding="utf-8")).get("stopped_by_real_patience"):
+                            state["done"] = True
+                            return
+                    except (OSError, ValueError):
+                        pass
         if not (is_first or is_periodic or is_last):
             return
 
@@ -1234,7 +1344,7 @@ def build_real_eval_callback(
             metrics, ev_state = evaluate_selection(eval_model, selected, names=names, margin=margin,
                                                    min_recall=min_recall, **kw)
             # Training-page fallback is useful for diagnosis, not checkpoint selection.
-            if selected["page_pool"] != "real_holdout" or selected.get("val_test_independent") is False:
+            if selected["page_pool"] != "real_holdout" or selected.get("val_test_independent") is not True:
                 metrics["eligible"] = False
                 metrics["ineligible_reason"] = "real checkpoint selection requires independent held-out evaluation"
                 metrics["recommended_confidence"] = None
@@ -1267,7 +1377,7 @@ def build_real_eval_callback(
                 weights_dir = save_dir / "weights"
                 weights_dir.mkdir(parents=True, exist_ok=True)
                 best_real_path = weights_dir / "best_real.pt"
-                ckpt_model = copy.deepcopy(eval_model).half().cpu().eval()
+                ckpt_model = copy.deepcopy(eval_model).cpu().half().eval()
                 if hasattr(ckpt_model, "criterion"):
                     ckpt_model.criterion = None
                 train_args = dict(vars(trainer.args)) if hasattr(trainer, "args") else {}
@@ -1287,6 +1397,10 @@ def build_real_eval_callback(
                 tmp_pt = best_real_path.with_name(f".{best_real_path.name}.{os.getpid()}.tmp")
                 torch.save(ckpt, tmp_pt)
                 os.replace(tmp_pt, best_real_path)
+
+            state["seen_epochs"].add(epoch_0)
+            if is_last or stopped:
+                state["done"] = True
 
             c50 = metrics["complete_050"]
             stress = metrics.get("stress") or {}

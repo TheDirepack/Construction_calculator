@@ -6,13 +6,40 @@ Empty validation/test sets and unverified source grouping are rejected.
 from __future__ import annotations
 from pathlib import Path
 from collections import Counter,defaultdict
-import hashlib, math, sys
+import hashlib, json, math, os, sys
 import cv2
 from .inkling_training import SOURCE_TYPE as INKLING_PSEUDO_SOURCE, supported_pseudo_instance
 from .label_schema import (PageFingerprints, annotation_sha256, load_training_page, page_fingerprint,
                            page_training_ready, read_page)
+from .duplicate_page_index import DuplicatePageIndex
 
 EXCLUDED={'__unmapped__','unmapped','ignore','unknown_symbol','__ignore__'}
+
+
+MODEL_REVIEW = 'drive_model_review'
+
+
+def _label_store_ref(page_ref: Path) -> tuple[Path, int] | None:
+    """(source PDF, 1-based page) of a page reference into a label-store
+    labels file (``<document folder>/<stem>_labels.json#p12``), from the
+    folder's ``document.json``. None for anything else (a standalone page
+    JSON, or a document.json we cannot read)."""
+    from blueprint_symbols.label_schema import parse_page_ref
+    ref = parse_page_ref(page_ref)
+    if ref is None:
+        return None
+    labels, page = ref
+    try:
+        data = json.loads((labels.parent / 'document.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    source = data.get('source') if isinstance(data, dict) else None
+    if not source:
+        return None
+    path = Path(str(source))
+    if not path.is_absolute():
+        path = (labels.parent / path).resolve()
+    return (path, page) if path.suffix.casefold() == '.pdf' else None
 
 
 def trusted_training_instance(instance: dict) -> bool:
@@ -48,12 +75,32 @@ def trusted_training_instance(instance: dict) -> bool:
     return True
 
 
+def training_target(instance: dict) -> bool:
+    """A box the detector may learn from: a trusted label, or a box a vision
+    model drew that ``scripts_import_drive_reviews.py`` let through. The second
+    kind is never evaluation truth; scoring uses ``trusted_training_instance``."""
+    source = instance.get('source')
+    return trusted_training_instance(instance) or (
+        isinstance(source, dict) and source.get('kind') == MODEL_REVIEW
+        and instance.get('review_status') == 'unreviewed')
+
+
 def _sha(path:Path) -> str:
     digest=hashlib.sha256()
     with path.open('rb') as f:
         for block in iter(lambda:f.read(1<<20),b''):
             digest.update(block)
     return digest.hexdigest()
+
+def _fingerprint_dedup_enabled() -> bool:
+    """Whether to fingerprint-scan for duplicate symbol-free sheets at manifest
+    time. Set BPS_PREDEDUP_CORPUS=1 when the corpus was already compacted by
+    scripts_compact_duplicates.py: the per-page fingerprint scan (render,
+    fingerprint, match over every earlier page) is then a pre-process and is
+    skipped here; exact-raster digest dedup and all split/leakage guards stay.
+    """
+    return os.environ.get('BPS_PREDEDUP_CORPUS', '0').lower() not in ('1', 'true', 'yes')
+
 
 def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:float=.15,
                    require_verified_groups:bool=True,
@@ -63,7 +110,8 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
                    train_only_files: list[Path] | None = None,
                    holdout_files: list[Path] | None = None,
                    pseudo_files: list[Path] | None = None,
-                   require_independent_test: bool = False) -> dict:
+                   require_independent_test: bool = False,
+                   duplicate_index: DuplicatePageIndex | None = None) -> dict:
     """Stable group-aware partitions; same image in different groups is an error.
 
     ``evaluation_files``: pages of the evaluation drawings
@@ -84,13 +132,22 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
 
     Stratification cannot guarantee held-out coverage of all rare classes;
     distribution and coverage warnings are explicitly reported.
+
+    ``duplicate_index``: an optional page near-duplicate skip index
+    (``scripts_dedup_pages.py``). Pages it marks ``duplicate_of`` an earlier
+    page, and pages of PDFs it lists as fully duplicate, are skipped before
+    splitting and reported in ``skipped_duplicate_pages``. Labels never move:
+    a skipped page's saved labels stay on its own file and go unused. None:
+    no page deduplication beyond the in-function verified-negative one.
     """
     if val_fraction<=0 or test_fraction<=0 or val_fraction+test_fraction>=1:
         raise ValueError('fractions must be positive, with train portion remaining')
     docs=[]; by_hash={}; by_group=defaultdict(list)
+    fingerprint_dedup=_fingerprint_dedup_enabled()
     negative_pages=PageFingerprints(); negative_digests={}; duplicate_negatives=[]
     warnings=[]; counts=Counter(); group_counts=defaultdict(Counter)
     not_ready=[]
+    duplicate_skipped=[]
     pseudo_paths = {Path(p).resolve() for p in (pseudo_files or [])}
     if pseudo_paths and not allow_partial_training:
         raise ValueError('Inkling pseudo labels require partial-supervision training')
@@ -119,6 +176,23 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
                     protected_rasters.add(_sha(image_path))
     for path in sorted(human_paths | pseudo_paths, key=lambda p: (p in pseudo_paths, p)):
         weak = path in pseudo_paths
+        if duplicate_index is not None:
+            ref = _label_store_ref(path)
+            if ref is not None:
+                pdf, number = ref
+                document = duplicate_index.document_skip(pdf)
+                if document is not None:
+                    duplicate_skipped.append({'annotation': str(path),
+                                              'duplicate_of': document.get('duplicate_of'),
+                                              'method': document.get('method')})
+                    continue
+                row = duplicate_index.page_skip(pdf, number)
+                if row is not None:
+                    duplicate_skipped.append({'annotation': str(path),
+                                              'duplicate_of': row.get('duplicate_of'),
+                                              'distance': row.get('distance'),
+                                              'method': row.get('method')})
+                    continue
         if not weak and not page_training_ready(path):
             not_ready.append(str(path))
             continue
@@ -184,12 +258,17 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
         if verified_no_symbols:
             # Symbol-free standard sheets recur across drawing sets (DOT details,
             # general notes). Keep one copy: repeats add no information, and
-            # copies in different projects would leak across splits.
-            first=negative_digests.get(digest) or negative_pages.match(page_fingerprint(image))
+            # copies in different projects would leak across splits. With a
+            # pre-deduplicated corpus (BPS_PREDEDUP_CORPUS=1) the fingerprint
+            # match is a pre-process and only the exact-raster digest runs.
+            first = negative_digests.get(digest) or (
+                negative_pages.match(page_fingerprint(image))
+                if fingerprint_dedup else None)
             if first is not None:
                 duplicate_negatives.append({'annotation':str(path),'duplicate_of':first})
                 continue
-            negative_pages.name_last(str(path))
+            if fingerprint_dedup:
+                negative_pages.name_last(str(path))
             negative_digests[digest]=str(path)
         if weak and (digest in by_hash or digest in protected_rasters):
             continue
@@ -203,7 +282,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
         for inst in data['instances']:
             cls=inst.get('symbol_family')
             if cls not in EXCLUDED and cls and (
-                    supported_pseudo_instance(inst) if weak else trusted_training_instance(inst)):
+                    supported_pseudo_instance(inst) if weak else training_target(inst)):
                 counts[cls]+=1;group_counts[g][cls]+=1;seen.add(cls)
         docs.append({'annotation':str(path),'annotation_sha256':annotation_sha256(path),
                      'image':str(img),'image_sha256':digest,
@@ -223,8 +302,13 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     if duplicate_negatives:
         warnings.append(f'{len(duplicate_negatives)} verified symbol-free pages repeat an earlier '
                         'page (same fingerprint) and were left out')
+    if duplicate_skipped:
+        warnings.append(f'{len(duplicate_skipped)} pages are near-duplicates of an earlier page '
+                        '(duplicate page skip index) and were left out; their labels stay on their '
+                        'own page file and are unused')
     if not docs: raise ValueError('no training annotation files found')
-    holdout=_real_holdout(holdout_files or [], by_hash, negative_pages, negative_digests, warnings)
+    holdout=_real_holdout(holdout_files or [], by_hash, negative_pages, negative_digests,
+                          warnings, fingerprint_dedup)
     result=_split(docs, by_group, counts, group_counts, warnings, duplicate_negatives,
                   val_fraction=val_fraction, test_fraction=test_fraction,
                   require_verified_groups=require_verified_groups,
@@ -240,6 +324,7 @@ def build_manifest(files:list[Path], *, val_fraction:float=.15, test_fraction:fl
     result['real_holdout']=holdout
     result['real_holdout_sets']=dict(Counter(
         f"{r['eval_set']}_{'blank' if r['verified_no_symbols'] else 'complete'}" for r in holdout))
+    result['skipped_duplicate_pages']=duplicate_skipped
     return result
 
 
@@ -283,7 +368,8 @@ def assign_holdout_eval_sets(rows: list[dict]) -> list[dict]:
     return rows
 
 
-def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings) -> list[dict]:
+def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings,
+                 fingerprint_dedup: bool = True) -> list[dict]:
     """Held-out real pages (``build_manifest``), minus repeats of training pages."""
     out=[]; repeats=0
     for path in sorted(set(Path(f).resolve() for f in files)):
@@ -296,7 +382,7 @@ def _real_holdout(files, by_hash, negative_pages, negative_digests, warnings) ->
         blank=data.get('verified_no_symbols') is True
         if digest in by_hash or digest in negative_digests:
             repeats+=1; continue
-        if blank:
+        if blank and fingerprint_dedup:
             image=cv2.imread(str(img),cv2.IMREAD_UNCHANGED)
             if image is None:
                 raise ValueError(f'cannot decode source raster: {img}')

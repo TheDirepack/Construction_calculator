@@ -16,6 +16,7 @@ private fun finiteNonNegative(value: Double?) = value == null || (value.isFinite
  *
  * @property weightLbPerFt catalog weight of one conductor; null uses an estimate (CableWeight).
  * @property diameterIn catalog outside diameter of one conductor; null uses NEC Chapter 9 Table 5.
+ * @property areaSqIn catalog cross-sectional area for fill; null uses the Table 5 area for [size] and [insulation].
  * @property bearsTension whether the pulling device is attached to these conductors (an
  *   equipment grounding conductor much smaller than the others is normally left out).
  */
@@ -29,11 +30,13 @@ data class PullCable(
     val diameterIn: Double? = null,
     val bearsTension: Boolean = true,
     val label: String = "",
+    val areaSqIn: Double? = null,
 ) {
     init {
         require(count in 1..MAX_COUNT) { "Invalid cable count: $count" }
         require(finiteNonNegative(weightLbPerFt) && (weightLbPerFt ?: 1.0) > 0.0) { "Invalid cable weight" }
         require(finiteNonNegative(diameterIn) && (diameterIn ?: 1.0) > 0.0) { "Invalid cable diameter" }
+        require(finiteNonNegative(areaSqIn) && (areaSqIn ?: 1.0) > 0.0) { "Invalid cable area" }
         require(label.length <= 200) { "Cable label too long" }
     }
 

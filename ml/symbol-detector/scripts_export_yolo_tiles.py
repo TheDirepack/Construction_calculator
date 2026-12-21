@@ -26,7 +26,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from blueprint_symbols.raster_training import read_records, RasterTileDataset
-from blueprint_symbols.dataset_manifest import validate_manifest_sources, trusted_training_instance
+from blueprint_symbols.dataset_manifest import MODEL_REVIEW, validate_manifest_sources, trusted_training_instance
 from blueprint_symbols.inkling_training import SOURCE_TYPE as INKLING_PSEUDO_SOURCE
 from blueprint_symbols.variants import (make_variant, rotate90, skew, symbols_survive,
                                         EVAL_VARIANTS, TRAIN_VARIANTS)
@@ -49,11 +49,16 @@ BLANK_VARIANTS = 2                    # variants of a nearly blank kept negative
 # A document's verified-blank pages together give at most this many pages'
 # worth of base tiles (each page still gets REAL_BLANK_MIN_TILES), so one big
 # PDF of blank sheets does not dominate the real negatives.
+MODEL_REVIEW_TILES_PER_PAGE = 4
 REAL_BLANK_DOCUMENT_PAGES = 6
 REAL_BLANK_MIN_TILES = 8
 HARD_NEGATIVE_VARIANTS = 4
 HARD_NEGATIVES_ENV = 'PHASE2_HARD_NEGATIVES'
 HARD_NEGATIVE_VARIANTS_ENV = 'PHASE2_HARD_NEGATIVE_VARIANTS'
+# Loss weight for tiles whose only learnable targets are vision-model boxes:
+# manually labelled and human-approved data always trains at 1.0.
+MODEL_SAMPLE_WEIGHT_DEFAULT = 0.5
+MODEL_SAMPLE_WEIGHT_ENV = 'PHASE2_MODEL_SAMPLE_WEIGHT'
 
 
 def real_blank_tiles_per_record(groups: list[str], per_page: int, per_document: int) -> list[int]:
@@ -265,7 +270,8 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
         blank_variants: int = BLANK_VARIANTS,
         real_blank_tiles_per_document: int | None = None,
         hard_negatives: str | Path | None = None,
-        hard_negative_variants: int | None = None) -> dict:
+        hard_negative_variants: int | None = None,
+        model_sample_weight: float | None = None) -> dict:
     """Export the manifest's splits as YOLO tiles (see the module docstring).
 
     Training variants: positive tiles get ``train_variants``; empty tiles of
@@ -283,6 +289,11 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
         hard_negatives = os.environ.get(HARD_NEGATIVES_ENV) or None
     if hard_negative_variants is None:
         hard_negative_variants = int(os.environ.get(HARD_NEGATIVE_VARIANTS_ENV) or HARD_NEGATIVE_VARIANTS)
+    if model_sample_weight is None:
+        model_sample_weight = float(os.environ.get(MODEL_SAMPLE_WEIGHT_ENV) or MODEL_SAMPLE_WEIGHT_DEFAULT)
+    if not 0.0 < float(model_sample_weight) <= 2.0:
+        raise ValueError('model sample weight must be in (0, 2]')
+    model_sample_weight = float(model_sample_weight)
     if not 1 <= hard_negative_variants <= 12 or not 1 <= blank_variants <= 12:
         raise ValueError('bad tiling options')
     mf=json.loads(manifest.read_text())
@@ -341,6 +352,7 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
     count=Counter();groups={}; meta=[]
     supervision={}
     sample_roles={}
+    sample_weights={}
     evaluation_coverage={}
     for split,recs in per_split.items():
         for rec in recs:
@@ -357,7 +369,8 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
     blank_counts = dict(zip(map(id, real_blank_recs), real_blank_tiles_per_record(
         [rec.group for rec in real_blank_recs], blank_per_page, real_blank_tiles_per_document)))
     if (real_blank_tiles_per_page is not None or real_complete_tiles_per_page is not None
-            or any(n != samples for n in blank_counts.values())):
+            or any(n != samples for n in blank_counts.values())
+            or any(MODEL_REVIEW in rec.source_type for rec in per_split['train'])):
         samples_per_record = []
         for rec in per_split['train']:
             is_real_rec = _is_real_source_type(rec.source_type)
@@ -368,6 +381,9 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
                 samples_per_record.append(
                     real_complete_tiles_per_page if real_complete_tiles_per_page is not None else samples
                 )
+            elif MODEL_REVIEW in rec.source_type:
+                # Many pages, less certain boxes: never let them outweigh verified data.
+                samples_per_record.append(min(samples, MODEL_REVIEW_TILES_PER_PAGE, len(rec.instances)))
             else:
                 samples_per_record.append(samples)
     train=RasterTileDataset(per_split['train'], classes, size=512,
@@ -434,13 +450,26 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
             n_variants = min(2, train_variants)
         else:
             n_variants = train_variants
-        for variant_index in range(n_variants):
+        if n_variants < train_variants and n_variants >= 2 and train_variants >= 3:
+            # Always keep v0 (clean), and cycle the remaining damaged variants
+            # (vector_random, scan_random, ...) so blank/empty tiles receive
+            # scan damage at the same rate as positive tiles instead of teaching
+            # a spurious "scanned/noisy tile => positive symbol" shortcut.
+            variant_indices = [0] + [1 + ((i + k) % (train_variants - 1)) for k in range(n_variants - 1)]
+        else:
+            variant_indices = list(range(n_variants))
+        for variant_index in variant_indices:
             variant,variant_targets,damage=train_variant(image,targets,classes,base_index=i,
                                                          variant_index=variant_index,seed=seed)
             name=f'train_{i:08d}_v{variant_index:02d}'
             _save_sample(out,'train',name,variant,variant_targets,counters=count)
             supervision[name]=verified_class_ids
             sample_roles[name]=sample_role
+            # Trust weighting: pages whose learnable targets are only
+            # vision-model boxes train at a lower loss weight than pages the
+            # human labelled or approved; everything else is full weight.
+            sample_weights[name] = (model_sample_weight
+                                    if info.get('model_review_only') else 1.0)
             count[f'train_role_{sample_role}_images']+=1
             count['train_partial_images' if partial_positive_only else 'train_complete_images']+=1
             meta.append({'verified_negative_class_ids':verified_class_ids,
@@ -542,6 +571,7 @@ def run(manifest:Path,out:Path,*,samples=32,seed=2026,scales=(1.,),overlap=128,
         'partial_training_enabled':allow_partial_training,
         'samples':supervision,
         'sample_roles':sample_roles,
+        'sample_weights':sample_weights,
     },indent=2))
     report={'source_manifest':str(manifest.resolve()),'classes':classes,
             'counts':dict(count),'unverified_annotation_completeness':sorted(unchecked),

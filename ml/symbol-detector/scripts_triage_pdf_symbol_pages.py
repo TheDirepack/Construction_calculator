@@ -2,12 +2,21 @@
 
 Usage:
     python scripts_triage_pdf_symbol_pages.py drawings/ --output review_queue.json
+    python scripts_triage_pdf_symbol_pages.py drawings/ --output review_queue.json \
+        --duplicate-index <data root>/duplicate_page_skip_index.json
 
 Page absence cannot be certified by OCR, sheet titles, image matching or a
 detector with zero predictions. All results require manual full-page review
 before annotator JSON may set verified_no_symbols=true. Drawn/scanned pages
 with no extractable text stay unverified, including structural/architectural
 sheets. This tool creates a separate candidate index, not training labels.
+
+With a duplicate-page skip index (``--duplicate-index`` or
+``$DUPLICATE_PAGE_INDEX``) pages it marks ``duplicate_of`` an earlier page are
+not queued for review — the first occurrence is — and whole PDFs it lists as
+fully duplicate documents are skipped entirely. They are recorded next to the
+queue (``skipped_duplicate_pages`` / ``skipped_duplicate_documents``) so the
+run stays auditable. No index: the whole corpus is queued, as before.
 """
 from __future__ import annotations
 
@@ -143,11 +152,21 @@ def discover_pdfs(inputs: list[Path]) -> list[Path]:
     return sorted(files)
 
 
-def scan_pdfs(paths: list[Path]) -> dict[str, Any]:
+def scan_pdfs(paths: list[Path], duplicate_index: Any = None) -> dict[str, Any]:
     docs = []
     failures = []
+    skipped_documents: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
     for path in paths:
+        if duplicate_index is not None:
+            row = duplicate_index.document_skip(path)
+            if row is not None:
+                skipped_documents.append({
+                    "source_pdf": str(path.resolve()), "duplicate_of": row.get("duplicate_of"),
+                    "method": row.get("method"),
+                    "note": "every page of this PDF duplicates another PDF; nothing to review",
+                })
+                continue
         try:
             result = triage_pdf(path)
         except Exception as exc:
@@ -155,6 +174,22 @@ def scan_pdfs(paths: list[Path]) -> dict[str, Any]:
                              "error": f"{type(exc).__name__}: {exc}",
                              "verified_no_symbols": False})
             continue
+        if duplicate_index is not None:
+            skipped_pages = []
+            kept = []
+            for row in result["pages"]:
+                skip = duplicate_index.page_skip(path, int(row["page_index"]) + 1)
+                if skip is None:
+                    kept.append(row)
+                else:
+                    skipped_pages.append({
+                        "page_index": row["page_index"], "duplicate_of": skip.get("duplicate_of"),
+                        "distance": skip.get("distance"), "method": skip.get("method"),
+                        "verified_no_symbols_derived_from":
+                            duplicate_index.derived_no_symbols(path, int(row["page_index"]) + 1),
+                    })
+            result["skipped_duplicate_pages"] = skipped_pages
+            result["pages"] = kept
         docs.append(result)
         counts.update(row["suggestion"] for row in result["pages"])
     return {
@@ -162,6 +197,7 @@ def scan_pdfs(paths: list[Path]) -> dict[str, Any]:
         "purpose": "page_symbol_presence_review_queue",
         "safety_policy": "No automated negative assertions. Only full-page human review sets verified_no_symbols true.",
         "documents": docs,
+        "skipped_duplicate_documents": skipped_documents,
         "failures": failures,
         "counts": dict(counts),
         "training_labels_written": False,
@@ -192,14 +228,28 @@ def main(argv: list[str] | None = None) -> int:
                         help="Review suggestions JSON. Does not edit annotation JSONs.")
     parser.add_argument("--overwrite", action="store_true",
                         help="explicitly replace an existing triage report (never training annotations)")
+    parser.add_argument("--duplicate-index", type=Path, default=None,
+                        help="Page near-duplicate skip index (scripts_dedup_pages.py): pages marked "
+                             "duplicate_of are not queued for review. Default $DUPLICATE_PAGE_INDEX, "
+                             "else no filtering")
     args = parser.parse_args(argv)
-    result = scan_pdfs(discover_pdfs(args.inputs))
+    duplicate_index = None
+    if args.duplicate_index is not None:
+        from blueprint_symbols.duplicate_page_index import DuplicatePageIndex
+        duplicate_index = DuplicatePageIndex.load(args.duplicate_index)
+    else:
+        from blueprint_symbols.duplicate_page_index import from_env
+        duplicate_index = from_env()
+    result = scan_pdfs(discover_pdfs(args.inputs), duplicate_index)
     write_json_atomic(args.output, result, overwrite=args.overwrite)
     print(json.dumps({
         "documents": len(result["documents"]),
         "failures": len(result["failures"]),
         "pages": sum(result["counts"].values()),
         "suggestions": result["counts"],
+        "skipped_duplicate_documents": len(result["skipped_duplicate_documents"]),
+        "skipped_duplicate_pages": sum(len(d.get("skipped_duplicate_pages") or [])
+                                       for d in result["documents"]),
         "verified_negatives_created": 0,
         "output": str(args.output),
     }, indent=2))

@@ -163,9 +163,18 @@ object VoltageDrop {
         if (request.method == Method.AC_TABLE_9 && !(request.powerFactor.isFinite() && request.powerFactor > 0 && request.powerFactor <= 1)) {
             add("Power factor must be above 0 and at most 1.")
         }
-        if (impedancePerKft(request.size, request.material, request.method, request.conduit, request.powerFactor.coerceIn(0.01, 1.0), request.stranding) == null) {
+        val z = impedancePerKft(request.size, request.material, request.method, request.conduit, request.powerFactor.coerceIn(0.01, 1.0), request.stranding)
+        if (z == null) {
             val table = if (request.method == Method.AC_TABLE_9) "NEC ${CodeRule.AC_IMPEDANCE.cite}" else "NEC ${CodeRule.CONDUCTOR_PROPERTIES.cite}"
             add("$table has no ${request.size.label} ${request.material.label.lowercase()} entry. Pick another size or method.")
+        }
+        if (isEmpty()) {
+            val drop = dropVolts(request.system, request.amps, request.lengthFeet, z!!, request.parallelSets)
+            val percent = 100 * drop / request.volts
+            val voltsAtLoad = request.volts - drop
+            if (!drop.isFinite() || !percent.isFinite() || !voltsAtLoad.isFinite()) {
+                add("The result is too large to calculate.")
+            }
         }
     }
 

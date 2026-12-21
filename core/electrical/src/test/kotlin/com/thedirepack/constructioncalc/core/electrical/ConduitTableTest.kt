@@ -48,8 +48,13 @@ class ConduitTableTest {
         assertRow(ConduitType.LFMC, TradeSize.S_1_2, 0.632, 0.314)
         assertRow(ConduitType.LFMC, TradeSize.S_4, 4.020, 12.692)
         assertRow(ConduitType.LFNC_B, TradeSize.S_2, 2.033, 3.246)
-        assertRow(ConduitType.ENT, TradeSize.S_1, 1.029, 0.832)
+        // LFNC-B 1-1/4" (Table 4, printed p. 70-716). This row was previously carrying LFMC's
+        // dimensions, which are 0.012 in. larger, so the tubing reported ~1.7% too much area.
+        assertRow(ConduitType.LFNC_B, TradeSize.S_1_1_4, 1.383, 1.502)
+        assertRow(ConduitType.LFNC_B, TradeSize.S_3_8, 0.494, 0.192)
+        assertRow(ConduitType.LFNC_B, TradeSize.S_1_1_2, 1.588, 1.981)
         assertRow(ConduitType.ENT, TradeSize.S_2, 2.047, 3.291)
+        assertRow(ConduitType.ENT, TradeSize.S_1, 1.029, 0.832)
     }
 
     @Test fun plasticTypes() {
@@ -126,6 +131,19 @@ class ConduitTableTest {
         check(ConduitType.RMC, TradeSize.S_4, 5.153, 7.729, 6.828, 3.994)
         check(ConduitType.PVC_40, TradeSize.S_2, 1.316, 1.975, 1.744, 1.020)
         check(ConduitType.PVC_80, TradeSize.S_2, 1.150, 1.725, 1.523, 0.891)
+        // LFNC-B, the whole table (printed p. 70-716), including the documented 3/4" misprint:
+        // the book's 40% cell prints 0.209 where 0.541 x 0.4 is 0.216, so the diameter-derived
+        // value asserted here is the consistent one.
+        check(ConduitType.LFNC_B, TradeSize.S_3_4, 0.216, 0.325, 0.287, 0.168)
+        check(ConduitType.LFNC_B, TradeSize.S_3_8, 0.077, 0.115, 0.102, 0.059)
+        check(ConduitType.LFNC_B, TradeSize.S_1_2, 0.125, 0.188, 0.166, 0.097)
+        check(ConduitType.LFNC_B, TradeSize.S_1, 0.349, 0.524, 0.462, 0.270)
+        check(ConduitType.LFNC_B, TradeSize.S_1_1_4, 0.601, 0.901, 0.796, 0.466)
+        check(ConduitType.LFNC_B, TradeSize.S_1_1_2, 0.792, 1.188, 1.050, 0.614)
+        check(ConduitType.LFNC_B, TradeSize.S_2, 1.298, 1.948, 1.720, 1.006)
+        // ENT stops at 2", unlike PVC Schedule 40 (printed p. 70-717).
+        check(ConduitType.ENT, TradeSize.S_1, 0.333, 0.499, 0.441, 0.258)
+        check(ConduitType.ENT, TradeSize.S_2, 1.316, 1.975, 1.744, 1.020)
     }
 
     @Test fun metricDesignators() {
@@ -163,6 +181,9 @@ class ConduitTableTest {
         assertEquals(TradeSize.S_1_1_2, ConduitTable.next(emt)!!.tradeSize)
         assertNull(ConduitTable.next(row(ConduitType.EMT, TradeSize.S_4)))
         assertEquals(TradeSize.S_6, ConduitTable.next(row(ConduitType.RMC, TradeSize.S_5))!!.tradeSize)
+        // A noncanonical copy of a known row is keyed by type and trade size, not data-class equality.
+        val noncanonical = ConduitSize(ConduitType.EMT, TradeSize.S_1, 1.05, 0.864)
+        assertEquals(TradeSize.S_1_1_4, ConduitTable.next(noncanonical)!!.tradeSize)
         // EB has no 1": nearest is the next larger available (2").
         assertEquals(TradeSize.S_2, ConduitTable.nearest(ConduitType.PVC_EB, TradeSize.S_1).tradeSize)
         // PVC Type A has no 5" or 6" row: the largest it has is the answer.

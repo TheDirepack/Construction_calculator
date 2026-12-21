@@ -42,6 +42,7 @@ class BackupServiceTest {
             put("hint", buildJsonObject { put("type", "boolean"); put("value", true) })
         }),
         var activeId: String? = null,
+        var activeRun: String? = null,
     ) : BackupSettingsPort {
         override fun exportSettings() = appSettings
         override fun exportToolSettings() = toolSettings
@@ -50,7 +51,15 @@ class BackupServiceTest {
             this.toolSettings = if (replace) toolSettings else this.toolSettings + toolSettings
         }
         override fun activeProjectId() = activeId
-        override fun clearActiveTarget() { activeId = null }
+        override fun activeRunId() = activeRun
+        override fun restoreActiveTarget(projectId: String?, runId: String?) {
+            activeId = projectId
+            activeRun = runId
+        }
+        override fun clearActiveTarget() {
+            activeId = null
+            activeRun = null
+        }
     }
 
     private class FakeRecentsPort(var list: List<RecentResult> = emptyList()) : BackupRecentsPort {
@@ -60,9 +69,24 @@ class BackupServiceTest {
         }
     }
 
-    private class FakeToolBackup(var value: JsonElement? = null) : ToolBackup {
-        override fun export(): JsonElement? = value
-        override fun import(data: JsonElement, replace: Boolean) { value = data }
+    private open class FakeToolBackup(
+        var value: JsonElement? = null,
+        var exportFailure: Exception? = null,
+        var importFailure: Exception? = null,
+        var clearFailure: Exception? = null,
+    ) : ToolBackup {
+        override fun export(): JsonElement? {
+            exportFailure?.let { throw it }
+            return value
+        }
+        override fun import(data: JsonElement, replace: Boolean) {
+            importFailure?.let { throw it }
+            value = data
+        }
+        override fun clear() {
+            clearFailure?.let { throw it }
+            value = null
+        }
     }
 
     @Test fun createAndRestoreAllSectionsRoundTrips() {
@@ -220,6 +244,7 @@ class BackupServiceTest {
                 override fun import(data: JsonElement, replace: Boolean) {
                     threads["tool"] = Thread.currentThread().name.substringBefore(" @")
                 }
+                override fun clear() = Unit
             }
             val settings = object : BackupSettingsPort by FakeSettingsPort() {
                 override fun importSettings(json: JsonObject) { threads["settings"] = Thread.currentThread().name.substringBefore(" @") }
@@ -251,44 +276,115 @@ class BackupServiceTest {
         }
     }
 
-    @Test fun toolBackupIoExceptionIsRethrownWhileMalformedToolDataIsSkipped() {
+    @Test fun createSurfacesToolDataExportFailure() {
         val projects = ProjectRepository(MemoryProjectStore(), CoroutineScope(Dispatchers.Unconfined), clock = { 1L })
-        val badFormatTool = object : ToolBackup {
-            override fun export(): JsonElement? = null
+        val failing = FakeToolBackup(exportFailure = IOException("Can't read tool data"))
+        val service = BackupService(FakeSettingsPort(), projects, FakeRecentsPort(), mapOf("bad" to failing), clock = { 1L })
+
+        val error = assertThrows(IOException::class.java) { service.create(BackupSections.ALL) }
+        assertEquals("Can't read tool data", error.message)
+    }
+
+    @Test fun failedToolDataImportRestoresEarlierSectionsAndIsReported() {
+        val store = MemoryProjectStore()
+        val keptProject = Project.create("Keep Me", now = 100L)
+        store.save(keptProject)
+        val projects = ProjectRepository(store, CoroutineScope(Dispatchers.Unconfined), clock = { 100L })
+        val oldSettings = buildJsonObject { put("theme", "LIGHT") }
+        val oldToolSettings = mapOf(
+            "foot-inch" to buildJsonObject {
+                put("hint", buildJsonObject { put("type", "string"); put("value", "old") })
+            },
+        )
+        val oldRecent = RecentResult(ResultValue.text("k", "L", "1'"), "foot-inch", "Foot-Inch", at = 1L)
+        val settings = FakeSettingsPort(oldSettings, oldToolSettings, activeId = keptProject.id, activeRun = "run-1")
+        val recents = FakeRecentsPort(listOf(oldRecent))
+        val good = FakeToolBackup(JsonPrimitive("old-good"))
+        val bad = FakeToolBackup(JsonPrimitive("old-bad"))
+        val backup = BackupDocument(
+            settings = buildJsonObject { put("theme", "DARK") },
+            toolSettings = mapOf(
+                "foot-inch" to buildJsonObject {
+                    put("hint", buildJsonObject { put("type", "string"); put("value", "new") })
+                },
+            ),
+            toolData = linkedMapOf("good" to JsonPrimitive("new-good"), "bad" to JsonPrimitive("new-bad")),
+            recents = listOf(RecentResult(ResultValue.text("k", "L", "2'"), "foot-inch", "Foot-Inch", at = 2L)),
+            projects = listOf(Project.create("Incoming", now = 200L)),
+        )
+        // The bad tool mutates its own data before throwing, as a multi-file import can.
+        val mutatingBad = object : ToolBackup {
+            override fun export(): JsonElement? = bad.export()
             override fun import(data: JsonElement, replace: Boolean) {
-                throw IllegalArgumentException("Unsupported version")
+                bad.value = data
+                if (data == JsonPrimitive("new-bad")) throw IllegalArgumentException("Unsupported version")
             }
-        }
-        val ioFailingTool = object : ToolBackup {
-            override fun export(): JsonElement? = null
-            override fun import(data: JsonElement, replace: Boolean) {
-                throw IOException("Storage full")
-            }
+            override fun clear() { bad.value = null }
         }
         val service = BackupService(
-            FakeSettingsPort(),
+            settings,
             projects,
-            FakeRecentsPort(),
-            mapOf("bad" to badFormatTool, "io" to ioFailingTool),
+            recents,
+            linkedMapOf("good" to good, "bad" to mutatingBad),
             clock = { 1L },
         )
-        runBlocking {
-            val report = service.restore(
-                BackupDocument(toolData = mapOf("bad" to JsonPrimitive(1))),
-                BackupSections.ALL,
-                ProjectMergeMode.MERGE,
-            )
-            assertTrue(report.lines.none { "Tool data" in it })
+
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { service.restore(backup, BackupSections.ALL, ProjectMergeMode.REPLACE) }
         }
+        assertEquals("Unsupported version", error.message)
+        assertEquals(oldSettings, settings.appSettings)
+        assertEquals(oldToolSettings, settings.toolSettings)
+        assertEquals(keptProject.id, settings.activeId)
+        assertEquals("run-1", settings.activeRun)
+        assertEquals(listOf(oldRecent), recents.list)
+        assertEquals(JsonPrimitive("old-good"), good.value)
+        assertEquals(JsonPrimitive("old-bad"), bad.value)
+        assertEquals(listOf(keptProject), projects.projects.value)
+        assertEquals(mapOf(keptProject.id to keptProject), store.map)
+    }
+
+    @Test fun toolDataClearedDuringRollbackWhenPreviouslyEmpty() {
+        val projects = ProjectRepository(MemoryProjectStore(), CoroutineScope(Dispatchers.Unconfined), clock = { 1L })
+        val empty = FakeToolBackup(value = null)
+        val recents = object : BackupRecentsPort by FakeRecentsPort() {
+            override fun importAll(results: List<RecentResult>, replace: Boolean) {
+                throw IOException("Recent store full")
+            }
+        }
+        val service = BackupService(FakeSettingsPort(), projects, recents, mapOf("foot-inch" to empty), clock = { 1L })
+        val backup = BackupDocument(
+            toolData = mapOf("foot-inch" to JsonPrimitive("restored")),
+            recents = listOf(RecentResult(ResultValue.text("k", "L", "1'"), "foot-inch", "Foot-Inch", at = 1L)),
+        )
+
+        val error = assertThrows(IOException::class.java) {
+            runBlocking { service.restore(backup, BackupSections.ALL, ProjectMergeMode.MERGE) }
+        }
+        assertEquals("Recent store full", error.message)
+        assertNull(empty.value)
+    }
+
+    @Test fun incompleteRollbackIsReportedExplicitly() {
+        val projects = ProjectRepository(MemoryProjectStore(), CoroutineScope(Dispatchers.Unconfined), clock = { 1L })
+        val tool = FakeToolBackup(
+            value = null,
+            exportFailure = null,
+            importFailure = IOException("Storage full"),
+            clearFailure = IOException("Can't clear tool"),
+        )
+        val service = BackupService(FakeSettingsPort(), projects, FakeRecentsPort(), mapOf("foot-inch" to tool), clock = { 1L })
         val error = assertThrows(IOException::class.java) {
             runBlocking {
                 service.restore(
-                    BackupDocument(toolData = mapOf("io" to JsonPrimitive(1))),
+                    BackupDocument(toolData = mapOf("foot-inch" to JsonPrimitive(1))),
                     BackupSections.ALL,
                     ProjectMergeMode.MERGE,
                 )
             }
         }
-        assertEquals("Storage full", error.message)
+        assertTrue(error.message!!.contains("could not be recovered"))
+        assertTrue(error.message!!.contains("tool data foot-inch"))
+        assertTrue(error.message!!.contains("Storage full"))
     }
 }

@@ -10,6 +10,7 @@ on:
     paths:
       - "ml/symbol-detector/**"
       - ".github/workflows/ml-ssl-checks.yml"
+  workflow_dispatch:
 
 jobs:
   ssl-cpu-tests:
@@ -40,7 +41,12 @@ jobs:
         run: |
           for script in remote/*.sh; do bash -n "$script"; done
       - name: Run SSL-specific regression tests
-        run: python -m pytest -q tests/test_ssl*.py tests/test_pdf_native_pretrain.py
+        run: >-
+          python -m pytest -q
+          tests/test_ssl*.py tests/test_pdf_native_pretrain.py
+          tests/test_phase1_ssl_system.py tests/test_symbol_chaos.py
+          tests/test_page_chaos.py tests/test_dpi_ink_matching.py
+          tests/test_negative_controls.py tests/test_walls_only.py
       - name: Generate independent visual QA sample artifacts
         if: github.event_name == 'pull_request'
         run: |

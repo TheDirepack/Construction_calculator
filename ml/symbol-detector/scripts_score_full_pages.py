@@ -48,7 +48,8 @@ def score_full_pages(manifest_path:Path, predictions_path:Path, *, split='test',
     centers=[];center_relative=[]
     for page in pages:
         data=load_training_page(page)   # page JSON or <stem>_labels.json#p12, device classes
-        if not classes.issubset(set(data.get('exhaustive_families',[]))):
+        is_verified_blank=data.get('verified_no_symbols') is True and not data.get('instances')
+        if not is_verified_blank and not classes.issubset(set(data.get('exhaustive_families',[]))):
             raise ValueError(f'page not annotated exhaustively for all trained classes: {page}')
         group=data.get('project_family_id')
         if group not in manifest['split_groups'][split]:
@@ -59,7 +60,9 @@ def score_full_pages(manifest_path:Path, predictions_path:Path, *, split='test',
                       key=lambda v:-float(v['confidence']))
         matched=set()
         for item in pitems:
-            cls=item['symbol_family'];box=list(map(float,item['bbox_xyxy']))
+            if not isinstance(item, dict) or not isinstance(item.get('bbox_xyxy'), (list, tuple)):
+                raise ValueError(f'bad prediction: {item}')
+            cls=item.get('symbol_family');box=list(map(float,item['bbox_xyxy']))
             if cls not in classes or len(box)!=4 or not all(map(math.isfinite,box)) or box[2]<=box[0] or box[3]<=box[1]:
                 raise ValueError(f'bad prediction: {item}')
             best=None;max_iou=iou_threshold

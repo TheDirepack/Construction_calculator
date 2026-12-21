@@ -35,10 +35,39 @@ Optional: specialist YOLO teacher → untrusted candidate labels for REVIEW ONLY
 
 - **Group before augmentation.** All clean/downscaled/filtered re-renders of one original plan remain in a single train/validation/test partition. Validate source families manually; an arbitrary per-file ID is not proof of independence.
 - **Protect rare classes and locked evaluations.** Reserve enough source groups for training to contain every mapped class. If impossible while retaining val/test groups, fail rather than producing unlearnable classes. For later training expansion pass `--locked-manifest` to preserve prior held-out groups, existing class IDs and unchanged source snapshots; newly added groups go to training. Warnings report missing class coverage in evaluation groups.
-- **Verify image labels.** Validate image dimensions, finite in-bounds boxes, optional unique instance IDs, class IDs, split provenance, exported tile geometry, and files not listed in the manifest. Source **annotation and image SHA256** hashes are rechecked before export and full-page evaluation, so edited labels cannot silently change after splitting. Exact duplicate image bytes across different project IDs are rejected; duplicated annotations of identical rasters inside one group also fail until merged. Verified symbol-free pages are also deduplicated by image fingerprint (the same standard sheet rendered from different sets trains once); for labeled pages, perceptual near-duplicates from differently encoded/rendered versions are **not** guaranteed to be caught, so group them by original source.
+- **Verify image labels.** Validate image dimensions, finite in-bounds boxes, optional unique instance IDs, class IDs, split provenance, exported tile geometry, and files not listed in the manifest. Source **annotation and image SHA256** hashes are rechecked before export and full-page evaluation, so edited labels cannot silently change after splitting. Exact duplicate image bytes across different project IDs are rejected; duplicated annotations of identical rasters inside one group also fail until merged. Verified symbol-free pages are also deduplicated by image fingerprint (the same standard sheet rendered from different sets trains once); for labeled pages, run the page near-duplicate pass below and group whatever it flags for review by original source.
 - **No silent background labels.** A dataset can label valves thoroughly while not labeling receptacles. Standard YOLO detection loss has no per-image class-exhaustiveness mask: treating those missing receptacles as negatives is a defect. Consequently the normal exporter requires `exhaustive_families` covering **all active model classes** on each source. Unmapped, uncertain, or clipped symbol regions cause crops to be skipped. `--allow-unverified-completeness` is **exploratory only** and can create false negatives.
 - **Held-out coverage gate.** A validation/test export fails if its usable tiles omit an otherwise labeled source instance. Overlapping tiles still duplicate some objects; for proper recall and localization evaluation, use fused **full-page** predictions and `scripts_score_full_pages.py`.
 - **No pseudo-label promotion.** Teacher output remains `uncertain`, with `review_required: true`, until quality checks/verified completion are established. Teacher agreement or confidence alone is not verified truth.
+
+### Page near-duplicate index (read-only pass)
+
+Many pages repeat across sets: DOT standard sheets bound into many contracts, letter-reduced re-issues, addenda re-issuing sheets, rescans at other DPI/compression. Byte hashes fail on all of those.
+
+```bash
+# Full pass (render every page of every PDF; ~13 pages/s, resumable by cache)
+python scripts_dedup_pages.py --data-root /path/to/blueprints_and_libraries
+# Partial runs: explicit PDFs, or a cap on not-yet-cached PDFs
+python scripts_dedup_pages.py --pdfs 1_blueprints/wisdot_20220111001plan.pdf 1_blueprints/wisdot_20220111002plan.pdf
+python scripts_dedup_pages.py --limit 200
+```
+
+The pass renders each page as a 64 px grayscale thumbnail, keeps an exact-SHA group per identical render, and clusters near-duplicates with the shared `label_schema.page_fingerprint` (4096-bit difference hash, `--threshold`, default 128 bits: measured true duplicates sit at 0-93, rescans at 3-8, distinct text-poor sheets at 196+). A fingerprint match must also pass a text gate (bottom-k MinHash over the page's words, estimated Jaccard >= 0.9): on blueprint line-art a hash alone collides on sheets that merely share a border or title block. The first occurrence in a deterministic (path, page) order is **kept**; later duplicates point at it with `duplicate_of`, `distance` and `method`. Whole PDFs whose every page duplicates one other PDF page for page are listed separately under `fully_duplicate_documents`. Output is `<data_root>/duplicate_page_skip_index.json` plus a SHA-keyed fingerprint cache beside it; **no source file, label file or annotation is ever modified**.
+
+**Label alignment is inviolable.** A page's labels stay bound to that exact page file: the index never remaps, transfers or merges labels. When a kept page is unlabeled while a skipped duplicate is labeled — or a verified-empty page is kept while an annotated near-duplicate is skipped — nothing moves; a `warnings` row is written so a human can decide. Skipped pages' labels are simply unused.
+
+**Empty-label propagation (derived state only).** When a kept page is marked "no target symbols", every duplicate carries `verified_no_symbols_derived_from` (plus the distance and method), is left out of labeling queues, and may be used as a verified negative — but it is never written into any label file and never presented as a hand attestation. Only the empty state propagates: positive boxes never do, because label coordinates are page-local and renditions differ geometrically.
+
+**Opt-in consumption.** Set `$DUPLICATE_PAGE_INDEX` (or pass `--duplicate-index`) and the enumeration points below leave `duplicate_of` pages out and skip fully duplicate PDFs entirely; the annotator hides those PDFs from its document list, leaves duplicate pages out of the pending-page navigation and triage queue, and shows derived-empty pages as auto-resolved (inspectable, overridable). Absent index: behavior is exactly as before.
+
+| Consumer | Hook |
+|---|---|
+| `blueprint_sets` folder listings, `pdf_page_entries` (SSL pool, composites) | index from env or argument |
+| `label_store.labeled_pages` (training/eval enumeration) | index from env or argument |
+| `dataset_manifest.build_manifest` (`--duplicate-index`) | `skipped_duplicate_pages` in the manifest |
+| `scripts_pretrain_ssl.py`, `scripts_prepare_training_data.py` | `--duplicate-index` |
+| `scripts_triage_pdf_symbol_pages.py` (review queues) | `--duplicate-index` |
+| `annotator.web` (document list, page navigation, page state) | `--duplicate-index` |
 
 ## Installation
 
@@ -624,6 +653,17 @@ FloorPlanCAD's nor ArchCAD's own splits matter here, since the detector is
 evaluated on `1_blueprints/evaluation` only. A run stopped to add data can be
 restarted warm with `SSL_INIT_WEIGHTS=<old run>/last_pretrain.pt`.
 
+**Labelled pages come up more often.** They get 30% of all samples although
+they are under 1% of the PDF pages: the label store's training pages, the
+imported Google Drive labels (`work/drive_labels_*/training`) and the DEVICES
+files. Unreviewed model boxes count, because a box only says where to look; no
+class is taught here. Held-out test pages and evaluation drawings stay out.
+65% of those samples (`--labeled-focus-probability`) show a labelled device,
+and **label boxes cover the crop evenly**: summed over many crops, every part
+of the crop holds about the same amount of device, edges and corners included
+(`PdfCropSampler.sample_device`). If labels are given but none is usable, the
+run stops.
+
 **What each dataset holds, and its flag** (reviewed 2026-11-25; none has
 electrical labels, so none adds detector labels of its own):
 
@@ -664,15 +704,19 @@ and uniform/stratified positions, fresh rotations, and degradations generate
 many distinct views from each available page. Original image/scan
 sources retain a bounded 96 MB LRU cache per worker. Source groups are
 weighted by 45% uniform plus 55% sqrt(page count), allowing longer sets more
-views without overwhelming small projects.
+views without overwhelming small projects. For the training PDFs, half of the
+draws follow plain page count instead, and a project shows every page once
+before any page repeats, across epochs: a 60-epoch run uses all ~76,000 pages.
 
 The remote SSL launcher now **skips full-page PDF rasterization** in the
 generic pool builder; other programs retain its previous behavior. Earlier
 pool PNGs from the same indexed PDF are skipped to prevent double weighting.
-The dataset now deliberately **reuses the same physical source region**
-across multiple independent SSL views (default 4, configurable 1–32).
-Crucially, each PDF view chooses its **own randomized real rendering DPI**
-within 100–400. The four default views use independently randomized DPI
+By default every sample moves on to another page. With
+`--crop-reuse-views` N (2–32) the dataset **reuses the same physical source
+region** for N samples; at 4, the setting up to pretrain_v10, a whole run used
+only 38% of the PDF pages.
+Each PDF view chooses its **own randomized real rendering DPI**
+within 100–400. With four views they use independently randomized DPI
 values from different subranges to cover the full range, centered on the
 same source location in PDF coordinates. On subsequent epochs, each source
 region receives **new random DPI values**, not a permanently fixed set of
@@ -714,7 +758,7 @@ location; it also increases the number of PDF renders per source burst. Preview
 reports unique clean crops, repeated views, bank grid coordinates and cache hits. Any change
 invalidates the run fingerprint.
 
-Verified device-centered raster crops remain available. Existing receptacles,
+Existing receptacles,
 labels and other symbols remain in the original image and are valid **SSL**
 training content. New glyphs are additive and their generated boxes are
 tracked only to protect augmentation and support future review. Existing

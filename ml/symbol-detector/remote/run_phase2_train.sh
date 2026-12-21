@@ -44,6 +44,8 @@ PHASE2_BATCH="${PHASE2_BATCH:-12}"
 PHASE2_EPOCHS="${PHASE2_EPOCHS:-300}"
 PHASE2_LR0="${PHASE2_LR0:-0.003}"
 PHASE2_DISTANCE_GAIN="${PHASE2_DISTANCE_GAIN:-6.0}"
+PHASE2_FAR_NEG_NORMALIZE="${PHASE2_FAR_NEG_NORMALIZE:-1}"
+PHASE2_HARD_NEG_BONUS_GAMMA="${PHASE2_HARD_NEG_BONUS_GAMMA:-1}"
 PHASE2_OPTIMIZER="${PHASE2_OPTIMIZER:-MuSGD}"
 PHASE2_REAL_PATIENCE="${PHASE2_REAL_PATIENCE:-12}"
 PHASE2_TRAIN_SEED="${PHASE2_TRAIN_SEED:-2026}"
@@ -56,6 +58,17 @@ PHASE2_VERIFIED_BLANK_PAGES="${PHASE2_VERIFIED_BLANK_PAGES:-150}"
 PHASE2_REAL_EVAL_EVERY="${PHASE2_REAL_EVAL_EVERY:-5}"
 PHASE2_REAL_EVAL_BLANK_PAGES="${PHASE2_REAL_EVAL_BLANK_PAGES:-1000}"     # every held-out page
 PHASE2_REAL_EVAL_COMPLETE_PAGES="${PHASE2_REAL_EVAL_COMPLETE_PAGES:-1000}"
+# Shape prior: a soft box-term reward for assigned positives that hold their
+# device class's ideal aspect (a 2x2 troffer square, a 2x4 twice as long),
+# rotation-independent, so a 2x4 drawn either way round is on-shape. Opt-in,
+# and inert without an ideal-aspect table: PHASE2_SHAPE_PRIOR_WEIGHT=0 (the
+# default) leaves every previous run bit-identical, and BPS_SHAPE_PRIORS must
+# point at a priors JSON (scripts_build_shape_priors.py writes
+# $WORK/../work/shape_priors.json; it also serves real-page shape scoring).
+PHASE2_SHAPE_PRIOR_WEIGHT="${PHASE2_SHAPE_PRIOR_WEIGHT:-0}"
+# Ideal-aspect table for the shape-prior term (and real-page shape scoring);
+# unset keeps every run as it is (the loss term then has no trusted ideal).
+[[ -n "${BPS_SHAPE_PRIORS:-}" ]] && export BPS_SHAPE_PRIORS || true
 # Composite symbol sizes in page px (150 DPI, as inference sees them): real
 # devices reach ~115 px, so PHASE2_LARGE_SHARE of symbols are drawn at
 # PHASE2_LARGE_PX..PHASE2_MAX_PX.
@@ -72,6 +85,16 @@ PHASE2_DISTRACTORS_PER_PAGE="${PHASE2_DISTRACTORS_PER_PAGE:-16}"
 # Keep geometry disabled by default; nonzero overrides are experimental.
 PHASE2_SCALE_AUG="${PHASE2_SCALE_AUG:-0.0}"
 PHASE2_TRANSLATE_AUG="${PHASE2_TRANSLATE_AUG:-0.0}"
+# By default validation and test must be fully labelled evaluation drawings.
+# PHASE2_HOLDOUT_EVAL=1 scores on the held-out pages of training drawings
+# instead (1 in 4 verified pages, never trained); val/test tiles are then
+# synthetic. It is no evidence about drawings the model has never seen.
+case "${PHASE2_HOLDOUT_EVAL:-0}" in
+  0) PREPARE_EVAL_ARGS=(--require-real-eval); READINESS_EVAL_ARGS=(); EVAL_FRACTION=0.14 ;;
+  # Synthetic val/test tiles only monitor training, so hold few of them back.
+  1) PREPARE_EVAL_ARGS=(); READINESS_EVAL_ARGS=(--holdout-eval); EVAL_FRACTION=0.04 ;;
+  *) echo "PHASE2_HOLDOUT_EVAL must be 0 or 1" >&2; exit 2 ;;
+esac
 PY="$BASE/.venv/bin/python"
 
 export PYTHONPATH="$CODE"
@@ -188,6 +211,15 @@ if ! compgen -G "$WORK/composited_neca/*.json" >/dev/null; then
 fi
 
 ANNOTATIONS=("$WORK/composited_neca/*.json")
+# Optional positive-only pages with model-drawn boxes (quoted glob), written by
+# scripts_import_drive_reviews.py. They train, and never validate or test.
+if [[ -n "${PHASE2_EXTRA_ANNOTATIONS:-}" ]]; then
+  if ! compgen -G "$PHASE2_EXTRA_ANNOTATIONS" >/dev/null; then
+    echo "No pages match PHASE2_EXTRA_ANNOTATIONS=$PHASE2_EXTRA_ANNOTATIONS" >&2
+    exit 2
+  fi
+  ANNOTATIONS+=("$PHASE2_EXTRA_ANNOTATIONS")
+fi
 # Optional reviewed zero-symbol sources: script verifies every target family,
 # retaining truly empty negatives AND synthetic-inserted positive variants.
 if [[ -n "${PHASE2_WALL_MANIFEST:-}" ]]; then
@@ -255,17 +287,18 @@ if [[ ! -f "$WORK/prepared/yolo/data.yaml" ]]; then
     --real-complete-tiles-per-page "$PHASE2_REAL_COMPLETE_TILES" \
     --real-blank-negative-fraction "${PHASE2_REAL_BLANK_NEG_FRACTION:-0.85}" \
     --real-complete-negative-fraction "${PHASE2_REAL_COMPLETE_NEG_FRACTION:-0.85}" \
-    --val-fraction "${PHASE2_VAL_FRACTION:-0.14}" \
-    --test-fraction "${PHASE2_TEST_FRACTION:-0.14}" \
+    --val-fraction "${PHASE2_VAL_FRACTION:-$EVAL_FRACTION}" \
+    --test-fraction "${PHASE2_TEST_FRACTION:-$EVAL_FRACTION}" \
     --eval-scales 1 \
     --eval-overlap 192 \
     --seed "$PHASE2_SEED" \
-    --require-real-eval --require-independent-test \
+    "${PREPARE_EVAL_ARGS[@]}" --require-independent-test \
     --allow-partial-training
 fi
 
 echo "=== [5/6] VERIFY EXPORT, HELD-OUT READINESS, AND NEGATIVE-TILE MASKS ==="
-"$PY" scripts_phase2_readiness.py --prepared-manifest "$WORK/prepared/source_manifest.json"
+"$PY" scripts_phase2_readiness.py --prepared-manifest "$WORK/prepared/source_manifest.json" \
+  "${READINESS_EVAL_ARGS[@]}"
 "$PY" scripts_verify_yolo_export.py "$WORK/prepared/yolo"
 "$PY" scripts_preflight_training.py "$WORK/prepared/source_manifest.json"
 "$PY" scripts_phase2_readiness.py --training-yaml "$WORK/prepared/yolo/data.yaml"
@@ -308,6 +341,8 @@ fi
 for pair in \
   PHASE2_CLASS_WEIGHT_POWER:class-weight-power \
   PHASE2_EASY_NEG_GAMMA:easy-neg-gamma \
+  PHASE2_FAR_NEG_NORMALIZE:far-neg-normalize \
+  PHASE2_HARD_NEG_BONUS_GAMMA:hard-neg-bonus-gamma \
   PHASE2_BOX_GAIN:box-gain \
   PHASE2_CLS_GAIN:cls-gain \
   PHASE2_DISTANCE_GAIN:distance-gain \
@@ -323,7 +358,8 @@ for pair in \
   PHASE2_REAL_COMPLETE_WRONG_CLS_WEIGHT:real-complete-wrong-cls-weight \
   PHASE2_SYNTHETIC_COMPLETE_NEG_WEIGHT:synthetic-complete-neg-weight \
   PHASE2_SYNTHETIC_COMPLETE_WRONG_CLS_WEIGHT:synthetic-complete-wrong-cls-weight \
-  PHASE2_PARTIAL_WRONG_CLS_WEIGHT:partial-wrong-cls-weight; do
+  PHASE2_PARTIAL_WRONG_CLS_WEIGHT:partial-wrong-cls-weight \
+  PHASE2_SHAPE_PRIOR_WEIGHT:shape-prior-weight; do
   var="${pair%%:*}"
   flag="${pair#*:}"
   if [[ -n "${!var:-}" ]]; then

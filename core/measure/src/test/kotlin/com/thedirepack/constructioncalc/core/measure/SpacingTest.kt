@@ -95,4 +95,36 @@ class SpacingTest {
         assertNull(Spacing.equalSpaces(totalSpan = ft(8), spaces = 0))
         assertNull(Spacing.bySpacing(totalSpan = Quantity.number(Rational.of(96)), onCenter = inch(16)))
     }
+
+    @Test
+    fun equalSpacesAtIntMaxValueCapsInsteadOfOverflowing() {
+        val layout = Spacing.equalSpaces(totalSpan = inch(1), spaces = Int.MAX_VALUE)
+        assertNotNull(layout)
+        assertEquals(Spacing.MAX_MARKS, layout!!.markCount)
+        assertEquals(inch(0), layout.marks.first())
+        assertTrue(layout.truncated)
+    }
+
+    @Test
+    fun includedEndpointOmittedByCapMarksTheLayoutTruncated() {
+        val layout = Spacing.bySpacing(
+            totalSpan = inch(999, 2),
+            onCenter = inch(1),
+            includeEnd = true,
+        )
+        assertNotNull(layout)
+        assertEquals(Spacing.MAX_MARKS, layout!!.markCount)
+        assertEquals(inch(0), layout.marks.first())
+        assertEquals(inch(499), layout.marks.last())
+        assertEquals(inch(1, 2), layout.remainder)
+        assertTrue(layout.truncated)
+    }
+
+    @Test
+    fun centeredMarkAllowsAZeroUsableSpan() {
+        val layout = Spacing.equalCount(inch(10), 1, inch(3), inch(7))
+        assertEquals(listOf(inch(3)), layout?.marks)
+        assertEquals(inch(0), layout?.usableSpan)
+        assertNull(Spacing.equalSpaces(inch(10), 1, inch(3), inch(7)))
+    }
 }

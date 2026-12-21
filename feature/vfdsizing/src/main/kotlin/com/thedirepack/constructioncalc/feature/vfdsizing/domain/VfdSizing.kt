@@ -154,11 +154,19 @@ object VfdSizing {
         }
         request.nameplateFla?.let { if (!(it.isFinite() && it > 0)) add("Nameplate FLA must be more than zero.") }
         request.driveInputAmps?.let { if (!(it.isFinite() && it > 0)) add("Drive input current must be more than zero.") }
+        if (isEmpty()) {
+            val flc = MotorFullLoadCurrent.threePhase(request.hp, request.volts)
+            if (flc != null && buildResult(request, flc) == null) add("The motor values are too large to calculate.")
+        }
     }
 
     fun calculate(request: VfdRequest): VfdResult? {
         if (problems(request).isNotEmpty()) return null
         val flc = MotorFullLoadCurrent.threePhase(request.hp, request.volts) ?: return null
+        return buildResult(request, flc)
+    }
+
+    private fun buildResult(request: VfdRequest, flc: Double): VfdResult? {
         val fla = request.nameplateFla
         val minOutput = fla ?: flc
         val overloadOutput = minOutput * request.loadType.overloadPercent / 100.0
@@ -170,13 +178,13 @@ object VfdSizing {
         val outputRequired = flc * OUTPUT_CONDUCTOR_FACTOR
         val breakerCalc = flc * BREAKER_FACTOR
         val fuseCalc = flc * DUAL_ELEMENT_FUSE_FACTOR
+        val disconnectMin = inputBasis * DISCONNECT_FACTOR
         val singlePhaseGuidance = if (request.supplyPhase == AcPhases.SINGLE) minOutput * SINGLE_PHASE_DRIVE_MULTIPLIER else null
         val overloadMax = fla?.let { it * OVERLOAD_FACTOR }
         val nameplatePercent = fla?.let { 100.0 * it / flc }
-        val disconnectMin = inputBasis * DISCONNECT_FACTOR
         val derived = listOfNotNull(
-            overloadOutput, normalDutyRating, inputBasis, inputRequired, outputRequired, breakerCalc, fuseCalc,
-            singlePhaseGuidance, overloadMax, nameplatePercent, disconnectMin,
+            flc, minOutput, overloadOutput, normalDutyRating, inputBasis, inputRequired, outputRequired,
+            breakerCalc, fuseCalc, disconnectMin, singlePhaseGuidance, overloadMax, nameplatePercent,
         )
         if (derived.any { !it.isFinite() || it <= 0.0 }) return null
         return VfdResult(

@@ -111,16 +111,25 @@ private fun validPath(points: List<PlanPoint>, closed: Boolean): Boolean {
 internal fun cross(a: PlanPoint, b: PlanPoint, c: PlanPoint): Double =
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 
-private fun segmentsIntersect(a: PlanPoint, b: PlanPoint, c: PlanPoint, d: PlanPoint): Boolean {
+internal fun segmentsIntersect(a: PlanPoint, b: PlanPoint, c: PlanPoint, d: PlanPoint): Boolean {
     if (maxOf(a.x, b.x) < minOf(c.x, d.x) || maxOf(c.x, d.x) < minOf(a.x, b.x) ||
         maxOf(a.y, b.y) < minOf(c.y, d.y) || maxOf(c.y, d.y) < minOf(a.y, b.y)
     ) return false
     return cross(a, b, c) * cross(a, b, d) <= 0.0 && cross(c, d, a) * cross(c, d, b) <= 0.0
 }
 
+internal fun zoneCorners(zone: PlanZone): List<PlanPoint> =
+    listOf(zone.first, PlanPoint(zone.first.x, zone.second.y), zone.second, PlanPoint(zone.second.x, zone.first.y))
+
+internal fun segmentIntersectsZone(a: PlanPoint, b: PlanPoint, zone: PlanZone): Boolean {
+    if (zone.contains(a) || zone.contains(b)) return true
+    val corners = zoneCorners(zone)
+    return corners.indices.any { segmentsIntersect(a, b, corners[it], corners[(it + 1) % corners.size]) }
+}
+
 private fun PlanPath.intersects(zone: PlanZone): Boolean {
     if (points.any(zone::contains)) return true
-    val corners = listOf(zone.first, PlanPoint(zone.first.x, zone.second.y), zone.second, PlanPoint(zone.second.x, zone.first.y))
+    val corners = zoneCorners(zone)
     var inside = false
     for (i in 0 until edgeCount) {
         val a = points[i]

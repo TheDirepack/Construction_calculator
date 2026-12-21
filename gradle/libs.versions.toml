@@ -6,6 +6,8 @@ activityCompose = "1.13.0"
 lifecycle = "2.11.1"
 coreKtx = "1.19.1"
 junit = "4.13.2"
+# Compiler and runtime. The compiler's checksums are in DafnyLibraryConventionPlugin.
+dafny = "4.11.0"
 androidxTest = "1.7.0"
 kotlinxSerialization = "1.13.0"
 kotlinxCoroutines = "1.11.0"
@@ -22,6 +24,7 @@ onnxRuntimeQnn = "1.29.0"
 mlkitTextRecognition = "16.0.1"
 
 [libraries]
+dafny-runtime = { group = "org.dafny", name = "DafnyRuntime", version.ref = "dafny" }
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfBoxAndroid" }
 pdfbox-desktop = { group = "org.apache.pdfbox", name = "pdfbox", version.ref = "pdfBox" }
 opencv-android = { group = "org.opencv", name = "opencv", version.ref = "opencv" }

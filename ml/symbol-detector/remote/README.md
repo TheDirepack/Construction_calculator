@@ -5,6 +5,17 @@ labels plan symbols (receptacles first) so the Drawings tool can offer them
 as takeoff candidates. Everything here runs on the remote GPU machine. The
 app side comes later, as an exported LiteRT model.
 
+SSL geometric variability no longer mirrors the crop: mirrored lettering and
+asymmetric electrical glyphs are not valid drawing variations, so only aligned
+rotations and perspective remain (the `page_geometry_augmentation` fingerprint
+records this as `aligned_multiwarp_v3_no_mirrors`). Crop-bank seeds and view
+counts are unchanged, but the target images do change, so use a fresh `SSL_OUT`
+(or warm-start through `SSL_INIT_WEIGHTS`) rather than an optimizer resume from
+the old objective. Batch diversity across physical microbatches and the
+paper-relative ink/paper balance are already part of the dataset plan and the
+SSL loss. Rendering throughput and downstream detection quality need
+measurement on the GPU server.
+
 ## Machine
 
 | | |
@@ -382,6 +393,16 @@ Proven symbol-free walls-only backgrounds and optional `PHASE2_WALL_MANIFEST`
 sources supplement background rejection, but do not replace fully supervised
 real-negative training tiles. Missing real-negative tiles, overlapping projects
 or empty held-out positives **fail closed** before GPU training starts.
+Until such pages exist, `PHASE2_HOLDOUT_EVAL=1` explicitly scores on the
+held-out pages of training drawings instead (1 in 4 verified pages, never
+trained, checked the same way). Those scores compare runs with each other; they
+are no evidence about drawings the model has never seen.
+Device boxes drawn by a vision model (the Google Drive `review/` files) can
+join training as positive-only pages: `scripts_import_drive_reviews.py` turns
+chosen upload days of a Drive snapshot into pages, and
+`PHASE2_EXTRA_ANNOTATIONS='DIR/*.json'` adds them. They never validate or test.
+Look at random samples before choosing days: of the 2026-12-10 snapshot, the
+2 to 4 December uploads (about 49,000 of 62,000 boxes) were mostly off the symbol.
 Training-page fallback is diagnostic only. `remote/pull_best_model.sh`
 requires an eligible real checkpoint with independent positive test reports;
 diagnostic checkpoints can still be exported directly without promotion.
@@ -470,6 +491,16 @@ Training comparisons (hypotheses, not measured improvements):
   isolate LR and distance gain changes. Online geometry stays off by default.
   The hard-negative modulation cap applies per tile/class, not a mean across
   all catalog classes.
+- The launcher enables `PHASE2_FAR_NEG_NORMALIZE=1`: verified far-background
+  BCE is divided by physical tile count rather than assigned-positive mass.
+  This removes the target-count dependence of blank-tile gradients and the
+  corresponding one-to-one / one-to-many normalization mismatch, to FP16 cast
+  precision. Near-GT, wrong-class and assigned-positive terms retain native
+  normalization. `PHASE2_HARD_NEG_BONUS_GAMMA=1` gates only the mined extra
+  weight by detached confidence, so cold top-k entries do not receive a fixed
+  bonus. The ordinary BCE floor and verified masks remain. Set both to 0 to
+  compare against the previous loss. The bonus setting has no effect when
+  hard-negative mining is disabled. Downstream precision/recall still needs GPU validation.
 - If recall is poor while blank-page FPs are low, test a lower
   `PHASE2_HARD_NEG_BASE_WEIGHT` (e.g. 0.25) without changing hard-negative
   boosts or partial-label masks. If FPs increase, reject the setting.

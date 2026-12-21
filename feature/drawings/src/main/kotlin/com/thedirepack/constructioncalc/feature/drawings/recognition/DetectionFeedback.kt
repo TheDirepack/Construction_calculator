@@ -184,6 +184,11 @@ class DetectionFeedbackStore(context: Context) {
     private val file = File(context.filesDir, FILE_NAME)
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** Removes the stored corrections (used by backup rollback). */
+    fun clear() {
+        runCatching { file.delete() }
+    }
+
     fun all(): List<DetectionCorrection> =
         if (!file.isFile) emptyList() else runCatching {
             json.decodeFromString(ListSerializer(), file.readText())

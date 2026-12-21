@@ -1,6 +1,9 @@
 package com.thedirepack.constructioncalc.core.measure
 
 import com.thedirepack.constructioncalc.core.math.Rational
+import com.thedirepack.constructioncalc.verified.Layouts.Optional
+import com.thedirepack.constructioncalc.verified.Layouts.__default as Layouts
+import dafny.TypeDescriptor
 import java.math.BigInteger
 import kotlin.math.atan2
 
@@ -16,6 +19,7 @@ private data class StairCoreGeometry(
     val totalRun: Quantity,
     val stringerLength: Quantity,
     val stepDiagonal: Quantity,
+    val comfort: Rational,
     val angleDegrees: Double,
 )
 
@@ -35,36 +39,25 @@ private fun computeStairGeometry(
     if (!isPositiveLength(treadDepth)) return null
     if (riserCountOverride != null && riserCountOverride !in 1..maxRisers) return null
 
-    val riserCount = riserCountOverride ?: run {
-        val steps = (totalRise.value / targetRiser.value).roundToSteps(1)
-        if (steps > BigInteger.valueOf(maxRisers.toLong())) return null
-        steps.toInt().coerceAtLeast(1)
-    }
-
-    val riserVal = totalRise.value / Rational.of(riserCount.toLong())
-    val treadCount = if (flushTopStep) riserCount else (riserCount - 1).coerceAtLeast(0)
-    val totalRunVal = treadDepth.value * Rational.of(treadCount.toLong())
-    val totalRun = Quantity.inches(totalRunVal)
-    val stepDiagonal = Quantity.inches(
-        Evaluator.sqrtRational(riserVal * riserVal + treadDepth.value * treadDepth.value),
+    val override = riserCountOverride?.let { Optional.create_Some(TypeDescriptor.BIG_INTEGER, BigInteger.valueOf(it.toLong())) }
+        ?: Optional.create_None(TypeDescriptor.BIG_INTEGER)
+    val result = Layouts.Stairs(
+        totalRise.value.fraction, targetRiser.value.fraction, treadDepth.value.fraction,
+        override, BigInteger.valueOf(maxRisers.toLong()), flushTopStep,
     )
-    val stringerLength = if (treadCount == 0) {
-        totalRise
-    } else {
-        Quantity.inches(
-            Evaluator.sqrtRational(totalRise.value * totalRise.value + totalRunVal * totalRunVal),
-        )
-    }
-    val angleDegrees = Math.toDegrees(atan2(riserVal.toDouble(), treadDepth.value.toDouble()))
+    if (result.is_None()) return null
 
+    val layout = result.dtor_value()
+    val riser = Rational.fromVerified(layout.dtor_riser())
     return StairCoreGeometry(
-        riserCount = riserCount,
-        riserVal = riserVal,
-        treadCount = treadCount,
-        totalRun = totalRun,
-        stringerLength = stringerLength,
-        stepDiagonal = stepDiagonal,
-        angleDegrees = angleDegrees,
+        riserCount = layout.dtor_risers().toInt(),
+        riserVal = riser,
+        treadCount = layout.dtor_treads().toInt(),
+        totalRun = Quantity.inches(Rational.fromVerified(layout.dtor_run())),
+        stringerLength = Quantity.inches(Rational.fromVerified(layout.dtor_stringer())),
+        stepDiagonal = Quantity.inches(Rational.fromVerified(layout.dtor_step())),
+        comfort = Rational.fromVerified(layout.dtor_comfort()),
+        angleDegrees = Math.toDegrees(atan2(riser.toDouble(), treadDepth.value.toDouble())),
     )
 }
 
@@ -132,12 +125,12 @@ object Stairs {
         val riserD = geom.riserVal.toDouble()
         val treadD = treadDepth.value.toDouble()
         val risePerFoot = (riserD / treadD) * 12.0
-        val twoRPlusTVal = geom.riserVal * Rational.of(2) + treadDepth.value
+        val twoRPlusTVal = geom.comfort
         val twoRPlusTInches = twoRPlusTVal.toDouble()
 
-        val layoutMarks = List(geom.treadCount) { idx ->
-            Quantity.inches(geom.stepDiagonal.value * Rational.of((idx + 1).toLong()))
-        }
+        val step = geom.stepDiagonal.value.fraction
+        val layoutMarks = Layouts.Marks(step, step, BigInteger.valueOf(geom.treadCount.toLong()))
+            .map { Quantity.inches(Rational.fromVerified(it)) }
 
         val notices = buildList {
             if (geom.riserVal > IRC_MAX_RISER_IN) {
@@ -176,7 +169,7 @@ object Stairs {
 }
 
 /**
- * Pure-Kotlin stair stringer and layout calculator.
+ * Stair stringer and layout calculator.
  *
  * Computes riser count, exact riser height as a [Rational]-backed [Quantity], tread count
  * (`risers - 1`), total run, stringer diagonal length, stair pitch angle, and residential IRC

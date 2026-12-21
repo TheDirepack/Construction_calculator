@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 from unittest import mock
 
-from PIL import Image, ImageDraw
-import pymupdf
 import pytest
 import requests
+
+pytest.importorskip("PIL")
+pymupdf = pytest.importorskip("pymupdf")
+from PIL import Image, ImageDraw
 
 from annotator import agent_cli, document_labels, label_store
 from annotator.web import LabelingSession

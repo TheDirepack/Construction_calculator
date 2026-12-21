@@ -290,11 +290,15 @@ private fun formatGoverningText(
 }
 
 private fun decimalResult(key: String, label: String, kind: ValueKind, value: Double, decimals: Int, unit: String) =
-    ResultValue(
-        key, label, kind,
-        exact = Rational.of(BigDecimal(value).setScale(4, RoundingMode.HALF_UP)).toString(),
-        text = formatDecimal(value, decimals) + unit,
-    )
+    if (!value.isFinite()) {
+        ResultValue(key, label, kind, exact = null, text = "—")
+    } else {
+        ResultValue(
+            key, label, kind,
+            exact = Rational.of(BigDecimal(value).setScale(4, RoundingMode.HALF_UP)).toString(),
+            text = formatDecimal(value, decimals) + unit,
+        )
+    }
 
 private fun maxLengthResult(result: VoltageDropResult, settings: AppSettings): ResultValue {
     val label = "Max one-way length"

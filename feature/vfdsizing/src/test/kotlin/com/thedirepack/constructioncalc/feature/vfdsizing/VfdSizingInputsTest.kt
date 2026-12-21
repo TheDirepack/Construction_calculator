@@ -78,6 +78,23 @@ class VfdSizingInputsTest {
         assertTrue(out.notices.any { it.level == NoticeLevel.WARNING && it.text.contains("not a code requirement") })
     }
 
+    @Test fun singlePhaseEstimateNoticeMatchesTheDoubledInputCurrent() {
+        val out = vfdSizingOutput(VfdSizingInputs(hp = 10.0, volts = 460, supplyPhase = AcPhases.SINGLE))
+        val byKey = out.results.associateBy { it.key }
+        assertEquals("28 A", byKey.getValue("input_current_basis").text)
+        assertEquals("35 A", byKey.getValue("input_ampacity_required").text)
+        assertTrue(out.notices.any { it.text.contains("approximation of 2 × the motor's table FLC") })
+        assertFalse(out.notices.any { it.text.contains("of the motor's table FLC is used") })
+    }
+
+    @Test fun extremeButFiniteInputsShowAnErrorInsteadOfAnUnencodableResult() {
+        // 1.6e308 is finite, but 125 % of it is not.
+        val out = vfdSizingOutput(VfdSizingInputs(hp = 10.0, volts = 460, driveInputAmps = "16" + "0".repeat(307)))
+        assertTrue(out.results.isEmpty())
+        assertEquals("", out.summary)
+        assertTrue(out.notices.any { it.level == NoticeLevel.ERROR && "too large" in it.text })
+    }
+
     @Test fun incompleteFormHasNoResults() {
         val out = vfdSizingOutput(VfdSizingInputs(unit = RatingUnit.KW))
         assertTrue(out.results.isEmpty())

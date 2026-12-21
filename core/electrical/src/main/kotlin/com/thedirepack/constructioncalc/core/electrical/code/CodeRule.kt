@@ -1,6 +1,7 @@
 package com.thedirepack.constructioncalc.core.electrical.code
 
 import com.thedirepack.constructioncalc.core.electrical.code.nec2023.Nec2023
+import com.thedirepack.constructioncalc.verified.CodeBooks.__default as CodeBooks
 
 /**
  * A published NEC edition. Only editions with [isImplemented] have data in the app (an
@@ -186,14 +187,35 @@ object Code {
 
     /** How [profile] resolves: data edition, jurisdiction, amendments, and the user-facing text. */
     fun resolution(profile: CodeProfile): CodeResolution {
-        val base = books[profile.edition] ?: books.getValue(CodeEdition.DATA_FALLBACK)
         val jurisdiction = CodeRegions.getOrDefault(profile.regionId)
-        val amendments = listOfNotNull(
-            jurisdiction.amendmentFor(profile.edition),
-            profile.customAmendment?.takeUnless { it.isEmpty },
+        val regionRows = jurisdiction.regionalAmendmentRows()
+        val verifiedProfile = profile.toVerifiedProfile(
+            selectedImplemented = books.containsKey(profile.edition),
+            fallbackEdition = CodeEdition.DATA_FALLBACK,
+            region = jurisdiction,
+            regionRows = regionRows,
         )
+        val decision = CodeBooks.Resolve(verifiedProfile)
+        val dataEdition = CodeEdition.entries[decision.dtor_dataEdition().toInt()]
+        val base = books.getValue(dataEdition)
+        val regionalSelected = decision.dtor_regionalSelected()
+        val regional = if (regionalSelected.is_Some()) {
+            regionRows[regionalSelected.dtor_value().toInt()].amendment
+        } else {
+            null
+        }
+        val custom = profile.customAmendment?.takeIf { decision.dtor_customApplied() }
+        val amendments = listOfNotNull(regional, custom)
         val book = amendments.fold(base) { code, amendment -> AmendedElectricalCode(code, amendment) }
-        return CodeResolution(profile, jurisdiction, base, amendments, book)
+        return CodeResolution(
+            profile = profile,
+            jurisdiction = jurisdiction,
+            base = base,
+            amendments = amendments,
+            book = book,
+            winners = decision.dtor_winners().map { it },
+            amendedRuleCount = decision.dtor_amendedRuleCount().toInt(),
+        )
     }
 
     /** The [ElectricalCode] for [profile]: see [resolution]. */

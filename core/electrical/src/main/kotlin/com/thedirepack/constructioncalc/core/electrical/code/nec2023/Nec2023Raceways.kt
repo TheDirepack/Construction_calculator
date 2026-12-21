@@ -72,8 +72,17 @@ internal object Nec2023Raceways {
      * 70-720), columns Nominal Internal Diameter (in.) and Total Area 100% (in.²). Every row was
      * checked against the printed 2023 table.
      *
-     * Each type lists only the trade sizes the NEC table gives for it (PVC Type EB from 2" only, and so
-     * on). Not included: LFNC-A and LFNC-C, and EMT 5" and 6" (see the note on the EMT rows).
+     * Each type lists only the trade sizes the NEC table gives for it (PVC Type EB from 2" only, ENT
+     * to 2" only, and so on). Not included: LFNC-A and LFNC-C, and EMT 5" and 6" (see the note on the
+     * EMT rows).
+     *
+     * Re-read from the printed 2023 table on 2026-12-17: every diameter and 100% area above for EMT,
+     * RMC, IMC, FMC, LFMC, LFNC-A, LFNC-B, LFNC-C, PVC Schedules 40 and 80, PVC Types A and EB, and
+     * ENT was checked against the book, and the derived percent columns were compared against the
+     * printed ones. Two rows were wrong and are now fixed: LFNC-B 1-1/4" carried LFMC's 1.395 in. /
+     * 1.528 in² instead of the printed 1.383 in. / 1.502 in², and nothing else differed. The percent
+     * columns the book prints inconsistently with its own rounded area are named in
+     * ConduitTableTest.
      */
     val conduitDimensions: Map<ConduitType, List<ConduitSize>> = mapOf(
         // Article 358. The 2023 Table 4 also prints 5" and 6" rows, but they are copies of the RMC rows and
@@ -134,11 +143,12 @@ internal object Nec2023Raceways {
             row(S_2, 2.033, 3.246), row(S_2_1_2, 2.493, 4.881), row(S_3, 3.085, 7.475),
             row(S_3_1_2, 3.520, 9.731), row(S_4, 4.020, 12.692),
         ),
-        // Article 356 (type B; the NEC lists the same dimensions as LFMC through 2")
+        // Article 356, type B. LFNC-B prints its own table (printed p. 70-716); it matches LFMC only
+        // for 3/8", 1/2", 3/4", 1", 1-1/2" and 2", so 1-1/4" must not be taken from LFMC.
         ConduitType.LFNC_B to rows(
             ConduitType.LFNC_B,
             row(S_3_8, 0.494, 0.192), row(S_1_2, 0.632, 0.314), row(S_3_4, 0.830, 0.541),
-            row(S_1, 1.054, 0.873), row(S_1_1_4, 1.395, 1.528), row(S_1_1_2, 1.588, 1.981),
+            row(S_1, 1.054, 0.873), row(S_1_1_4, 1.383, 1.502), row(S_1_1_2, 1.588, 1.981),
             row(S_2, 2.033, 3.246),
         ),
         // Article 362

@@ -29,6 +29,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from blueprint_symbols.idle_release import IdleRelease
 from blueprint_symbols.label_schema import device_for_class, pending_instance
 from blueprint_symbols.multiscale import ScaleTile, plan_pyramid_tiles, sample_tile, touches_inner_edge
 from blueprint_symbols.pseudolabel import _containment, _iou as _box_iou
@@ -42,6 +43,15 @@ BLANK_TILE_MIN_VALUE = 250
 
 _DETECTOR_CACHE_LOCK = threading.RLock()
 _DETECTOR_CACHE: dict[tuple[str, int, int], "LocalPageDetector"] = {}
+
+
+def _release_detector() -> None:
+    # A request still predicting keeps its own reference; only the cache lets go.
+    with _DETECTOR_CACHE_LOCK:
+        _DETECTOR_CACHE.clear()
+
+
+_DETECTOR_IDLE = IdleRelease(_release_detector)
 
 
 def _sha256(path: Path) -> str:
@@ -219,6 +229,9 @@ def decode_onnx_tile_outputs(
             return []
         for row in arr:
             x0, y0, x1, y1, score, cls_raw = (float(v) for v in row[:6])
+            if not (math.isfinite(x0) and math.isfinite(y0) and math.isfinite(x1)
+                    and math.isfinite(y1) and math.isfinite(score) and math.isfinite(cls_raw)):
+                continue
             if score < confidence or x1 <= x0 or y1 <= y0:
                 continue
             results.append(((x0, y0, x1, y1), int(round(cls_raw)), score))
@@ -1071,7 +1084,11 @@ def get_cached_detector(
     *,
     work_dir: Path | None = None,
 ) -> LocalPageDetector:
-    """Return a cached thread-safe ``LocalPageDetector`` keyed by file stat."""
+    """Return a cached thread-safe ``LocalPageDetector`` keyed by file stat.
+
+    The cache is emptied after a few minutes without a call, so the model is
+    only in memory while someone is using it.
+    """
     weights = resolve_detector_weights(explicit, work_dir=work_dir)
     if weights is None:
         raise FileNotFoundError(
@@ -1081,6 +1098,7 @@ def get_cached_detector(
     resolved = weights.resolve()
     st = resolved.stat()
     key = (str(resolved), st.st_mtime_ns, st.st_size)
+    _DETECTOR_IDLE.touch()
     with _DETECTOR_CACHE_LOCK:
         cached = _DETECTOR_CACHE.get(key)
         if cached is not None:

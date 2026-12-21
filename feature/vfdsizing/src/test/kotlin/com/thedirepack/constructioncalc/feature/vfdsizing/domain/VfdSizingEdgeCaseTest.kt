@@ -13,6 +13,15 @@ class VfdSizingEdgeCaseTest {
         assertNull(VfdSizing.calculate(base.copy(nameplateFla = Double.POSITIVE_INFINITY)))
     }
 
+    @Test fun finiteExtremeInputsThatOverflowDerivedValuesAreRejected() {
+        val hugeInput = base.copy(driveInputAmps = Double.MAX_VALUE)
+        assertTrue(VfdSizing.problems(hugeInput).any { "too large" in it })
+        assertNull(VfdSizing.calculate(hugeInput))
+        val hugeFla = base.copy(nameplateFla = Double.MAX_VALUE)
+        assertTrue(VfdSizing.problems(hugeFla).any { "too large" in it })
+        assertNull(VfdSizing.calculate(hugeFla))
+    }
+
     @Test fun rejectsCurrentCalculationsThatOverflowDouble() {
         assertNull(VfdSizing.calculate(base.copy(nameplateFla = Double.MAX_VALUE)))
         assertNull(VfdSizing.calculate(base.copy(driveInputAmps = Double.MAX_VALUE)))
