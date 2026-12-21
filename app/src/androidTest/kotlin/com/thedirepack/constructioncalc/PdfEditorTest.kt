@@ -128,6 +128,7 @@ class PdfEditorTest : AppUiTest() {
         icon("Measure").performScrollTo().activate()
         placeSpan(1)
 
+        await(hasText("Published ✓", substring = true))
         compose.onNodeWithText("Published ✓", substring = true).assertIsDisplayed()
         val drawing = savedProject().drawings.single()
         val measurement = drawing.measurements.single()

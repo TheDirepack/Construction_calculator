@@ -2773,11 +2773,14 @@ internal fun DrawingEditor(
                                     result != null -> Row(verticalAlignment = Alignment.CenterVertically) {
                                         val (measurement, length) = result
                                         val alreadyPublished = measurement.id in publishedMeasurements
-                                        TextButton(onClick = {
-                                            if (selectedMeasurement != null || length == null) {
-                                                session = session.open(EditorDialog.EditMeasurement(measurement.id))
-                                            } else publish(measurement, length)
-                                        }) {
+                                        TextButton(
+                                            onClick = {
+                                                if (selectedMeasurement != null || length == null) {
+                                                    session = session.open(EditorDialog.EditMeasurement(measurement.id))
+                                                } else publish(measurement, length)
+                                            },
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        ) {
                                             val value = length?.let { "≈ ${settings.format(it)}" } ?: "Uncalibrated"
                                             Column {
                                                 // After publishing, the control says so and offers a re-publish,
@@ -2788,8 +2791,20 @@ internal fun DrawingEditor(
                                                     else -> "Publish"
                                                 }
                                                 val prefix = if (alreadyPublished && length != null) "Published ✓ · " else ""
-                                                Text("$prefix$value · $action", style = MaterialTheme.typography.labelLarge)
-                                                if (length != null) Text(scaleFor(measurement.first, measurement.second), style = MaterialTheme.typography.labelSmall)
+                                                Text(
+                                                    "$prefix$value · $action",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (length != null) {
+                                                    Text(
+                                                        scaleFor(measurement.first, measurement.second),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
                                             }
                                         }
                                         if (mode == DrawingMode.Measure) {
@@ -2797,7 +2812,7 @@ internal fun DrawingEditor(
                                             TextButton(onClick = {
                                                 val next = if (mSpan == SpanInputMode.POINTS_ON_RELEASE) SpanInputMode.DRAG_ACROSS else SpanInputMode.POINTS_ON_RELEASE
                                                 DrawingsSettings.setSpanInputMode(prefsStore, DrawingMode.Measure, next)
-                                            }) { Text(mSpan.shortLabel) }
+                                            }) { Text(mSpan.shortLabel, maxLines = 1) }
                                         }
                                     }
                                     mode == DrawingMode.Measure -> Row(verticalAlignment = Alignment.CenterVertically) {
