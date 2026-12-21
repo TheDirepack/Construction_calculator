@@ -149,7 +149,7 @@ fun Pipe3DPreview(
                     pitchDeg = pitchDeg,
                     zoom = 1f,
                     focusBends = plan.hasResults,
-                    showDims = true,
+                    showDims = false,
                     fullDetail = false,
                     formatLengthIn = formatLengthIn,
                     primaryColor = primaryColor,
@@ -523,7 +523,7 @@ private fun DrawScope.drawConduitCad3D(
     val availW = (size.width - padH * 2f).coerceAtLeast(24f)
     val availH = (size.height - padTop - padBottom).coerceAtLeast(24f)
 
-    val fitSpan = min(availW, availH)
+    val fitSpan = if (fullDetail) min(availW, availH) else max(availW * 0.45f, availH)
     val scale = ((fitSpan / (2.0 * boundingRadius)) * zoom).toFloat()
     val centerX = size.width * 0.5f
     val centerY = padTop + availH * 0.5f
@@ -765,12 +765,8 @@ private fun DrawScope.drawConduitCad3D(
             drawCircle(surfaceColor, radius = bandR + 1.4.dp.toPx(), center = pt)
             drawCircle(markColor, radius = bandR, center = pt)
 
-            if (fullDetail || path.bends.size <= 3) {
-                val tag = if (fullDetail) {
-                    "${bendArc.markLabel.ifBlank { "B${idx + 1}" }} ${bendArc.angleDeg.fmt()}° @ ${formatLengthIn(bendArc.positionOnStickIn)}"
-                } else {
-                    "${bendArc.angleDeg.fmt()}°"
-                }
+            if (fullDetail) {
+                val tag = "${bendArc.markLabel.ifBlank { "B${idx + 1}" }} ${bendArc.angleDeg.fmt()}° @ ${formatLengthIn(bendArc.positionOnStickIn)}"
                 val yOffset = if (idx % 2 == 0) -(bandR + 14.dp.toPx()) else (bandR + 14.dp.toPx())
                 drawPillLabel(tag, labelStyle.copy(color = markColor), Offset(pt.x, pt.y + yOffset))
             }
@@ -790,12 +786,16 @@ private fun DrawScope.drawConduitCad3D(
 
     drawCircle(primaryColor, radius = capR + 1.2.dp.toPx(), center = endAOff)
     drawCircle(surfaceColor, radius = capR * 0.55f, center = endAOff)
-    drawPillLabel("A (0\")", labelStyle.copy(color = primaryColor), Offset(endAOff.x, endAOff.y + capR + 12.dp.toPx()))
+    if (fullDetail) {
+        drawPillLabel("A (0\")", labelStyle.copy(color = primaryColor), Offset(endAOff.x, endAOff.y + capR + 12.dp.toPx()))
+    }
 
     drawCircle(edgeColor, radius = capR + 1.dp.toPx(), center = endBOff)
     drawCircle(surfaceColor, radius = capR * 0.55f, center = endBOff)
-    val bTag = if (focusBends && plan.hasResults) "Cut ${formatLengthIn(plan.cutLengthDouble)}" else "B"
-    drawPillLabel(bTag, labelStyle, Offset(endBOff.x, endBOff.y - capR - 12.dp.toPx()))
+    if (fullDetail) {
+        val bTag = if (focusBends && plan.hasResults) "Cut ${formatLengthIn(plan.cutLengthDouble)}" else "B"
+        drawPillLabel(bTag, labelStyle, Offset(endBOff.x, endBOff.y - capR - 12.dp.toPx()))
+    }
 
     // 7. Compact 3D orientation triad in bottom-left
     val triadOrigin = Offset(22.dp.toPx(), size.height - 18.dp.toPx())
