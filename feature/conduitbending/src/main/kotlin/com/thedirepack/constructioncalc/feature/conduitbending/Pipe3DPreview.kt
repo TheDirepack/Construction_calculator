@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -132,8 +133,8 @@ fun Pipe3DPreview(
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
                             change.consume()
-                            yawDeg = (yawDeg + dragAmount.x * 0.45f) % 360f
-                            pitchDeg = (pitchDeg + dragAmount.y * 0.45f).coerceIn(-89.9f, 89.9f)
+                            yawDeg += dragAmount.x * 0.45f
+                            pitchDeg = (pitchDeg + dragAmount.y * 0.45f).coerceIn(-89.5f, 89.5f)
                         }
                     }
                     .semantics { contentDescription = pipe3DDescription(plan) },
@@ -199,7 +200,8 @@ fun Pipe3DPreview(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 PreviewViewPreset.entries.forEach { preset ->
-                    val selected = abs(yawDeg - preset.yawDeg) < 2f && abs(pitchDeg - preset.pitchDeg) < 2f
+                    val normYaw = ((yawDeg - preset.yawDeg + 540f) % 360f) - 180f
+                    val selected = abs(normYaw) < 2f && abs(pitchDeg - preset.pitchDeg) < 2f
                     FilterChip(
                         selected = selected,
                         onClick = {
@@ -228,7 +230,11 @@ fun Pipe3DPreview(
             plan = plan,
             yawDeg = yawDeg,
             pitchDeg = pitchDeg,
-            onOrbit = { newYaw, newPitch ->
+            onOrbitDelta = { dYaw, dPitch ->
+                yawDeg += dYaw
+                pitchDeg = (pitchDeg + dPitch).coerceIn(-89.5f, 89.5f)
+            },
+            onSetView = { newYaw, newPitch ->
                 yawDeg = newYaw
                 pitchDeg = newPitch
             },
@@ -243,12 +249,14 @@ private fun Pipe3DFullScreenDialog(
     plan: StickPlan,
     yawDeg: Float,
     pitchDeg: Float,
-    onOrbit: (Float, Float) -> Unit,
+    onOrbitDelta: (Float, Float) -> Unit,
+    onSetView: (Float, Float) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var zoom by rememberSaveable { mutableFloatStateOf(1f) }
     var focusBends by rememberSaveable { mutableStateOf(true) }
     var showDims by rememberSaveable { mutableStateOf(true) }
+    val currentOrbitDelta by rememberUpdatedState(onOrbitDelta)
 
     val primaryColor = MaterialTheme.colorScheme.primary
     val onSurface = MaterialTheme.colorScheme.onSurface
@@ -315,9 +323,7 @@ private fun Pipe3DFullScreenDialog(
                                         zoom = (zoom * gestureZoom).coerceIn(0.6f, 3.5f)
                                     }
                                     if (pan != Offset.Zero) {
-                                        val nextYaw = (yawDeg + pan.x * 0.42f) % 360f
-                                        val nextPitch = (pitchDeg + pan.y * 0.42f).coerceIn(-89.9f, 89.9f)
-                                        onOrbit(nextYaw, nextPitch)
+                                        currentOrbitDelta(pan.x * 0.42f, pan.y * 0.42f)
                                     }
                                 }
                             }
@@ -379,10 +385,11 @@ private fun Pipe3DFullScreenDialog(
                             )
                         }
                         PreviewViewPreset.entries.forEach { preset ->
-                            val selected = abs(yawDeg - preset.yawDeg) < 2f && abs(pitchDeg - preset.pitchDeg) < 2f
+                            val normYaw = ((yawDeg - preset.yawDeg + 540f) % 360f) - 180f
+                            val selected = abs(normYaw) < 2f && abs(pitchDeg - preset.pitchDeg) < 2f
                             FilterChip(
                                 selected = selected,
-                                onClick = { onOrbit(preset.yawDeg, preset.pitchDeg) },
+                                onClick = { onSetView(preset.yawDeg, preset.pitchDeg) },
                                 label = { Text(preset.label) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
@@ -499,31 +506,25 @@ private fun DrawScope.drawConduitCad3D(
             add(Vec3(max(12.0, fMaxX), 0.0, 0.0))
         }
     }
-    val rawProj = allPoints.map(::projectRaw)
-    val minSX = rawProj.minOf { it.sx }
-    val maxSX = rawProj.maxOf { it.sx }
-    val minSY = rawProj.minOf { it.sy }
-    val maxSY = rawProj.maxOf { it.sy }
+    // Rotation-invariant 3D bounding sphere so orbiting never pumps zoom or jumps sideways
+    val boundingRadius = allPoints.maxOfOrNull { (it - center).length() }?.coerceAtLeast(6.0) ?: 12.0
 
-    val padH = if (fullDetail) 48.dp.toPx() else 30.dp.toPx()
-    val padTop = if (fullDetail) 44.dp.toPx() else 28.dp.toPx()
-    val padBottom = if (fullDetail) 68.dp.toPx() else 36.dp.toPx()
+    val padH = if (fullDetail) 44.dp.toPx() else 28.dp.toPx()
+    val padTop = if (fullDetail) 44.dp.toPx() else 24.dp.toPx()
+    val padBottom = if (fullDetail) 68.dp.toPx() else 34.dp.toPx()
     val availW = (size.width - padH * 2f).coerceAtLeast(24f)
     val availH = (size.height - padTop - padBottom).coerceAtLeast(24f)
 
-    val spanX = max(8.0, maxSX - minSX)
-    val spanY = max(8.0, maxSY - minSY)
-    val scale = (min(availW / spanX, availH / spanY) * zoom).toFloat()
-    val midSX = (minSX + maxSX) * 0.5
-    val midSY = (minSY + maxSY) * 0.5
+    val fitSpan = min(availW, availH)
+    val scale = ((fitSpan / (2.0 * boundingRadius)) * zoom).toFloat()
     val centerX = size.width * 0.5f
     val centerY = padTop + availH * 0.5f
 
     fun toOffset(p: Vec3): Pair<Offset, Double> {
         val pr = projectRaw(p)
         return Offset(
-            centerX + ((pr.sx - midSX) * scale).toFloat(),
-            centerY + ((pr.sy - midSY) * scale).toFloat(),
+            centerX + (pr.sx * scale).toFloat(),
+            centerY + (pr.sy * scale).toFloat(),
         ) to pr.depth
     }
 
