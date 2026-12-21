@@ -31,7 +31,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
@@ -102,6 +104,7 @@ fun Pipe3DPreview(
     plan: StickPlan,
     modifier: Modifier = Modifier,
     canvasHeight: Dp = 160.dp,
+    formatLengthIn: (Double) -> String = { "${it.fmt()}\"" },
 ) {
     var yawDeg by rememberSaveable { mutableFloatStateOf(PreviewViewPreset.ISO.yawDeg) }
     var pitchDeg by rememberSaveable { mutableFloatStateOf(PreviewViewPreset.ISO.pitchDeg) }
@@ -148,6 +151,7 @@ fun Pipe3DPreview(
                     focusBends = plan.hasResults,
                     showDims = true,
                     fullDetail = false,
+                    formatLengthIn = formatLengthIn,
                     primaryColor = primaryColor,
                     onSurface = onSurface,
                     surfaceColor = surfaceColor,
@@ -183,7 +187,7 @@ fun Pipe3DPreview(
                 if (!plan.hasResults) {
                     "Enter bend below"
                 } else {
-                    "R ${plan.centerlineRadiusIn.fmt()}\" · Drag"
+                    "R ${formatLengthIn(plan.centerlineRadiusIn)} · Drag"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = softInk.copy(alpha = 0.85f),
@@ -230,6 +234,7 @@ fun Pipe3DPreview(
             plan = plan,
             yawDeg = yawDeg,
             pitchDeg = pitchDeg,
+            formatLengthIn = formatLengthIn,
             onOrbitDelta = { dYaw, dPitch ->
                 yawDeg += dYaw
                 pitchDeg = (pitchDeg + dPitch).coerceIn(-89.5f, 89.5f)
@@ -249,6 +254,7 @@ private fun Pipe3DFullScreenDialog(
     plan: StickPlan,
     yawDeg: Float,
     pitchDeg: Float,
+    formatLengthIn: (Double) -> String,
     onOrbitDelta: (Float, Float) -> Unit,
     onSetView: (Float, Float) -> Unit,
     onDismiss: () -> Unit,
@@ -292,9 +298,9 @@ private fun Pipe3DFullScreenDialog(
                             fontWeight = FontWeight.SemiBold,
                         )
                         val subtitle = if (plan.hasResults) {
-                            "${path.bends.size} bend(s) · ${plan.totalDegrees.fmt()}° · R ${plan.centerlineRadiusIn.fmt()}\" · Cut ${plan.cutLengthDouble.fmt()}\""
+                            "${path.bends.size} bend(s) · ${plan.totalDegrees.fmt()}° · R ${formatLengthIn(plan.centerlineRadiusIn)} · Cut ${formatLengthIn(plan.cutLengthDouble)}"
                         } else {
-                            "Unbent ${plan.stickLengthDouble.fmt()}\" stick · Drag to orbit, pinch to zoom"
+                            "Unbent ${formatLengthIn(plan.stickLengthDouble)} stick · Drag to orbit, pinch to zoom"
                         }
                         Text(
                             subtitle,
@@ -338,6 +344,7 @@ private fun Pipe3DFullScreenDialog(
                             focusBends = focusBends && plan.hasResults,
                             showDims = showDims,
                             fullDetail = true,
+                            formatLengthIn = formatLengthIn,
                             primaryColor = primaryColor,
                             onSurface = onSurface,
                             surfaceColor = surfaceColor,
@@ -426,7 +433,7 @@ private fun Pipe3DFullScreenDialog(
                                         color = markColor,
                                     )
                                     Text(
-                                        "Mark ${bend.positionOnStickIn.fmt()}\" · R ${bend.radiusIn.fmt()}\"",
+                                        "Mark ${formatLengthIn(bend.positionOnStickIn)} · R ${formatLengthIn(bend.radiusIn)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = softInk,
                                     )
@@ -449,6 +456,7 @@ private fun DrawScope.drawConduitCad3D(
     focusBends: Boolean,
     showDims: Boolean,
     fullDetail: Boolean,
+    formatLengthIn: (Double) -> String,
     primaryColor: Color,
     onSurface: Color,
     surfaceColor: Color,
@@ -528,7 +536,25 @@ private fun DrawScope.drawConduitCad3D(
         ) to pr.depth
     }
 
-    // Helper: draw a crisp CAD dimension line with extension ticks and centered text
+    // Helper: draw legible pill-backed CAD text so labels stay crisp over grid & conduit
+    fun drawPillLabel(text: String, style: TextStyle, centerPos: Offset) {
+        val layout = measurer.measure(text, style)
+        val padX = 4.dp.toPx()
+        val padY = 1.5.dp.toPx()
+        val w = layout.size.width + padX * 2f
+        val h = layout.size.height + padY * 2f
+        val left = (centerPos.x - w / 2f).coerceIn(4f, size.width - w - 4f)
+        val top = (centerPos.y - h / 2f).coerceIn(4f, size.height - h - 4f)
+        drawRoundRect(
+            color = surfaceColor.copy(alpha = 0.80f),
+            topLeft = Offset(left, top),
+            size = Size(w, h),
+            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+        )
+        drawText(layout, topLeft = Offset(left + padX, top + padY))
+    }
+
+    // Helper: draw a crisp CAD dimension line with extension ticks and pill-backed centered text
     val dimStyle = TextStyle(
         fontSize = if (fullDetail) 11.sp else 9.5.sp,
         fontWeight = FontWeight.SemiBold,
@@ -548,11 +574,8 @@ private fun DrawScope.drawConduitCad3D(
         drawLine(color.copy(alpha = 0.85f), Offset(a.x - nx * tickPx, a.y - ny * tickPx), Offset(a.x + nx * tickPx, a.y + ny * tickPx), strokeWidth = stroke)
         drawLine(color.copy(alpha = 0.85f), Offset(b.x - nx * tickPx, b.y - ny * tickPx), Offset(b.x + nx * tickPx, b.y + ny * tickPx), strokeWidth = stroke)
 
-        val layout = measurer.measure(label, dimStyle.copy(color = color))
-        val mid = Offset((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f)
-        val tx = (mid.x - layout.size.width / 2f).coerceIn(4f, size.width - layout.size.width - 4f)
-        val ty = (mid.y - layout.size.height - 3.dp.toPx()).coerceIn(4f, size.height - layout.size.height - 4f)
-        drawText(layout, topLeft = Offset(tx, ty))
+        val mid = Offset((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f - 10.dp.toPx())
+        drawPillLabel(label, dimStyle.copy(color = color), mid)
     }
 
     // 1. Floor reference grid (6" or 12" squares)
@@ -688,16 +711,9 @@ private fun DrawScope.drawConduitCad3D(
             drawLine(markColor, Offset(centerOff.x - ch, centerOff.y), Offset(centerOff.x + ch, centerOff.y), strokeWidth = 1.3.dp.toPx())
             drawLine(markColor, Offset(centerOff.x, centerOff.y - ch), Offset(centerOff.x, centerOff.y + ch), strokeWidth = 1.3.dp.toPx())
 
-            // Radius dimension text
-            val rLayout = measurer.measure("R ${bend.radiusIn.fmt()}\"", dimStyle.copy(color = markColor))
+            // Radius dimension text (pill-backed for crisp legibility)
             val rMid = Offset((centerOff.x + midOff.x) * 0.5f, (centerOff.y + midOff.y) * 0.5f)
-            drawText(
-                rLayout,
-                topLeft = Offset(
-                    (rMid.x - rLayout.size.width / 2f).coerceIn(4f, size.width - rLayout.size.width - 4f),
-                    (rMid.y - rLayout.size.height / 2f).coerceIn(4f, size.height - rLayout.size.height - 4f),
-                ),
-            )
+            drawPillLabel("R ${formatLengthIn(bend.radiusIn)}", dimStyle.copy(color = markColor), rMid)
         }
 
         // Consecutive bend mark-to-mark / center-to-center spacing (e.g. offset travel)
@@ -708,7 +724,7 @@ private fun DrawScope.drawConduitCad3D(
                 val dist = (b2.centerPoint - b1.centerPoint).length()
                 if (dist > 1.0) {
                     val lift = Vec3(0.0, 0.0, 2.2)
-                    drawDimLine(b1.centerPoint + lift, b2.centerPoint + lift, "${dist.fmt()}\"", color = dimColor)
+                    drawDimLine(b1.centerPoint + lift, b2.centerPoint + lift, formatLengthIn(dist), color = dimColor)
                 }
             }
         }
@@ -723,7 +739,7 @@ private fun DrawScope.drawConduitCad3D(
             val dimY = fMinY - 2.2
             val p1 = Vec3(fMinX, dimY, floorZ)
             val p2 = Vec3(fMaxX, dimY, floorZ)
-            drawDimLine(p1, p2, "Run ${dxSpan.fmt()}\"", color = dimColor)
+            drawDimLine(p1, p2, "Run ${formatLengthIn(dxSpan)}", color = dimColor)
         }
         if (dzSpan > 0.25) {
             val dimX = fMaxX + 2.0
@@ -733,11 +749,11 @@ private fun DrawScope.drawConduitCad3D(
             val (topPipe, _) = toOffset(Vec3(fMaxX, fMaxY, fMaxZ))
             val (topDim, _) = toOffset(pTop)
             drawLine(dimColor.copy(alpha = 0.4f), topPipe, topDim, strokeWidth = 1.dp.toPx(), pathEffect = extDash)
-            drawDimLine(pBot, pTop, "↑ ${dzSpan.fmt()}\"", color = dimColor)
+            drawDimLine(pBot, pTop, "↑ ${formatLengthIn(dzSpan)}", color = dimColor)
         }
         if (fullDetail && dySpan > 0.25) {
             val dimX = fMinX - 2.0
-            drawDimLine(Vec3(dimX, fMinY, floorZ), Vec3(dimX, fMaxY, floorZ), "↔ ${dySpan.fmt()}\"", color = dimColor)
+            drawDimLine(Vec3(dimX, fMinY, floorZ), Vec3(dimX, fMaxY, floorZ), "↔ ${formatLengthIn(dySpan)}", color = dimColor)
         }
     }
 
@@ -751,18 +767,12 @@ private fun DrawScope.drawConduitCad3D(
 
             if (fullDetail || path.bends.size <= 3) {
                 val tag = if (fullDetail) {
-                    "${bendArc.markLabel.ifBlank { "B${idx + 1}" }} ${bendArc.angleDeg.fmt()}° @ ${bendArc.positionOnStickIn.fmt()}\""
+                    "${bendArc.markLabel.ifBlank { "B${idx + 1}" }} ${bendArc.angleDeg.fmt()}° @ ${formatLengthIn(bendArc.positionOnStickIn)}"
                 } else {
                     "${bendArc.angleDeg.fmt()}°"
                 }
-                val layout = measurer.measure(tag, labelStyle.copy(color = markColor))
-                val tx = (pt.x - layout.size.width / 2f).coerceIn(6f, size.width - layout.size.width - 6f)
-                val ty = if (idx % 2 == 0) {
-                    (pt.y - bandR - layout.size.height - 6.dp.toPx()).coerceIn(4f, size.height - layout.size.height - 4f)
-                } else {
-                    (pt.y + bandR + 6.dp.toPx()).coerceIn(4f, size.height - layout.size.height - 4f)
-                }
-                drawText(layout, topLeft = Offset(tx, ty))
+                val yOffset = if (idx % 2 == 0) -(bandR + 14.dp.toPx()) else (bandR + 14.dp.toPx())
+                drawPillLabel(tag, labelStyle.copy(color = markColor), Offset(pt.x, pt.y + yOffset))
             }
         }
     }
@@ -780,26 +790,12 @@ private fun DrawScope.drawConduitCad3D(
 
     drawCircle(primaryColor, radius = capR + 1.2.dp.toPx(), center = endAOff)
     drawCircle(surfaceColor, radius = capR * 0.55f, center = endAOff)
-    val aLayout = measurer.measure("A (0\")", labelStyle.copy(color = primaryColor))
-    drawText(
-        aLayout,
-        topLeft = Offset(
-            (endAOff.x - aLayout.size.width / 2f).coerceIn(4f, size.width - aLayout.size.width - 4f),
-            (endAOff.y + capR + 4.dp.toPx()).coerceIn(2f, size.height - aLayout.size.height - 2f),
-        ),
-    )
+    drawPillLabel("A (0\")", labelStyle.copy(color = primaryColor), Offset(endAOff.x, endAOff.y + capR + 12.dp.toPx()))
 
     drawCircle(edgeColor, radius = capR + 1.dp.toPx(), center = endBOff)
     drawCircle(surfaceColor, radius = capR * 0.55f, center = endBOff)
-    val bTag = if (focusBends && plan.hasResults) "Cut ${plan.cutLengthDouble.fmt()}\"" else "B"
-    val bLayout = measurer.measure(bTag, labelStyle)
-    drawText(
-        bLayout,
-        topLeft = Offset(
-            (endBOff.x - bLayout.size.width / 2f).coerceIn(4f, size.width - bLayout.size.width - 4f),
-            (endBOff.y - capR - bLayout.size.height - 6.dp.toPx()).coerceIn(2f, size.height - bLayout.size.height - 2f),
-        ),
-    )
+    val bTag = if (focusBends && plan.hasResults) "Cut ${formatLengthIn(plan.cutLengthDouble)}" else "B"
+    drawPillLabel(bTag, labelStyle, Offset(endBOff.x, endBOff.y - capR - 12.dp.toPx()))
 
     // 7. Compact 3D orientation triad in bottom-left
     val triadOrigin = Offset(22.dp.toPx(), size.height - 18.dp.toPx())
