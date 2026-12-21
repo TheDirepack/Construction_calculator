@@ -576,6 +576,8 @@ internal fun PlanCanvas(
     showViewportHud: Boolean = true,
     /** Single tap on blank canvas in Pan/Navigate mode (toggles full screen). */
     onBlankPanTap: (() -> Unit)? = null,
+    /** Long-press on blank canvas in Select mode (opens quick Paste / markup context menu). */
+    onLongPressBlank: ((PlanPoint) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -662,6 +664,7 @@ internal fun PlanCanvas(
     val currentSearchHits by rememberUpdatedState(searchHits)
     val currentActiveSearchHitIndex by rememberUpdatedState(activeSearchHitIndex)
     val currentOnBlankPanTap by rememberLatest(onBlankPanTap)
+    val currentOnLongPressBlank by rememberLatest(onLongPressBlank)
 
     val density = LocalDensity.current
     val snapRadiusPx = with(density) { 24.dp.toPx() }
@@ -1136,6 +1139,19 @@ internal fun PlanCanvas(
                                 var multi = false
                                 var suppressedByStylus = false
                                 var onPage = page.hit(first)
+                                var longPressFired = false
+                                val longPressJob = if (
+                                    mode == DrawingMode.Adjust && currentEditable &&
+                                    grabbedMark == null && grabbed == null && !boxSelecting &&
+                                    currentOnLongPressBlank != null && page.hit(rawFirst)
+                                ) {
+                                    scope.launch {
+                                        delay(viewConfiguration.longPressTimeoutMillis)
+                                        longPressFired = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        currentOnLongPressBlank?.invoke(rawFirst)
+                                    }
+                                } else null
 
                                 val velocityTracker = VelocityTracker()
                                 if (pans) velocityTracker.addPointerInputChange(down)
@@ -1158,6 +1174,7 @@ internal fun PlanCanvas(
                                             it.pressed && (it.type == PointerType.Stylus || it.type == PointerType.Eraser)
                                         }
                                         if (stylusPressedNow) {
+                                            longPressJob?.cancel()
                                             lastStylusActivityMs = event.changes.maxOf { it.uptimeMillis }
                                             if (downType == PointerType.Touch && !pans && !multi &&
                                                 (!moved || event.changes.first().uptimeMillis - down.uptimeMillis <= PALM_INTERRUPT_WINDOW_MS)
@@ -1183,6 +1200,7 @@ internal fun PlanCanvas(
 
                                         if (downType == PointerType.Touch && pressedTouches.size > 1) {
                                             if (!multi) {
+                                                longPressJob?.cancel()
                                                 multi = true
                                                 multiStartMs = down.uptimeMillis
                                                 peakTouchCount = pressedTouches.size
@@ -1245,6 +1263,7 @@ internal fun PlanCanvas(
                                             if (change != null) {
                                                 val delta = change.position - lastPosition
                                                 moved = moved || (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                                                if (moved) longPressJob?.cancel()
                                                 if (pans) {
                                                     velocityTracker.addPointerInputChange(change)
                                                     if (moved) viewport.move(page, lastPosition, delta)
@@ -1335,7 +1354,10 @@ internal fun PlanCanvas(
                                         }
                                     } while (event.changes.any { it.pressed })
 
-                                    if (!suppressedByStylus && multi) {
+                                    longPressJob?.cancel()
+                                    if (longPressFired) {
+                                        // Handled by long-press context menu; skip normal tap/place.
+                                    } else if (!suppressedByStylus && multi) {
                                         val tapAction = evaluateMultiFingerTap(
                                             enabled = currentTwoFingerUndo,
                                             peakTouchCount = peakTouchCount,
@@ -1446,6 +1468,7 @@ internal fun PlanCanvas(
                                         }
                                     }
                                 } finally {
+                                    longPressJob?.cancel()
                                     preview = emptyList()
                                     eraserPreview = emptyList()
                                     eraserHead = null

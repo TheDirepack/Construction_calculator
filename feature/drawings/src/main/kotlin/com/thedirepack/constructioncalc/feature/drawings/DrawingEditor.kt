@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import com.thedirepack.constructioncalc.core.ui.R as CoreR
 import com.thedirepack.constructioncalc.core.data.BluebeamPdfReader
+import com.thedirepack.constructioncalc.core.data.PdfPageOrganizer
 import com.thedirepack.constructioncalc.core.data.PlanSymbols
 import com.thedirepack.constructioncalc.core.data.applyImportedPdfData
 import com.thedirepack.constructioncalc.core.data.renderBasePdfForEditor
@@ -247,6 +248,8 @@ internal fun DrawingEditor(
     }
     var symbolRotation by rememberSaveable(drawing.id) { mutableStateOf(0.0) }
     var reclassifying by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
+    var longPressPoint by remember { mutableStateOf<PlanPoint?>(null) }
+    var organizePagesOpen by rememberSaveable(drawing.id) { mutableStateOf(false) }
     var incorrectMarkId by rememberSaveable(drawing.id) { mutableStateOf<String?>(null) }
     val feedbackStore = remember(context) { DetectionFeedbackStore(context.applicationContext) }
     var detectionCorrections by remember(context) { mutableStateOf<List<DetectionCorrection>>(emptyList()) }
@@ -816,6 +819,64 @@ internal fun DrawingEditor(
         selectedMarkId = pasted.id
     }
 
+    /** Pastes [copiedMark] centered directly on [target] (used by long-press blank canvas menu). */
+    fun pasteCopiedMarkAt(target: PlanPoint) {
+        val copied = copiedMark ?: return
+        val cx = copied.points.map { it.x }.average()
+        val cy = copied.points.map { it.y }.average()
+        val pasted = copied.copy(id = newId(), page = page).move(target.x - cx, target.y - cy)
+        addMark(pasted)
+        if (mode != DrawingMode.Adjust) session = session.withMode(DrawingMode.Adjust)
+        selectedMarkId = pasted.id
+    }
+
+    /** Batch-highlights every active in-sheet search hit in one undoable edit. */
+    fun highlightAllSearchHits() {
+        val hits = sheetSearchHits
+        if (!editable || hits.isEmpty()) return
+        val newMarks = hits.map { hit ->
+            val midY = (hit.top + hit.bottom) / 2.0
+            val strokeWidth = (hit.bottom - hit.top).coerceIn(6.0, 48.0)
+            PlanMark(
+                page = page,
+                kind = PlanMarkKind.HIGHLIGHT,
+                points = listOf(PlanPoint(hit.left, midY), PlanPoint(hit.right, midY)),
+                text = sheetSearchQuery.trim().take(120),
+                color = 0xFFFFEB3BL,
+                opacity = 0.45f,
+                width = strokeWidth,
+            )
+        }
+        editDrawing { it.copy(marks = it.marks + newMarks) }
+        host.showMessage("Highlighted ${newMarks.size} match${if (newMarks.size == 1) "" else "es"}.")
+    }
+
+    /** Drops a count symbol pin on every active in-sheet search hit in one undoable edit. */
+    fun countAllSearchHits() {
+        val hits = sheetSearchHits
+        if (!editable || hits.isEmpty()) return
+        val deviceId = symbol?.deviceId ?: "receptacle_duplex"
+        val label = sheetSearchQuery.trim().take(120)
+        val newMarks = hits.map { hit ->
+            val cx = (hit.left + hit.right) / 2.0
+            val cy = (hit.top + hit.bottom) / 2.0
+            PlanMark(
+                page = page,
+                kind = PlanMarkKind.SYMBOL,
+                points = listOf(PlanPoint(cx, cy)),
+                text = label,
+                symbol = PlanSymbolPlacement(
+                    deviceId = deviceId,
+                    size = symbolSize,
+                    rotationDegrees = 0.0,
+                    source = PlanSymbolSource.MANUAL,
+                ),
+            )
+        }
+        editDrawing { it.copy(marks = it.marks + newMarks) }
+        host.showMessage("Counted ${newMarks.size} match${if (newMarks.size == 1) "" else "es"} for “$label”.")
+    }
+
     /** Shares generated CSV text through the system share sheet (the same path as PDF exports). */
     fun shareCsv(fileName: String, subject: String, csv: String) {
         val intent = try {
@@ -1088,6 +1149,71 @@ internal fun DrawingEditor(
 
     var pendingPdf by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingPdfMessage by rememberSaveable { mutableStateOf("Annotated PDF saved.") }
+    val appendPdfLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || busy) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                val originalSha = drawing.sha256
+                val sourceFile = files.file(originalSha)
+                val newSha = PdfWork.render {
+                    val tempAddendum = File.createTempFile("cc-addendum-", ".pdf", context.cacheDir)
+                    try {
+                        val stream = context.contentResolver.openInputStream(uri)
+                            ?: throw java.io.IOException("Couldn't open the selected PDF.")
+                        stream.use { input ->
+                            tempAddendum.outputStream().use { out -> input.copyTo(out) }
+                        }
+                        PdfPageOrganizer.appendPdf(context.applicationContext, sourceFile, tempAddendum)
+                    } finally {
+                        runCatching { tempAddendum.delete() }
+                    }
+                }
+                if (newSha != originalSha) {
+                    SheetNavigationStore(views, "${drawing.id}/$originalSha").copyTo("${drawing.id}/$newSha")
+                    onChange { cur -> if (cur.sha256 == originalSha) cur.copy(sha256 = newSha) else cur }
+                }
+                host.showMessage("Appended PDF pages.")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to append that PDF.")
+            } catch (error: Exception) {
+                host.showMessage(error.message ?: "Could not append the selected PDF.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun runPageOrganize(label: String, targetPageAfter: Int, work: () -> Pair<String, PlanDrawing>) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val originalSha = drawing.sha256
+                val (newSha, updated) = PdfWork.render(work)
+                if (newSha != originalSha) {
+                    SheetNavigationStore(views, "${drawing.id}/$originalSha").copyTo("${drawing.id}/$newSha")
+                }
+                onChange { cur -> if (cur.sha256 == originalSha) updated else cur }
+                clearSelection()
+                session = session.goToPage(targetPageAfter.coerceAtLeast(0))
+                host.showMessage(label)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OutOfMemoryError) {
+                trimDrawingsMemory(aggressive = true)
+                host.showMessage("Not enough memory to organize pages.")
+            } catch (error: Exception) {
+                host.showMessage(error.message ?: "Could not update PDF pages.")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     val pdf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         val file = pendingPdf?.let { File(context.cacheDir, it) }
         pendingPdf = null
@@ -1519,6 +1645,7 @@ internal fun DrawingEditor(
                     if (mode != DrawingMode.Adjust) switchMode(DrawingMode.Adjust)
                     multiSelectMode = !multiSelectMode
                 }) else null,
+                onOrganizePages = if (editable && pageCount != null && pageCount > 0) ({ organizePagesOpen = true }) else null,
                 onExportSheet = { sheetExportOpen = true },
                 onExportPdf = { prepareBluebeamExport() },
                 onExportJson = { json.launch("$baseName.drawing.json") },
@@ -1682,7 +1809,144 @@ internal fun DrawingEditor(
                 onDismiss = { comparison = null },
             )
         }
-        if (sheetExportOpen) {
+            val quickPoint = longPressPoint
+            if (quickPoint != null && editable) {
+                AlertDialog(
+                    onDismissRequest = { longPressPoint = null },
+                    title = { Text("Quick actions") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (copiedMark != null) {
+                                TextButton(onClick = {
+                                    longPressPoint = null
+                                    pasteCopiedMarkAt(quickPoint)
+                                }) {
+                                    Text("Paste copied markup here")
+                                }
+                            }
+                            TextButton(onClick = {
+                                longPressPoint = null
+                                val raw = PlanMark(page = page, kind = PlanMarkKind.TEXT, points = listOf(quickPoint))
+                                val created = styleStore.read(DrawingMode.Text).applyTo(raw)
+                                addMark(created)
+                                selectedMarkId = created.id
+                                editText = true
+                            }) {
+                                Text("Add text note here")
+                            }
+                            TextButton(onClick = {
+                                longPressPoint = null
+                                val deviceId = symbol?.deviceId ?: "receptacle_duplex"
+                                val created = PlanMark(
+                                    page = page,
+                                    kind = PlanMarkKind.SYMBOL,
+                                    points = listOf(quickPoint),
+                                    symbol = PlanSymbolPlacement(
+                                        deviceId = deviceId,
+                                        size = symbolSize,
+                                        rotationDegrees = 0.0,
+                                        source = PlanSymbolSource.MANUAL,
+                                    ),
+                                )
+                                addMark(created)
+                                selectedMarkId = created.id
+                            }) {
+                                Text("Drop count pin here")
+                            }
+                            TextButton(onClick = {
+                                longPressPoint = null
+                                switchMode(DrawingMode.Measure)
+                            }) {
+                                Text("Switch to Measure")
+                            }
+                            TextButton(onClick = {
+                                longPressPoint = null
+                                switchMode(DrawingMode.Callout)
+                            }) {
+                                Text("Switch to Callout")
+                            }
+                            TextButton(onClick = {
+                                longPressPoint = null
+                                switchMode(DrawingMode.Cloud)
+                            }) {
+                                Text("Switch to Cloud")
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { longPressPoint = null }) { Text("Close") }
+                    },
+                )
+            }
+            if (organizePagesOpen && editable && pageCount != null && pageCount > 0) {
+                AlertDialog(
+                    onDismissRequest = { organizePagesOpen = false },
+                    title = { Text("Organize page ${page + 1} of $pageCount") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            TextButton(onClick = {
+                                organizePagesOpen = false
+                                val snap = drawing
+                                val src = files.file(snap.sha256)
+                                runPageOrganize("Rotated page ${page + 1} permanently (90° CW).", page) {
+                                    val newSha = PdfPageOrganizer.rotatePage(context.applicationContext, src, page, 90)
+                                    newSha to snap.copy(sha256 = newSha)
+                                }
+                            }) {
+                                Text("Rotate page 90° CW permanently")
+                            }
+                            if (page > 0) {
+                                TextButton(onClick = {
+                                    organizePagesOpen = false
+                                    val snap = drawing
+                                    val src = files.file(snap.sha256)
+                                    runPageOrganize("Moved page ${page + 1} to page $page.", page - 1) {
+                                        PdfPageOrganizer.movePage(context.applicationContext, src, snap, page, page - 1)
+                                    }
+                                }) {
+                                    Text("Move page earlier (to ${page})")
+                                }
+                            }
+                            if (page < pageCount - 1) {
+                                TextButton(onClick = {
+                                    organizePagesOpen = false
+                                    val snap = drawing
+                                    val src = files.file(snap.sha256)
+                                    runPageOrganize("Moved page ${page + 1} to page ${page + 2}.", page + 1) {
+                                        PdfPageOrganizer.movePage(context.applicationContext, src, snap, page, page + 1)
+                                    }
+                                }) {
+                                    Text("Move page later (to ${page + 2})")
+                                }
+                            }
+                            TextButton(onClick = {
+                                organizePagesOpen = false
+                                appendPdfLauncher.launch(arrayOf("application/pdf"))
+                            }) {
+                                Text("Append addendum PDF…")
+                            }
+                            if (pageCount > 1) {
+                                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                                TextButton(onClick = {
+                                    organizePagesOpen = false
+                                    val snap = drawing
+                                    val src = files.file(snap.sha256)
+                                    val nextPage = (page).coerceAtMost(pageCount - 2)
+                                    runPageOrganize("Deleted page ${page + 1}.", nextPage) {
+                                        PdfPageOrganizer.deletePage(context.applicationContext, src, snap, page)
+                                    }
+                                }) {
+                                    Text("Delete page ${page + 1}", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { organizePagesOpen = false }) { Text("Close") }
+                    },
+                )
+            }
+            if (sheetExportOpen) {
             val crop = remember { cropProvider?.invoke() }
             val sheetPdfFileName = remember(source) {
                 SheetExportRequest(source, null).fileName
@@ -1992,6 +2256,7 @@ internal fun DrawingEditor(
                         activeSearchHitIndex = if (sheetSearchOpen) sheetSearchIndex else -1,
                         showViewportHud = !fullScreen && !sheetSearchOpen,
                         onBlankPanTap = { fullScreen = !fullScreen },
+                        onLongPressBlank = if (editable) ({ longPressPoint = it }) else null,
                         modifier = Modifier.fillMaxSize(),
                     )
                     if (sheetSearchOpen) {
@@ -2015,6 +2280,8 @@ internal fun DrawingEditor(
                                     sheetSearchIndex = (sheetSearchIndex + 1) % sheetSearchHits.size
                                 }
                             },
+                            onHighlightAll = if (editable && sheetSearchHits.isNotEmpty()) ::highlightAllSearchHits else null,
+                            onCountAll = if (editable && sheetSearchHits.isNotEmpty()) ::countAllSearchHits else null,
                             onClose = { sheetSearchOpen = false },
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
@@ -2970,6 +3237,8 @@ private fun SheetSearchBar(
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onClose: () -> Unit,
+    onHighlightAll: (() -> Unit)? = null,
+    onCountAll: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -2978,7 +3247,8 @@ private fun SheetSearchBar(
         shape = MaterialTheme.shapes.medium,
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(bottom = if (status != null) 6.dp else 0.dp)) {
+        val hasBatchActions = onHighlightAll != null || onCountAll != null
+        Column(Modifier.padding(bottom = if (status != null || hasBatchActions) 6.dp else 0.dp)) {
             Row(
                 Modifier.padding(start = 10.dp, end = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -3054,6 +3324,30 @@ private fun SheetSearchBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(start = 12.dp, end = 12.dp),
                 )
+            }
+            if (hasBatchActions) {
+                Row(
+                    Modifier.padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onHighlightAll != null) {
+                        TextButton(
+                            onClick = onHighlightAll,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("Highlight all ($total)", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    if (onCountAll != null) {
+                        TextButton(
+                            onClick = onCountAll,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("Count all ($total)", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
             }
         }
     }

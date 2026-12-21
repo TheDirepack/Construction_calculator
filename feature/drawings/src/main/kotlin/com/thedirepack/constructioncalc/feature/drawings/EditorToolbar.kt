@@ -902,6 +902,7 @@ internal fun EditorOptions(
     onToggleFullScreen: (() -> Unit)? = null,
     multiSelectMode: Boolean = false,
     onToggleMultiSelect: (() -> Unit)? = null,
+    onOrganizePages: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -961,6 +962,9 @@ internal fun EditorOptions(
                 action = onToggleHighlights,
             )
             MenuItem("Rotate view", close, R.drawable.ic_plan_rotate, action = onRotate)
+            if (onOrganizePages != null) {
+                MenuItem("Organize pages…", close, R.drawable.ic_plan_layers, action = onOrganizePages)
+            }
             if (onRecognize != null) MenuItem("Recognize symbols…", close, R.drawable.ic_plan_tool_symbol, action = onRecognize)
             if (onReview != null && pendingSymbols > 0) {
                 MenuItem("Review recognized symbols ($pendingSymbols)", close, R.drawable.ic_plan_tool_symbol, action = onReview)
