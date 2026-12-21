@@ -1,10 +1,14 @@
 package com.thedirepack.constructioncalc.feature.conversions
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,15 +72,25 @@ fun ConversionsScreen(host: ToolHost) {
             Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            ChoiceField(
-                label = "Convert",
-                options = ConversionCategory.entries,
-                selected = inputs.category,
-                onSelect = { c ->
-                    vm.update { it.copy(category = c, fromUnit = UnitTable.defaultUnitId(c, settings.unitSystem)) }
-                },
-                optionLabel = { it.label },
-            )
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ConversionCategory.entries.forEach { category ->
+                    FilterChip(
+                        selected = category == inputs.category,
+                        onClick = {
+                            vm.update {
+                                it.copy(
+                                    category = category,
+                                    fromUnit = UnitTable.defaultUnitId(category, settings.unitSystem),
+                                )
+                            }
+                        },
+                        label = { Text(category.label) },
+                    )
+                }
+            }
             TextButton(onClick = { host.openTool(ToolIds.FORMULAS, target = ToolTarget.OfTopic("power-three-phase")) }) {
                 Text("Amps ↔ kW ↔ kVA: open Electrical Formulas")
             }

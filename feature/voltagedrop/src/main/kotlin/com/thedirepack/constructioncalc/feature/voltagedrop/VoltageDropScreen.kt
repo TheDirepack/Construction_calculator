@@ -10,6 +10,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -23,7 +24,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.data.AppSettings
 import com.thedirepack.constructioncalc.core.electrical.AcPhases
@@ -102,6 +105,8 @@ fun VoltageDropScreen(host: ToolHost) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             PrimaryInputsCard(inputs = inputs, onUpdate = vm::update)
+
+            ActiveAssumptionsStrip(inputs = inputs, onUpdate = vm::update)
 
             ResultCard(results, notices = output.notices)
 
@@ -204,6 +209,67 @@ private fun PrimaryInputsCard(
                 onSelect = { s -> onUpdate { it.copy(manualSize = s?.label, size = s?.label ?: it.size) } },
                 optionLabel = { it?.label ?: "Auto-size (minimum compliant)" },
             )
+            if (inputs.manualSize != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { onUpdate { it.copy(manualSize = null) } }) {
+                        Text("Reset to auto-size")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveAssumptionsStrip(
+    inputs: VoltageDropInputs,
+    onUpdate: ((VoltageDropInputs) -> VoltageDropInputs) -> Unit,
+) {
+    val branchTarget = Code.book.values.voltageDropBranchPercent
+    val totalTarget = Code.book.values.voltageDropTotalPercent
+    val currentTarget = Decimals.parse(inputs.targetPercent)
+    val isBranch = currentTarget != null && abs(currentTarget - branchTarget) < 1e-6
+    val isTotal = currentTarget != null && abs(currentTarget - totalTarget) < 1e-6
+    val summary = buildList {
+        add(inputs.conductorMaterial.shortLabel)
+        add(if (inputs.system == AcPhases.SINGLE) "1φ" else "3φ")
+        if (inputs.method == Method.AC_TABLE_9) {
+            add(inputs.conduit.label)
+            add("PF ${inputs.powerFactor.ifBlank { codeNumber(Code.book.values.acImpedanceTablePowerFactor) }}")
+        } else {
+            add("DC Ch.9 T8")
+        }
+        if (inputs.checkAmpacity) add("Ampacity ${inputs.termination.label}")
+    }.joinToString(" · ")
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            FilterChip(
+                selected = isBranch,
+                onClick = { onUpdate { it.copy(targetPercent = codeNumber(branchTarget)) } },
+                label = { Text("${codeNumber(branchTarget)}%") },
+            )
+            FilterChip(
+                selected = isTotal,
+                onClick = { onUpdate { it.copy(targetPercent = codeNumber(totalTarget)) } },
+                label = { Text("${codeNumber(totalTarget)}%") },
+            )
         }
     }
 }
@@ -238,21 +304,6 @@ private fun AdvancedOptionsSection(
             summary = advancedSummary(inputs),
             initiallyExpanded = autoExpanded || inputs.checkAmpacity,
         ) {
-            ChoiceField<ConductorSize?>(
-                label = "Manual wire size",
-                options = listOf<ConductorSize?>(null) + supportedSizes,
-                selected = inputs.manualConductorSize,
-                onSelect = { s -> onUpdate { it.copy(manualSize = s?.label, size = s?.label ?: it.size) } },
-                optionLabel = { it?.label ?: "Auto-size (minimum compliant)" },
-            )
-            if (inputs.manualSize != null) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = { onUpdate { it.copy(manualSize = null) } }) {
-                        Text("Auto-size")
-                    }
-                }
-            }
-
             ChoiceField(
                 label = "Parallel sets per phase",
                 options = (1..VoltageDrop.MAX_SETS).toList(),

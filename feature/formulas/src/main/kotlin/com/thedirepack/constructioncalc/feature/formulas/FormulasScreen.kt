@@ -63,13 +63,15 @@ import com.thedirepack.constructioncalc.core.model.ToolInputs
 import com.thedirepack.constructioncalc.core.model.ToolTarget
 import com.thedirepack.constructioncalc.core.model.ValueKind
 import com.thedirepack.constructioncalc.core.ui.R
+import com.thedirepack.constructioncalc.core.ui.components.AdvancedSection
 import com.thedirepack.constructioncalc.core.ui.components.ChoiceField
 import com.thedirepack.constructioncalc.core.ui.components.FormSection
 import com.thedirepack.constructioncalc.core.ui.components.NumberField
 import com.thedirepack.constructioncalc.core.ui.components.ResultCard
 import com.thedirepack.constructioncalc.core.ui.components.SegmentedChoice
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideControl
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideMode
 import com.thedirepack.constructioncalc.core.ui.components.ToolScaffold
-import com.thedirepack.constructioncalc.core.ui.components.UnitField
 import com.thedirepack.constructioncalc.core.ui.conductorSizeLabel
 import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
 import com.thedirepack.constructioncalc.core.ui.tool.ItemDraft
@@ -81,6 +83,15 @@ import com.thedirepack.constructioncalc.core.ui.tool.toolViewModel
 
 /** Reference topic id for a formula's entry on the formula sheet. */
 fun formulaTopic(formulaId: String) = "formula:$formulaId"
+
+private val QUICK_FORMULA_CHIPS = listOf(
+    "ohms-law" to "Ohm's Law",
+    "power-single-phase" to "1φ Power",
+    "power-three-phase" to "3φ Power",
+    "motor-current-three-phase" to "3φ Motor",
+    "motor-current-single-phase" to "1φ Motor",
+    "transformer-three-phase" to "3φ Xfmr",
+)
 
 @Composable
 fun FormulasScreen(host: ToolHost) {
@@ -163,21 +174,23 @@ fun FormulasScreen(host: ToolHost) {
                 optionLabel = { it.label },
             )
 
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = !codeOverride.isInherited,
-                    onClick = { showCodeDialog = true },
-                    label = { Text(chipLabel) },
-                )
-                Text(
-                    if (codeOverride.isInherited) "App code setting · Tap to override" else "Per-tool override · Tap to change",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            if (isWireLength || !codeOverride.isInherited) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = !codeOverride.isInherited,
+                        onClick = { showCodeDialog = true },
+                        label = { Text(chipLabel) },
+                    )
+                    Text(
+                        if (codeOverride.isInherited) "App code setting · Tap to override" else "Per-tool override · Tap to change",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             if (isWireLength) {
@@ -281,20 +294,28 @@ fun FormulasScreen(host: ToolHost) {
                                 }
                             }
                         }
-                    } else if (favoriteFormulas.isNotEmpty()) {
+                    } else {
+                        val quickItems = remember(favoriteFormulas) {
+                            val favIds = favoriteFormulas.map { it.id }.toSet()
+                            val defaults = QUICK_FORMULA_CHIPS.mapNotNull { (id, shortLabel) ->
+                                if (id in favIds) null else FormulaCatalog.find(id)?.let { it to shortLabel }
+                            }
+                            favoriteFormulas.map { it to it.title } + defaults
+                        }
                         Row(
                             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            favoriteFormulas.forEach { fav ->
+                            quickItems.forEach { (item, chipText) ->
+                                val isFav = item.id in favoriteIds
                                 FilterChip(
-                                    selected = fav.id == formula.id,
-                                    onClick = { vm.update { it.withFormula(fav) } },
-                                    leadingIcon = {
+                                    selected = item.id == formula.id,
+                                    onClick = { vm.update { it.withFormula(item) } },
+                                    leadingIcon = if (!isFav) null else ({
                                         Icon(painterResource(R.drawable.ic_star), contentDescription = null)
-                                    },
-                                    label = { Text(fav.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    }),
+                                    label = { Text(chipText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 )
                             }
                         }
@@ -366,6 +387,7 @@ fun FormulasScreen(host: ToolHost) {
                         TextButton(onClick = { host.openTool(toolId) }) { Text("Open ${tools.titleOf(toolId)}") }
                     }
                     TextButton(onClick = { host.openReference(formulaTopic(formula.id)) }) { Text("Formula sheet") }
+                    TextButton(onClick = { showCodeDialog = true }) { Text(chipLabel) }
                 }
 
                 ResultCard(
@@ -469,6 +491,19 @@ private fun ResistanceLengthContent(
             onSelect = { s -> vm.update { it.copy(wireSize = s.label) } },
             optionLabel = { settings.conductorSizeLabel(it).replace("/0", "∕0") },
         )
+    }
+
+    val tempOverridden = inputs.wireAmbientC.toDoubleOrNull()?.let { kotlin.math.abs(it - 20.0) > 0.5 } == true
+    val advSummary = buildList {
+        if (hasSolid && inputs.wireStranding != Stranding.STRANDED) add(inputs.wireStranding.label)
+        if (tempOverridden) add("Thermal override")
+    }.joinToString(" · ").ifEmpty { "Normal temp ($tableBasisTempText basis)" }
+
+    AdvancedSection(
+        title = "Stranding & temperature",
+        summary = advSummary,
+        initiallyExpanded = tempOverridden,
+    ) {
         if (hasSolid) {
             SegmentedChoice(
                 options = Stranding.entries,
@@ -478,13 +513,11 @@ private fun ResistanceLengthContent(
                 optionLabel = { it.label },
             )
         }
-        UnitField(
-            label = "Conductor temperature",
-            measure = Measure.TEMPERATURE,
-            value = inputs.wireAmbientC,
-            onValueChange = { t -> vm.update { it.copy(wireAmbientC = t) } },
-            pickKinds = setOf(ValueKind.TEMPERATURE),
-            supportingText = "Corrects from the $tableBasisTempText basis of NEC $tableCite.",
+        ThermalOverrideControl(
+            mode = ThermalOverrideMode.RESISTANCE,
+            ambientCelsius = inputs.wireAmbientC,
+            onAmbientCelsiusChange = { t -> vm.update { it.copy(wireAmbientC = t) } },
+            unitSystem = settings.unitSystem,
         )
     }
 
