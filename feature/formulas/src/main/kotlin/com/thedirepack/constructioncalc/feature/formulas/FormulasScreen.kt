@@ -89,10 +89,13 @@ private val QUICK_FORMULA_CHIPS = listOf(
     "continuous-load" to "80% Breaker",
     "power-single-phase" to "1φ Power",
     "power-three-phase" to "3φ Power",
+    "solar-array-yield" to "Solar PV",
+    "solar-battery-bank" to "Solar Battery",
+    "battery-runtime" to "UPS Runtime",
+    "solar-string-voc" to "PV Voc",
     "motor-current-three-phase" to "3φ Motor",
     "short-circuit-current" to "Fault Isc",
     "btu-watts" to "BTU ↔ kW",
-    "transformer-three-phase" to "3φ Xfmr",
 )
 
 @Composable

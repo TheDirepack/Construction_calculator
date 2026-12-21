@@ -228,6 +228,44 @@ class FormulaCatalogTest {
     }
 
     @Test
+    fun solarPvAndBatteryBankLinkedToUps() {
+        // 12 × 400 W = 4,800 W (4.8 kW); 5 PSH @ 80% derate → 19.2 kWh/day
+        val arr = solve("solar-array-yield", "N" to 12.0, "WP" to 400.0, "PSH" to 5.0, "EFF" to 80.0)
+        assertNear(4800.0, arr.values["PARR"])
+        assertNear(19.2, arr.values["EDAY"])
+
+        // NEC 690.7: 10 panels × 45 V Voc, |β|=0.30%/°C, Tmin=-10 °C → 450 × (1 + 0.003 × 35) = 497.25 V
+        val voc = solve("solar-string-voc", "NS" to 10.0, "VOC" to 45.0, "BETA" to 0.30, "TMIN" to -10.0)
+        assertNear(497.25, voc.values["VMAX"])
+        assertNear(10.0, solve("solar-string-voc", "VMAX" to 497.25, "VOC" to 45.0, "BETA" to 0.30, "TMIN" to -10.0).values["NS"])
+
+        // NEC 690.8: Isc=10 A × 2 strings → Imax=25 A, I_OCPD=31.25 A
+        val ocpd = solve("solar-ocpd-sizing", "ISC" to 10.0, "NP" to 2.0)
+        assertNear(25.0, ocpd.values["IMAX"])
+        assertNear(31.25, ocpd.values["IOCPD"])
+
+        // Solar battery bank: 10 kWh/day × 2 days = 20 kWh usable; DoD 80%, η 90% → 27.778 kWh @ 48 V → 578.70 Ah
+        // Linked to 4.8 kW solar array → 5.787 h full-sun recharge
+        val bank = solve(
+            "solar-battery-bank",
+            "EDAY" to 10.0,
+            "DAYS" to 2.0,
+            "DOD" to 80.0,
+            "EFF" to 90.0,
+            "V" to 48.0,
+            "PSOL" to 4800.0,
+        )
+        assertNear(20.0, bank.values["EUSE"])
+        assertNear(20.0 / (0.8 * 0.9), bank.values["EBANK"])
+        assertNear((20.0 / (0.8 * 0.9)) * 1000.0 / 48.0, bank.values["AH"])
+        assertNear((20.0 / (0.8 * 0.9)) * 1000.0 / 4800.0, bank.values["TCHG"])
+
+        // Feed bank Ah & V directly into UPS & battery backup runtime for a 2,000 W outage load @ 90% eff
+        val ups = solve("battery-runtime", "AH" to bank.values.getValue("AH"), "V" to 48.0, "EFF" to 90.0, "P" to 2000.0)
+        assertNear(bank.values.getValue("AH") * 48.0 * 0.9 / 2000.0, ups.values["T"])
+    }
+
+    @Test
     fun everyFormulaHasUniqueIdsAndSolvableVariables() {
         FormulaCatalog.all.forEach { f ->
             f.variables.forEach { v ->

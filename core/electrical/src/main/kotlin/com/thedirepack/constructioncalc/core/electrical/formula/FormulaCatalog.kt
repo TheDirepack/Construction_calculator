@@ -693,8 +693,8 @@ object FormulaCatalog {
     private val batteryRuntime = Formula(
         id = "battery-runtime",
         title = "UPS & battery backup runtime",
-        group = FormulaGroup.ENERGY,
-        summary = "Estimate backup runtime from battery capacity (Ah), voltage, load, and inverter efficiency.",
+        group = FormulaGroup.SOLAR_STORAGE,
+        summary = "Estimate UPS/battery runtime from capacity (Ah), bank voltage, load, and inverter efficiency.",
         variables = listOf(
             Variable("AH", "Ah", "Battery capacity", CURRENT, listOf(FormulaUnit("Ah"))),
             v("V", "V", "Battery bank voltage", hint = "e.g. 12, 24, 48 V"),
@@ -711,8 +711,148 @@ object FormulaCatalog {
                 solve("EFF") { (it["T"] * it["P"]) / (it["AH"] * it["V"]) * 100.0 }
             },
         ),
-        notes = listOf("Actual runtime is shorter at high discharge rates (Peukert effect) and should respect max depth-of-discharge."),
-        keywords = listOf("battery", "ups", "runtime", "backup", "ah", "amp hours", "inverter", "emergency"),
+        notes = listOf("Pairs with Solar battery bank sizing and Solar PV array yield. Actual runtime is shorter at high discharge rates (Peukert effect) and should respect max depth-of-discharge."),
+        keywords = listOf("battery", "ups", "runtime", "backup", "ah", "amp hours", "inverter", "emergency", "solar", "storage"),
+    )
+
+    private val solarArrayYield = Formula(
+        id = "solar-array-yield",
+        title = "Solar PV array & daily yield",
+        group = FormulaGroup.SOLAR_STORAGE,
+        summary = "Array DC wattage and daily energy yield (kWh/day) from panel count, Peak Sun Hours, and system derate.",
+        variables = listOf(
+            Variable("N", "N", "Panel count", RATIO, listOf(FormulaUnit("panels"))),
+            p("WP", "Panel rating", unit = 0),
+            p("PARR", "Array DC power", unit = 1),
+            Variable("PSH", "PSH", "Peak sun hours", TIME, listOf(FormulaUnit("h/day")), default = 4.5, hint = "Typical US: 3.5–6.0 h/day"),
+            percent("EFF", "η", "System derate / efficiency", hint = "Typically 78–85% (inverter, temp, wiring)"),
+            Variable("EDAY", "E_day", "Daily energy yield", ENERGY, listOf(FormulaUnit("kWh"), FormulaUnit("Wh", 1e-3))),
+        ),
+        relations = listOf(
+            relation("P_array = N × W_panel", "PARR", "N", "WP") {
+                solve("PARR") { it["N"] * it["WP"] }
+                solve("N") { it["PARR"] / it["WP"] }
+                solve("WP") { it["PARR"] / it["N"] }
+            },
+            relation("E_day = P_array × PSH × η", "EDAY", "PARR", "PSH", "EFF") {
+                solve("EDAY") { (it["PARR"] / 1000.0) * it["PSH"] * (it["EFF"] / 100.0) }
+                solve("PARR") { (it["EDAY"] * 1000.0) / (it["PSH"] * (it["EFF"] / 100.0)) }
+                solve("PSH") { (it["EDAY"] * 1000.0) / (it["PARR"] * (it["EFF"] / 100.0)) }
+                solve("EFF") { (it["EDAY"] * 1000.0) / (it["PARR"] * it["PSH"]) * 100.0 }
+            },
+        ),
+        notes = listOf("Feed E_day directly into Solar battery bank sizing to match array output with off-grid/UPS autonomy."),
+        keywords = listOf("solar", "pv", "panel", "array", "yield", "kwh", "peak sun hours", "psh", "watts", "off-grid"),
+    )
+
+    private val solarStringVoc = Formula(
+        id = "solar-string-voc",
+        title = "Solar string max Voc (NEC 690.7)",
+        group = FormulaGroup.SOLAR_STORAGE,
+        summary = "Cold-weather maximum open-circuit string voltage to verify inverter/MPPT input limits.",
+        variables = listOf(
+            Variable("NS", "Ns", "Panels in series", RATIO, listOf(FormulaUnit("panels"))),
+            v("VOC", "Voc", "Module Voc (at 25 °C)", hint = "From panel datasheet STC"),
+            Variable("BETA", "|β|", "Voc temp coefficient", COEFFICIENT, listOf(FormulaUnit("%/°C")), default = 0.30, hint = "Magnitude, e.g. 0.28–0.35 %/°C"),
+            Variable("TMIN", "Tmin", "Lowest ambient temp", TEMPERATURE, listOf(FormulaUnit("°C")), min = -60.0, minExclusive = false, max = 50.0, default = 0.0, hint = "Record low °C at site"),
+            v("VMAX", "Vmax", "Max cold string voltage"),
+        ),
+        relations = listOf(
+            relation("Vmax = Ns × Voc × (1 + |β|/100 × (25 − Tmin))", "VMAX", "NS", "VOC", "BETA", "TMIN") {
+                solve("VMAX") {
+                    val factor = 1.0 + (it["BETA"] / 100.0) * (25.0 - it["TMIN"])
+                    factor.takeIf { f -> f > 0 }?.let { f -> it["NS"] * it["VOC"] * f }
+                }
+                solve("NS") {
+                    val factor = 1.0 + (it["BETA"] / 100.0) * (25.0 - it["TMIN"])
+                    factor.takeIf { f -> f > 0 }?.let { f -> it["VMAX"] / (it["VOC"] * f) }
+                }
+                solve("VOC") {
+                    val factor = 1.0 + (it["BETA"] / 100.0) * (25.0 - it["TMIN"])
+                    factor.takeIf { f -> f > 0 }?.let { f -> it["VMAX"] / (it["NS"] * f) }
+                }
+                solve("TMIN") {
+                    val ratio = it["VMAX"] / (it["NS"] * it["VOC"])
+                    25.0 - (ratio - 1.0) / (it["BETA"] / 100.0)
+                }
+                solve("BETA") {
+                    val dt = 25.0 - it["TMIN"]
+                    dt.takeIf { kotlin.math.abs(it) > 1e-9 }?.let { d -> (it["VMAX"] / (it["NS"] * it["VOC"]) - 1.0) / d * 100.0 }
+                }
+            },
+        ),
+        notes = listOf("NEC 690.7(A): Vmax must not exceed the inverter or MPPT charge controller maximum PV input voltage."),
+        keywords = listOf("solar", "pv", "voc", "string", "nec 690.7", "cold", "temperature", "mppt", "inverter", "series"),
+    )
+
+    private val solarOcpdSizing = Formula(
+        id = "solar-ocpd-sizing",
+        title = "Solar PV current & OCPD (NEC 690.8)",
+        group = FormulaGroup.SOLAR_STORAGE,
+        summary = "NEC 690.8 maximum PV circuit current (125%) and conductor/OCPD sizing (156% of Isc).",
+        variables = listOf(
+            i("ISC", "Isc", "Module short-circuit current"),
+            Variable("NP", "Np", "Parallel strings", RATIO, listOf(FormulaUnit("strings")), default = 1.0),
+            i("IMAX", "Imax", "Max PV circuit current (125%)"),
+            i("IOCPD", "I_OCPD", "Min OCPD / conductor ampacity (156%)"),
+        ),
+        relations = listOf(
+            relation("Imax = Isc × Np × 1.25", "IMAX", "ISC", "NP") {
+                solve("IMAX") { it["ISC"] * it["NP"] * 1.25 }
+                solve("ISC") { it["IMAX"] / (it["NP"] * 1.25) }
+                solve("NP") { it["IMAX"] / (it["ISC"] * 1.25) }
+            },
+            relation("I_OCPD = Imax × 1.25  (1.56 × Isc × Np)", "IOCPD", "IMAX") {
+                solve("IOCPD") { it["IMAX"] * 1.25 }
+                solve("IMAX") { it["IOCPD"] / 1.25 }
+            },
+        ),
+        notes = listOf("NEC 690.8(A)(1) applies 125% for irradiance, and 690.8(B) applies another 125% for continuous duty (1.25 × 1.25 = 1.5625)."),
+        keywords = listOf("solar", "pv", "isc", "ocpd", "fuse", "breaker", "nec 690.8", "125%", "156%", "mppt", "string"),
+    )
+
+    private val solarBatteryBank = Formula(
+        id = "solar-battery-bank",
+        title = "Solar battery bank & autonomy",
+        group = FormulaGroup.SOLAR_STORAGE,
+        summary = "Size a battery bank (kWh & Ah) for days of autonomy, DoD, inverter efficiency, and solar recharge time.",
+        variables = listOf(
+            Variable("EDAY", "E_day", "Daily load energy", ENERGY, listOf(FormulaUnit("kWh"), FormulaUnit("Wh", 1e-3))),
+            Variable("DAYS", "Days", "Days of autonomy", TIME, listOf(FormulaUnit("days")), default = 2.0),
+            Variable("EUSE", "E_use", "Usable bank energy", ENERGY, listOf(FormulaUnit("kWh"), FormulaUnit("Wh", 1e-3))),
+            percent("DOD", "DoD", "Max depth of discharge", hint = "LiFePO4: 80–90%, Lead-acid: 50%"),
+            percent("EFF", "η", "Inverter efficiency", hint = "Typically 88–94%"),
+            Variable("EBANK", "E_bank", "Nominal bank energy", ENERGY, listOf(FormulaUnit("kWh"), FormulaUnit("Wh", 1e-3))),
+            v("V", "V", "Battery bank voltage", hint = "12, 24, or 48 V"),
+            Variable("AH", "Ah", "Nominal bank capacity", CURRENT, listOf(FormulaUnit("Ah"))),
+            p("PSOL", "Solar array power", unit = 1),
+            Variable("TCHG", "t_chg", "Full-sun recharge hours", TIME, listOf(FormulaUnit("h"))),
+        ),
+        relations = listOf(
+            relation("E_use = E_day × Days", "EUSE", "EDAY", "DAYS") {
+                solve("EUSE") { it["EDAY"] * it["DAYS"] }
+                solve("EDAY") { it["EUSE"] / it["DAYS"] }
+                solve("DAYS") { it["EUSE"] / it["EDAY"] }
+            },
+            relation("E_bank = E_use ÷ (DoD × η)", "EBANK", "EUSE", "DOD", "EFF") {
+                solve("EBANK") { it["EUSE"] / ((it["DOD"] / 100.0) * (it["EFF"] / 100.0)) }
+                solve("EUSE") { it["EBANK"] * (it["DOD"] / 100.0) * (it["EFF"] / 100.0) }
+                solve("DOD") { it["EUSE"] / (it["EBANK"] * (it["EFF"] / 100.0)) * 100.0 }
+                solve("EFF") { it["EUSE"] / (it["EBANK"] * (it["DOD"] / 100.0)) * 100.0 }
+            },
+            relation("Ah = E_bank × 1,000 ÷ V", "AH", "EBANK", "V") {
+                solve("AH") { it["EBANK"] * 1000.0 / it["V"] }
+                solve("EBANK") { it["AH"] * it["V"] / 1000.0 }
+                solve("V") { it["EBANK"] * 1000.0 / it["AH"] }
+            },
+            relation("t_chg = E_bank × 1,000 ÷ P_solar", "TCHG", "EBANK", "PSOL") {
+                solve("TCHG") { it["EBANK"] * 1000.0 / it["PSOL"] }
+                solve("PSOL") { it["EBANK"] * 1000.0 / it["TCHG"] }
+                solve("EBANK") { it["TCHG"] * it["PSOL"] / 1000.0 }
+            },
+        ),
+        notes = listOf("Use Ah and V directly in UPS & battery backup runtime to check peak-load outage duration."),
+        keywords = listOf("solar", "battery", "bank", "autonomy", "dod", "lifepo4", "ah", "ups", "backup", "storage", "off-grid", "recharge"),
     )
 
     private val capacitorKvarUf = Formula(
@@ -765,6 +905,10 @@ object FormulaCatalog {
         resistors,
         resistanceTemperature,
         btuWatts,
+        solarArrayYield,
+        solarStringVoc,
+        solarOcpdSizing,
+        solarBatteryBank,
         batteryRuntime,
         energy,
         efficiency,
