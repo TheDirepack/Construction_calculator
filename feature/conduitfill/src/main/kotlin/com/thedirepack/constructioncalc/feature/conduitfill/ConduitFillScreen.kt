@@ -89,6 +89,8 @@ import com.thedirepack.constructioncalc.core.ui.components.Notice
 import com.thedirepack.constructioncalc.core.ui.components.NoticeLevel
 import com.thedirepack.constructioncalc.core.ui.components.ResultCard
 import com.thedirepack.constructioncalc.core.ui.components.SegmentedChoice
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideControl
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideMode
 import com.thedirepack.constructioncalc.core.ui.components.ToggleRow
 import com.thedirepack.constructioncalc.core.ui.components.ToolScaffold
 import com.thedirepack.constructioncalc.core.ui.components.UnitField
@@ -193,17 +195,23 @@ fun ConduitFillScreen(host: ToolHost) {
                 onOpenFitSheet = { showFitSheet = true },
             )
 
-            VoltageAndNeutralSection(
-                inputs = inputs,
-                guidance = neutralGuidance,
-                vm = vm,
-            )
-
             ConductorsSection(
                 inputs = inputs,
                 vm = vm,
                 settings = settings,
             )
+
+            AdvancedSection(
+                title = "Voltage, neutrals & MWBC",
+                summary = neutralGuidance.headline,
+                initiallyExpanded = inputs.circuitCount > 1 || inputs.voltageSystem != VoltageSystem.V120.name,
+            ) {
+                VoltageAndNeutralSection(
+                    inputs = inputs,
+                    guidance = neutralGuidance,
+                    vm = vm,
+                )
+            }
 
             ThermalsAdvancedSection(
                 inputs = inputs,
@@ -878,19 +886,19 @@ private fun ThermalsAdvancedSection(
                 fontWeight = FontWeight.Medium,
             )
         }
-        UnitField(
-            label = "Ambient temperature",
-            measure = Measure.TEMPERATURE,
-            value = inputs.ambientC,
-            onValueChange = vm::setAmbient,
-            pickKinds = setOf(ValueKind.TEMPERATURE),
-            supportingText = "NEC tables are based on $basisText (${Measure.TEMPERATURE.format(Code.book.values.ambientBasisC, if (settings.isMetric) UnitSystem.IMPERIAL else UnitSystem.METRIC, 0)}): < increases, > derates",
-        )
-        ToggleRow(
-            title = "Rooftop, in sunlight",
-            detail = AmbientCorrection.rooftopConditionText(settings.unitSystem),
-            checked = inputs.rooftop,
-            onCheckedChange = vm::setRooftop,
+        ThermalOverrideControl(
+            mode = ThermalOverrideMode.AMPACITY,
+            ambientCelsius = inputs.ambientC,
+            onAmbientCelsiusChange = vm::setAmbient,
+            unitSystem = settings.unitSystem,
+            extraContent = {
+                ToggleRow(
+                    title = "Rooftop, in sunlight",
+                    detail = AmbientCorrection.rooftopConditionText(settings.unitSystem),
+                    checked = inputs.rooftop,
+                    onCheckedChange = vm::setRooftop,
+                )
+            },
         )
         ChoiceField(
             label = "Conductor material",

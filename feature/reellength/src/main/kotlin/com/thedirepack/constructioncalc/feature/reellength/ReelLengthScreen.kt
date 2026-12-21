@@ -52,6 +52,7 @@ import com.thedirepack.constructioncalc.core.model.ToolInputs
 import com.thedirepack.constructioncalc.core.model.ToolTarget
 import com.thedirepack.constructioncalc.core.model.stored
 import com.thedirepack.constructioncalc.core.ui.R
+import com.thedirepack.constructioncalc.core.ui.components.AdvancedSection
 import com.thedirepack.constructioncalc.core.ui.components.ChoiceField
 import com.thedirepack.constructioncalc.core.ui.components.FormSection
 import com.thedirepack.constructioncalc.core.ui.components.MeasureField
@@ -60,6 +61,8 @@ import com.thedirepack.constructioncalc.core.ui.components.Notice
 import com.thedirepack.constructioncalc.core.ui.components.NumberField
 import com.thedirepack.constructioncalc.core.ui.components.ResultCard
 import com.thedirepack.constructioncalc.core.ui.components.SegmentedChoice
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideControl
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideMode
 import com.thedirepack.constructioncalc.core.ui.components.ToolScaffold
 import com.thedirepack.constructioncalc.core.ui.components.UnitField
 import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
@@ -219,16 +222,6 @@ fun ReelLengthScreen(host: ToolHost) {
                     },
                     supportingText = "Outside diameter of the flange",
                 )
-                ChoiceField(
-                    options = DrumMeasurement.entries,
-                    selected = inputs.drumMeasurement,
-                    onSelect = { method ->
-                        lastReelLabel = null
-                        vm.update { it.copy(drumMeasurement = method) }
-                    },
-                    label = "Measure the core",
-                    optionLabel = { it.label },
-                )
                 when (inputs.drumMeasurement) {
                     DrumMeasurement.DIAMETER -> MeasureField(
                         "Drum (core) diameter",
@@ -313,15 +306,38 @@ fun ReelLengthScreen(host: ToolHost) {
                         supportingText = "From the flange edge down to the top of the cable",
                     )
                 }
+            }
+
+            AdvancedSection(
+                title = "Advanced reel options",
+                summary = "Packing ${inputs.packingFactor} · ${inputs.drumMeasurement.label}",
+                initiallyExpanded = inputs.drumMeasurement != DrumMeasurement.DIAMETER || inputs.packingFactor != "1",
+            ) {
+                ChoiceField(
+                    options = DrumMeasurement.entries,
+                    selected = inputs.drumMeasurement,
+                    onSelect = { method ->
+                        lastReelLabel = null
+                        vm.update { it.copy(drumMeasurement = method) }
+                    },
+                    label = "Measure the core",
+                    optionLabel = { it.label },
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Tight (0.95)" to "0.95", "Normal (0.85)" to "0.85", "Loose (0.75)" to "0.75").forEach { (label, factor) ->
+                        FilterChip(
+                            selected = inputs.packingFactor.trim() == factor,
+                            onClick = { vm.update { it.copy(packingFactor = factor) } },
+                            label = { Text(label) },
+                        )
+                    }
+                }
                 NumberField(
                     "Packing factor",
                     inputs.packingFactor,
                     { t -> vm.update { it.copy(packingFactor = t) } },
-                    supportingText = "1 = tight, even layers. Use less than 1 for loose winding",
+                    supportingText = "1 = ideal tight layers · 0.85 normal · 0.75 loose/hand-wound",
                 )
-            }
-
-            FormSection("Reel + cable favorites") {
                 if (starredSetups.isNotEmpty()) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         starredSetups.forEach { setup ->
@@ -346,7 +362,13 @@ fun ReelLengthScreen(host: ToolHost) {
 
             }
 
-            FormSection("Pull") {
+            AdvancedSection(
+                title = "Pull check (optional)",
+                summary = inputs.cableNeeded?.toQuantity()?.let {
+                    "Need ${Decimals.trim(it.value.toDouble() / 12.0, 1)} ft"
+                } ?: "Compare against cable needed",
+                initiallyExpanded = inputs.cableNeeded != null,
+            ) {
                 MeasureField(
                     "Cable needed (optional)",
                     inputs.cableNeeded?.toQuantity(),
@@ -854,7 +876,9 @@ private fun ResistanceInputs(
         "${settings.show(Measure.TEMPERATURE, Code.book.values.resistanceReferenceC, 0)} values of NEC ${CodeRule.CONDUCTOR_PROPERTIES.cite}"
     }
 
-    FormSection("Conductor") {
+    val rawOhms = Decimals.parse(inputs.measuredResistance)?.let { it * inputs.resistanceUnit.ohmsPerUnit }
+
+    FormSection("Conductor & measurement") {
         ChoiceField(
             label = "Wire size",
             options = ConductorSize.entries,
@@ -869,18 +893,6 @@ private fun ResistanceInputs(
             onSelect = { m -> onUpdate { it.copy(wireMaterial = m) } },
             optionLabel = { it.label },
         )
-        if (hasSolid) {
-            SegmentedChoice(
-                options = Stranding.entries,
-                selected = inputs.wireStranding,
-                onSelect = { st -> onUpdate { it.copy(wireStranding = st) } },
-                label = "Stranding",
-                optionLabel = { it.label },
-            )
-        }
-    }
-
-    FormSection("Measurement") {
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             NumberField(
                 label = "Measured resistance",
@@ -903,13 +915,43 @@ private fun ResistanceInputs(
                 modifier = Modifier.width(104.dp).padding(top = 8.dp),
             )
         }
-        UnitField(
-            label = "Wire temperature",
-            measure = Measure.TEMPERATURE,
-            value = inputs.conductorTempC,
-            onValueChange = { t -> onUpdate { it.copy(conductorTempC = t) } },
-            pickKinds = setOf(ValueKind.TEMPERATURE),
-            supportingText = "Usually the room temperature. Corrects the $tableBasis.",
+        if (rawOhms != null && rawOhms > 0.0 && rawOhms < 0.5) {
+            Text(
+                "Low resistance (< 0.5 Ω): use a 4-wire Kelvin milliohmmeter—standard 2-wire DMMs lose accuracy here.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+        }
+    }
+
+    val tempSummary = inputs.conductorTempC.toDoubleOrNull()?.let { settings.show(Measure.TEMPERATURE, it, 0) }
+        ?: settings.show(Measure.TEMPERATURE, 20.0, 0)
+    val advSummary = buildList {
+        if (hasSolid) add(inputs.wireStranding.label)
+        add(tempSummary)
+        if (inputs.measuredLoop) add("Loop")
+    }.joinToString(" · ")
+    val nonDefaultTemp = inputs.conductorTempC.toDoubleOrNull()?.let { kotlin.math.abs(it - 20.0) > 0.5 } == true
+
+    AdvancedSection(
+        title = "Advanced & thermal override",
+        summary = advSummary,
+        initiallyExpanded = nonDefaultTemp || inputs.measuredLoop,
+    ) {
+        if (hasSolid) {
+            SegmentedChoice(
+                options = Stranding.entries,
+                selected = inputs.wireStranding,
+                onSelect = { st -> onUpdate { it.copy(wireStranding = st) } },
+                label = "Stranding",
+                optionLabel = { it.label },
+            )
+        }
+        ThermalOverrideControl(
+            mode = ThermalOverrideMode.RESISTANCE,
+            ambientCelsius = inputs.conductorTempC,
+            onAmbientCelsiusChange = { t -> onUpdate { it.copy(conductorTempC = t) } },
+            unitSystem = settings.unitSystem,
         )
         Row(
             Modifier.fillMaxWidth().heightIn(min = 48.dp),

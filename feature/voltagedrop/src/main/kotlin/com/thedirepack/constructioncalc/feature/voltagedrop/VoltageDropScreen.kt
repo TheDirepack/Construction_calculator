@@ -51,6 +51,8 @@ import com.thedirepack.constructioncalc.core.ui.components.MeasureField
 import com.thedirepack.constructioncalc.core.ui.components.NumberField
 import com.thedirepack.constructioncalc.core.ui.components.ResultCard
 import com.thedirepack.constructioncalc.core.ui.components.SegmentedChoice
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideControl
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideMode
 import com.thedirepack.constructioncalc.core.ui.components.ToggleRow
 import com.thedirepack.constructioncalc.core.ui.components.ToolScaffold
 import com.thedirepack.constructioncalc.core.ui.components.UnitField
@@ -191,6 +193,16 @@ private fun PrimaryInputsCard(
                 label = "One-way length",
                 value = inputs.length?.toQuantity(),
                 onValueChange = { q -> onUpdate { it.copy(length = q?.stored()) } },
+            )
+            val supportedSizes = remember(inputs.conductorMaterial, inputs.method) {
+                VoltageDrop.supportedSizes(inputs.conductorMaterial, inputs.method)
+            }
+            ChoiceField<ConductorSize?>(
+                label = "Wire size",
+                options = listOf<ConductorSize?>(null) + supportedSizes,
+                selected = inputs.manualConductorSize,
+                onSelect = { s -> onUpdate { it.copy(manualSize = s?.label, size = s?.label ?: it.size) } },
+                optionLabel = { it?.label ?: "Auto-size (minimum compliant)" },
             )
         }
     }
@@ -356,14 +368,11 @@ private fun AmpacityCheckControls(
             onCheckedChange = { cont -> onUpdate { it.copy(continuousLoad = cont) } },
             detail = "Terminals sized at ${codePercent(Code.book.values.continuousLoadFactor, spaced = false)} (${CodeRule.BRANCH_CONDUCTOR_CONTINUOUS.cite})",
         )
-        val basis = Code.book.values.ambientBasisC
-        UnitField(
-            label = "Ambient temperature",
-            measure = Measure.TEMPERATURE,
-            value = inputs.ambientC,
-            onValueChange = { t -> onUpdate { it.copy(ambientC = t) } },
-            supportingText = "NEC tables are based on ${settings.show(Measure.TEMPERATURE, basis, 0)} (${Measure.TEMPERATURE.format(basis, if (settings.isMetric) UnitSystem.IMPERIAL else UnitSystem.METRIC, 0)})",
-            pickKinds = setOf(ValueKind.TEMPERATURE),
+        ThermalOverrideControl(
+            mode = ThermalOverrideMode.AMPACITY,
+            ambientCelsius = inputs.ambientC,
+            onAmbientCelsiusChange = { t -> onUpdate { it.copy(ambientC = t) } },
+            unitSystem = settings.unitSystem,
         )
         NumberField(
             label = "Current-carrying conductors",

@@ -18,6 +18,7 @@ import com.thedirepack.constructioncalc.core.electrical.ConductorMaterial
 import com.thedirepack.constructioncalc.core.electrical.MotorFullLoadCurrent
 import com.thedirepack.constructioncalc.core.model.ToolInputs
 import com.thedirepack.constructioncalc.core.model.ValueKind
+import com.thedirepack.constructioncalc.core.ui.components.AdvancedSection
 import com.thedirepack.constructioncalc.core.ui.components.ChoiceField
 import com.thedirepack.constructioncalc.core.ui.components.FormSection
 import com.thedirepack.constructioncalc.core.ui.components.NumberField
@@ -57,14 +58,7 @@ fun VfdSizingScreen(host: ToolHost) {
             Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            FormSection("Motor") {
-                SegmentedChoice(
-                    options = RatingUnit.entries,
-                    selected = inputs.unit,
-                    onSelect = { u -> vm.update { it.copy(unit = u) } },
-                    label = "Rating in",
-                    optionLabel = { it.label },
-                )
+            FormSection("Motor & drive") {
                 ChoiceField(
                     label = "Motor voltage",
                     options = VfdSizing.MOTOR_VOLTAGES,
@@ -90,24 +84,6 @@ fun VfdSizingScreen(host: ToolHost) {
                         supportingText = "Converted to the next standard horsepower",
                     )
                 }
-                NumberField(
-                    "Nameplate FLA (optional)",
-                    inputs.nameplateFla,
-                    { t -> vm.update { it.copy(nameplateFla = t) } },
-                    unit = "A",
-                    pickKinds = setOf(ValueKind.CURRENT),
-                    supportingText = "Sizes the drive and overload. Conductors and protection use the table",
-                )
-            }
-
-            FormSection("Drive") {
-                SegmentedChoice(
-                    options = listOf(AcPhases.THREE, AcPhases.SINGLE),
-                    selected = inputs.supplyPhase,
-                    onSelect = { p -> vm.update { it.copy(supplyPhase = p) } },
-                    label = "Supply into the drive",
-                    optionLabel = { it.label },
-                )
                 ChoiceField(
                     label = "Load type",
                     options = LoadType.entries,
@@ -115,6 +91,14 @@ fun VfdSizingScreen(host: ToolHost) {
                     onSelect = { l -> vm.update { it.copy(loadType = l) } },
                     optionLabel = { it.label },
                     supportingText = "Picks the drive's normal-duty or heavy-duty current rating",
+                )
+                NumberField(
+                    "Nameplate FLA (optional)",
+                    inputs.nameplateFla,
+                    { t -> vm.update { it.copy(nameplateFla = t) } },
+                    unit = "A",
+                    pickKinds = setOf(ValueKind.CURRENT),
+                    supportingText = "Sizes the drive and overload. Conductors and protection use the table",
                 )
                 NumberField(
                     "Drive rated input current (optional)",
@@ -126,12 +110,32 @@ fun VfdSizingScreen(host: ToolHost) {
                 )
             }
 
-            FormSection("Conductors") {
+            ResultCard(results, notices = output.notices)
+
+            AdvancedSection(
+                title = "Advanced options",
+                summary = "${inputs.unit.label} · ${inputs.supplyPhase.label} supply · ${inputs.conductorMaterial.label} · ${inputs.terminationRating.celsius} °C",
+                initiallyExpanded = inputs.unit != RatingUnit.HP || inputs.supplyPhase != AcPhases.THREE || inputs.terminationRating.celsius != 75,
+            ) {
+                SegmentedChoice(
+                    options = RatingUnit.entries,
+                    selected = inputs.unit,
+                    onSelect = { u -> vm.update { it.copy(unit = u) } },
+                    label = "Rating in",
+                    optionLabel = { it.label },
+                )
+                SegmentedChoice(
+                    options = listOf(AcPhases.THREE, AcPhases.SINGLE),
+                    selected = inputs.supplyPhase,
+                    onSelect = { p -> vm.update { it.copy(supplyPhase = p) } },
+                    label = "Supply into the drive",
+                    optionLabel = { it.label },
+                )
                 ChoiceField(
                     options = ConductorMaterial.entries,
                     selected = inputs.conductorMaterial,
                     onSelect = { m -> vm.update { it.copy(material = m.name) } },
-                    label = "Material",
+                    label = "Conductor material",
                     optionLabel = { it.label },
                 )
                 SegmentedChoice(
@@ -142,8 +146,6 @@ fun VfdSizingScreen(host: ToolHost) {
                     optionLabel = { "$it °C" },
                 )
             }
-
-            ResultCard(results, notices = output.notices)
         }
     }
 }
