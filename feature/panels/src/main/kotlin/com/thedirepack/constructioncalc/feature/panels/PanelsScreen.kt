@@ -181,13 +181,21 @@ private fun ProjectPanels(project: Project, host: ToolHost) {
                         text = { Text(if (openPanel != null) "Share all panels as text" else "Share as text") },
                         onClick = { menu = false; export.text(null) },
                     )
-                    if (openPanel != null && !ctx.readOnly) {
+                }
+            }
+            if (openPanel != null && !ctx.readOnly) {
+                var panelActionsMenu by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(onClick = { panelActionsMenu = true }) {
+                        Icon(painterResource(R.drawable.ic_more_vert), contentDescription = "Panel actions")
+                    }
+                    DropdownMenu(expanded = panelActionsMenu, onDismissRequest = { panelActionsMenu = false }) {
                         DropdownMenuItem(text = { Text("Duplicate panel") }, onClick = {
-                            menu = false
+                            panelActionsMenu = false
                             ctx.edit { p, now -> p.duplicatePanel(openPanel.id, now) }
                             openPanelId = null
                         })
-                        DropdownMenuItem(text = { Text("Delete panel") }, onClick = { menu = false; confirmDelete = true })
+                        DropdownMenuItem(text = { Text("Delete panel") }, onClick = { panelActionsMenu = false; confirmDelete = true })
                     }
                 }
             }

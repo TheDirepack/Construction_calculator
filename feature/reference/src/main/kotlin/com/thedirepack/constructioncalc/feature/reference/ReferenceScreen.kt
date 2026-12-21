@@ -444,7 +444,10 @@ private fun ChoiceView(block: RefBlock.Choice, host: ToolHost, overrideProfile: 
     }
 }
 
-/** A table that scrolls sideways when it's wider than the screen; the header row is bold. */
+/**
+ * A table that keeps column 0 (e.g., AWG/kcmil) sticky on the left while scrolling remaining
+ * columns horizontally so wide NEC tables stay readable on narrow phones.
+ */
 @Composable
 private fun TableView(table: RefBlock.Table) {
     val widths = remember(table) {
@@ -454,25 +457,65 @@ private fun TableView(table: RefBlock.Table) {
         }
     }
     val colors = MaterialTheme.colorScheme
+    val hScroll = rememberScrollState()
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Column(Modifier.horizontalScroll(rememberScrollState())) {
-            Row(Modifier.background(colors.secondaryContainer)) {
-                table.columns.forEachIndexed { c, h ->
-                    Text(h, Modifier.width(widths[c]).padding(horizontal = 8.dp, vertical = 6.dp), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = colors.onSecondaryContainer)
+        Row(Modifier.fillMaxWidth()) {
+            // Sticky column 0
+            Column {
+                Text(
+                    table.columns[0],
+                    Modifier
+                        .width(widths[0])
+                        .background(colors.secondaryContainer)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSecondaryContainer,
+                    maxLines = 1,
+                )
+                table.rows.forEachIndexed { r, row ->
+                    Text(
+                        row[0],
+                        Modifier
+                            .width(widths[0])
+                            .background(if (r % 2 == 1) colors.surfaceContainerLow else colors.surface)
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                    HorizontalDivider(Modifier.width(widths[0]), color = colors.outlineVariant.copy(alpha = 0.4f))
                 }
             }
-            table.rows.forEachIndexed { r, row ->
-                Row(Modifier.background(if (r % 2 == 1) colors.surfaceContainerLow else colors.surface)) {
-                    row.forEachIndexed { c, cell ->
-                        Text(
-                            cell,
-                            Modifier.width(widths[c]).padding(horizontal = 8.dp, vertical = 5.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (c == 0) FontWeight.Medium else FontWeight.Normal,
-                        )
+            // Horizontally scrollable remaining columns
+            if (table.columns.size > 1) {
+                Column(Modifier.weight(1f).horizontalScroll(hScroll)) {
+                    Row(Modifier.background(colors.secondaryContainer)) {
+                        for (c in 1 until table.columns.size) {
+                            Text(
+                                table.columns[c],
+                                Modifier.width(widths[c]).padding(horizontal = 8.dp, vertical = 6.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSecondaryContainer,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    table.rows.forEachIndexed { r, row ->
+                        Row(Modifier.background(if (r % 2 == 1) colors.surfaceContainerLow else colors.surface)) {
+                            for (c in 1 until row.size) {
+                                Text(
+                                    row[c],
+                                    Modifier.width(widths[c]).padding(horizontal = 8.dp, vertical = 5.dp),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.4f))
                     }
                 }
-                HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.4f))
             }
         }
         table.note?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }

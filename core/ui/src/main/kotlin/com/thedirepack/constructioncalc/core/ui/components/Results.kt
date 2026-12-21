@@ -16,6 +16,12 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -53,9 +59,17 @@ fun ResultCard(
     onOpenReference: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    var copiedLabel by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(copiedLabel) {
+        if (copiedLabel != null) {
+            delay(1_600L)
+            copiedLabel = null
+        }
+    }
     val copy: (ResultValue) -> Unit = { value ->
         context.getSystemService(ClipboardManager::class.java)
             ?.setPrimaryClip(ClipData.newPlainText(value.label, MeasureFormat.forClipboard(value.text)))
+        copiedLabel = value.label
     }
     Card(
         modifier.fillMaxWidth(),
@@ -64,6 +78,13 @@ fun ResultCard(
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (results.isEmpty()) {
                 Text(emptyText, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            copiedLabel?.let { label ->
+                Text(
+                    "Copied $label ✓",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
             results.firstOrNull()?.let { primary ->
                 Column(
