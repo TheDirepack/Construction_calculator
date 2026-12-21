@@ -306,10 +306,11 @@ private fun PinnedStickHeaderCard(
     onUpdate: ((ConduitBendingInputs) -> ConduitBendingInputs) -> Unit,
 ) {
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
-    val canvasHeight = if (screenHeightDp < 600) 108.dp else 134.dp
+    val canvasHeight = if (screenHeightDp < 600) 104.dp else 124.dp
     var showTypeMenu by remember { mutableStateOf(false) }
     var showSizeMenu by remember { mutableStateOf(false) }
     var editingStickLen by remember { mutableStateOf(false) }
+    var show3dPreview by rememberSaveable { mutableStateOf(true) }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -375,9 +376,17 @@ private fun PinnedStickHeaderCard(
                     onClick = { editingStickLen = true },
                     label = { Text(fractionText("Stick: ${settings.formatInches(inputs.effectiveStickLength)}")) },
                 )
+
+                FilterChip(
+                    selected = show3dPreview,
+                    onClick = { show3dPreview = !show3dPreview },
+                    label = { Text("3D") },
+                )
             }
 
-            Pipe3DPreview(path = path3d, plan = plan, canvasHeight = canvasHeight)
+            AnimatedVisibility(visible = show3dPreview) {
+                Pipe3DPreview(path = path3d, plan = plan, canvasHeight = canvasHeight)
+            }
 
             // Stick Stats row
             Row(
@@ -610,20 +619,25 @@ private fun StickBendCard(
 
                     BendItemMeasurements(item = item, index = index, onChange = onChange)
 
-                    // Axial Rotation 0°-360°
-                    AxialRotationEditor(
-                        rotationDeg = item.axialRotationDeg,
-                        onRotationChange = { deg -> onChange(item.copy(axialRotationDeg = deg)) },
-                    )
-
-                    // Hook Direction
-                    SegmentedChoice(
-                        label = "Bender hook direction",
-                        options = HookDirection.entries,
-                        selected = item.hookDirection,
-                        onSelect = { dir -> onChange(item.copy(hookDirection = dir)) },
-                        optionLabel = { it.label },
-                    )
+                    val defaultHook = if (item.type == BendType.STUB_UP && index > 0) HookDirection.TOWARD_END_B else HookDirection.TOWARD_END_A
+                    val hasNonDefaultRollOrHook = abs(item.axialRotationDeg) > 0.01 || item.hookDirection != defaultHook
+                    AdvancedSection(
+                        title = "Roll & hook direction",
+                        summary = "${item.axialRotationDeg.fmt()}° roll · ${item.hookDirection.label}",
+                        initiallyExpanded = hasNonDefaultRollOrHook,
+                    ) {
+                        AxialRotationEditor(
+                            rotationDeg = item.axialRotationDeg,
+                            onRotationChange = { deg -> onChange(item.copy(axialRotationDeg = deg)) },
+                        )
+                        SegmentedChoice(
+                            label = "Bender hook direction",
+                            options = HookDirection.entries,
+                            selected = item.hookDirection,
+                            onSelect = { dir -> onChange(item.copy(hookDirection = dir)) },
+                            optionLabel = { it.label },
+                        )
+                    }
 
                     // Inline metrics & notices for this bend
                     if (result != null && result.hasResults) {

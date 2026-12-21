@@ -5,6 +5,8 @@ import com.thedirepack.constructioncalc.core.electrical.code.codePercent
 import com.thedirepack.constructioncalc.core.electrical.AcPhases
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -55,27 +57,38 @@ fun VfdSizingScreen(host: ToolHost) {
         }),
     ) { padding ->
         Column(
-            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             FormSection("Motor & drive") {
-                ChoiceField(
-                    label = "Motor voltage",
-                    options = VfdSizing.MOTOR_VOLTAGES,
-                    selected = inputs.volts,
-                    onSelect = { v -> vm.update { it.copy(volts = v) } },
-                    optionLabel = { "$it V" },
-                    supportingText = "Three-phase motor. 480 V motors use the 460 V column.",
-                )
                 if (inputs.unit == RatingUnit.HP) {
-                    ChoiceField(
-                        label = "Horsepower",
-                        options = VfdSizing.horsepowers(inputs.volts),
-                        selected = inputs.hp,
-                        onSelect = { h -> vm.update { it.copy(hp = h) } },
-                        optionLabel = { "${MotorFullLoadCurrent.label(it)} HP" },
-                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ChoiceField(
+                            label = "Motor voltage",
+                            options = VfdSizing.MOTOR_VOLTAGES,
+                            selected = inputs.volts,
+                            onSelect = { v -> vm.update { it.copy(volts = v) } },
+                            optionLabel = { "$it V" },
+                            modifier = Modifier.weight(1f),
+                        )
+                        ChoiceField(
+                            label = "Horsepower",
+                            options = VfdSizing.horsepowers(inputs.volts),
+                            selected = inputs.hp,
+                            onSelect = { h -> vm.update { it.copy(hp = h) } },
+                            optionLabel = { "${MotorFullLoadCurrent.label(it)} HP" },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 } else {
+                    ChoiceField(
+                        label = "Motor voltage",
+                        options = VfdSizing.MOTOR_VOLTAGES,
+                        selected = inputs.volts,
+                        onSelect = { v -> vm.update { it.copy(volts = v) } },
+                        optionLabel = { "$it V" },
+                        supportingText = "3φ motor (480 V uses the 460 V column).",
+                    )
                     NumberField(
                         "Motor power",
                         inputs.kw,
@@ -92,6 +105,19 @@ fun VfdSizingScreen(host: ToolHost) {
                     optionLabel = { it.label },
                     supportingText = "Picks the drive's normal-duty or heavy-duty current rating",
                 )
+            }
+
+            ResultCard(results, notices = output.notices)
+
+            val hasNameplateOverride = inputs.nameplateFla.isNotBlank() || inputs.driveInputAmps.isNotBlank()
+            AdvancedSection(
+                title = "Nameplate & drive overrides",
+                summary = buildList {
+                    if (inputs.nameplateFla.isNotBlank()) add("FLA ${inputs.nameplateFla} A")
+                    if (inputs.driveInputAmps.isNotBlank()) add("Input ${inputs.driveInputAmps} A")
+                }.joinToString(" · ").ifEmpty { "Using NEC Table 430.250 FLC" },
+                initiallyExpanded = hasNameplateOverride,
+            ) {
                 NumberField(
                     "Nameplate FLA (optional)",
                     inputs.nameplateFla,
@@ -109,8 +135,6 @@ fun VfdSizingScreen(host: ToolHost) {
                     supportingText = driveInputCurrentHint(inputs.supplyPhase),
                 )
             }
-
-            ResultCard(results, notices = output.notices)
 
             AdvancedSection(
                 title = "Advanced options",

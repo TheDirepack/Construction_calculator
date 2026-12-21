@@ -282,11 +282,11 @@ fun Pipe3DPreview(
 
             if (!plan.hasResults) {
                 Text(
-                    "Enter bend measurements below to preview 3D shape",
+                    "Enter bend below for 3D",
                     style = MaterialTheme.typography.labelSmall,
                     color = softInk,
                     modifier = Modifier
-                        .align(Alignment.TopStart)
+                        .align(Alignment.TopEnd)
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             } else {
@@ -295,7 +295,7 @@ fun Pipe3DPreview(
                     style = MaterialTheme.typography.labelSmall,
                     color = softInk.copy(alpha = 0.75f),
                     modifier = Modifier
-                        .align(Alignment.TopStart)
+                        .align(Alignment.TopEnd)
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }

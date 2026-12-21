@@ -202,6 +202,32 @@ class FormulaCatalogTest {
     }
 
     @Test
+    fun motorTorqueSyncSpeedDividerBatteryAndCapacitorBank() {
+        // 10 HP at 1750 RPM → 30.011 lb-ft
+        val tq = solve("motor-torque-rpm", "HP" to 10.0, "RPM" to 1750.0)
+        assertNear(10.0 * 5252.0 / 1750.0, tq.values["T"])
+        assertNear(10.0, solve("motor-torque-rpm", "T" to tq.values.getValue("T"), "RPM" to 1750.0).values["HP"])
+
+        // 60 Hz, 4-pole → 1800 RPM sync; 1755 RPM rotor → 2.5% slip
+        val sync = solve("synchronous-speed", "F" to 60.0, "POLES" to 4.0, "NR" to 1755.0)
+        assertNear(1800.0, sync.values["NS"])
+        assertNear(2.5, sync.values["SLIP"])
+
+        // 24 V divider with 10 kΩ / 10 kΩ → 12 V
+        val div = solve("voltage-divider", "VIN" to 24.0, "R1" to 10_000.0, "R2" to 10_000.0)
+        assertNear(12.0, div.values["VOUT"])
+        assertNear(10_000.0, solve("voltage-divider", "VIN" to 24.0, "VOUT" to 12.0, "R1" to 10_000.0).values["R2"])
+
+        // 100 Ah @ 48 V, 90% eff, 1000 W load → 4.32 h
+        val bat = solve("battery-runtime", "AH" to 100.0, "V" to 48.0, "EFF" to 90.0, "P" to 1000.0)
+        assertNear(4.32, bat.values["T"])
+
+        // 10 kVAR @ 480 V, 60 Hz → C = 10000 / (2π·60·480²)
+        val cap = solve("capacitor-kvar-uf", "Q" to 10_000.0, "V" to 480.0, "F" to 60.0)
+        assertNear(10_000.0 / (2.0 * Math.PI * 60.0 * 480.0 * 480.0), cap.values["C"])
+    }
+
+    @Test
     fun everyFormulaHasUniqueIdsAndSolvableVariables() {
         FormulaCatalog.all.forEach { f ->
             f.variables.forEach { v ->

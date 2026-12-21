@@ -619,6 +619,125 @@ object FormulaCatalog {
         keywords = listOf("resonance", "resonant", "lc", "filter", "harmonics", "frequency"),
     )
 
+    private val motorTorqueRpm = Formula(
+        id = "motor-torque-rpm",
+        title = "Motor torque, speed & horsepower",
+        group = FormulaGroup.MOTORS_TRANSFORMERS,
+        summary = "Shaft torque (lb-ft), rotational speed (RPM), and horsepower.",
+        variables = listOf(
+            hp(),
+            Variable("T", "T", "Torque", RATIO, listOf(FormulaUnit("lb-ft"), FormulaUnit("lb-in", 1.0 / 12.0))),
+            Variable("RPM", "RPM", "Speed", FREQUENCY, listOf(FormulaUnit("RPM"))),
+        ),
+        relations = listOf(
+            relation("HP = (T × RPM) ÷ 5,252", "HP", "T", "RPM") {
+                solve("HP") { it["T"] * it["RPM"] / 5252.0 }
+                solve("T") { it["HP"] * 5252.0 / it["RPM"] }
+                solve("RPM") { it["HP"] * 5252.0 / it["T"] }
+            },
+        ),
+        notes = listOf("5,252 = 33,000 ÷ 2π. Useful for sizing VFD constant-torque vs. variable-torque drives."),
+        keywords = listOf("torque", "rpm", "motor", "shaft", "hp", "horsepower", "vfd"),
+    )
+
+    private val synchronousSpeed = Formula(
+        id = "synchronous-speed",
+        title = "AC motor synchronous speed & slip",
+        group = FormulaGroup.MOTORS_TRANSFORMERS,
+        summary = "Synchronous speed from frequency and poles, plus induction motor slip.",
+        variables = listOf(
+            Variable("F", "f", "Frequency", FREQUENCY, freqUnits, default = 60.0),
+            Variable("POLES", "P", "Motor poles", RATIO, listOf(FormulaUnit("poles")), hint = "Even integer: 2, 4, 6, 8"),
+            Variable("NS", "Ns", "Synchronous speed", FREQUENCY, listOf(FormulaUnit("RPM"))),
+            Variable("NR", "Nr", "Actual rotor speed", FREQUENCY, listOf(FormulaUnit("RPM"))),
+            percent("SLIP", "s", "Slip"),
+        ),
+        relations = listOf(
+            relation("Ns = 120 × f ÷ P", "NS", "F", "POLES") {
+                solve("NS") { 120.0 * it["F"] / it["POLES"] }
+                solve("F") { it["NS"] * it["POLES"] / 120.0 }
+                solve("POLES") { 120.0 * it["F"] / it["NS"] }
+            },
+            relation("Slip% = (Ns − Nr) ÷ Ns × 100", "SLIP", "NS", "NR") {
+                solve("SLIP") { (it["NS"] - it["NR"]) / it["NS"] * 100.0 }
+                solve("NR") { it["NS"] * (1.0 - it["SLIP"] / 100.0) }
+                solve("NS") { (1.0 - it["SLIP"] / 100.0).takeIf { d -> d > 0 }?.let { d -> it["NR"] / d } }
+            },
+        ),
+        notes = listOf("At 60 Hz: 2-pole = 3,600 RPM, 4-pole = 1,800 RPM, 6-pole = 1,200 RPM."),
+        keywords = listOf("synchronous", "speed", "slip", "poles", "rpm", "motor", "induction", "vfd"),
+    )
+
+    private val voltageDivider = Formula(
+        id = "voltage-divider",
+        title = "Voltage divider (controls & sensors)",
+        group = FormulaGroup.CIRCUITS,
+        summary = "Output voltage of a two-resistor divider for control and sensor circuits.",
+        variables = listOf(
+            v("VIN", "Vin", "Input voltage"),
+            v("VOUT", "Vout", "Output voltage"),
+            r("R1", "R1", "Top resistor"),
+            r("R2", "R2", "Bottom resistor"),
+        ),
+        relations = listOf(
+            relation("Vout = Vin × R2 ÷ (R1 + R2)", "VOUT", "VIN", "R1", "R2") {
+                solve("VOUT") { it["VIN"] * it["R2"] / (it["R1"] + it["R2"]) }
+                solve("VIN") { it["VOUT"] * (it["R1"] + it["R2"]) / it["R2"] }
+                solve("R1") { (it["VIN"] - it["VOUT"]).takeIf { d -> d > 0 }?.let { d -> it["R2"] * d / it["VOUT"] } }
+                solve("R2") { (it["VIN"] - it["VOUT"]).takeIf { d -> d > 0 }?.let { d -> it["R1"] * it["VOUT"] / d } }
+            },
+        ),
+        keywords = listOf("voltage divider", "resistor", "sensor", "controls", "0-10v", "24v"),
+    )
+
+    private val batteryRuntime = Formula(
+        id = "battery-runtime",
+        title = "UPS & battery backup runtime",
+        group = FormulaGroup.ENERGY,
+        summary = "Estimate backup runtime from battery capacity (Ah), voltage, load, and inverter efficiency.",
+        variables = listOf(
+            Variable("AH", "Ah", "Battery capacity", CURRENT, listOf(FormulaUnit("Ah"))),
+            v("V", "V", "Battery bank voltage", hint = "e.g. 12, 24, 48 V"),
+            p("P", "Load power"),
+            percent("EFF", "η", "Inverter efficiency", hint = "Typically 85–92%"),
+            Variable("T", "t", "Runtime", TIME, listOf(FormulaUnit("h"), FormulaUnit("min", 1.0 / 60.0))),
+        ),
+        relations = listOf(
+            relation("t = (Ah × V × η) ÷ P", "T", "AH", "V", "EFF", "P") {
+                solve("T") { (it["AH"] * it["V"] * (it["EFF"] / 100.0)) / it["P"] }
+                solve("AH") { (it["T"] * it["P"]) / (it["V"] * (it["EFF"] / 100.0)) }
+                solve("P") { (it["AH"] * it["V"] * (it["EFF"] / 100.0)) / it["T"] }
+                solve("V") { (it["T"] * it["P"]) / (it["AH"] * (it["EFF"] / 100.0)) }
+                solve("EFF") { (it["T"] * it["P"]) / (it["AH"] * it["V"]) * 100.0 }
+            },
+        ),
+        notes = listOf("Actual runtime is shorter at high discharge rates (Peukert effect) and should respect max depth-of-discharge."),
+        keywords = listOf("battery", "ups", "runtime", "backup", "ah", "amp hours", "inverter", "emergency"),
+    )
+
+    private val capacitorKvarUf = Formula(
+        id = "capacitor-kvar-uf",
+        title = "Capacitor bank sizing (µF ↔ kVAR)",
+        group = FormulaGroup.AC_POWER,
+        summary = "Convert reactive power (kVAR) to capacitance (µF) at line voltage and frequency.",
+        variables = listOf(
+            q(unit = 1),
+            Variable("C", "C", "Capacitance", CAPACITANCE, faradUnits, defaultUnit = 1),
+            v(name = "Voltage across capacitor"),
+            Variable("F", "f", "Frequency", FREQUENCY, freqUnits, default = 60.0),
+        ),
+        relations = listOf(
+            relation("Q = 2π × f × C × V²", "Q", "F", "C", "V") {
+                solve("Q") { 2.0 * PI * it["F"] * it["C"] * it["V"] * it["V"] }
+                solve("C") { it["Q"] / (2.0 * PI * it["F"] * it["V"] * it["V"]) }
+                solve("V") { sqrt(it["Q"] / (2.0 * PI * it["F"] * it["C"])) }
+                solve("F") { it["Q"] / (2.0 * PI * it["C"] * it["V"] * it["V"]) }
+            },
+        ),
+        notes = listOf("Per-phase capacitance. For a 3-phase delta bank, use line-to-line voltage and 1/3 of total kVAR per leg."),
+        keywords = listOf("capacitor", "kvar", "uf", "microfarad", "power factor", "bank", "reactive"),
+    )
+
     val all: List<Formula> = listOf(
         ohmsLaw,
         continuousLoad,
@@ -629,8 +748,11 @@ object FormulaCatalog {
         wyeDelta,
         neutralCurrent,
         pfCorrection,
+        capacitorKvarUf,
         motorCurrent(threePhase = true),
         motorCurrent(threePhase = false),
+        motorTorqueRpm,
+        synchronousSpeed,
         transformer(threePhase = true),
         transformer(threePhase = false),
         transformerRatio,
@@ -639,9 +761,11 @@ object FormulaCatalog {
         inductiveReactance,
         capacitiveReactance,
         resonantFrequency,
+        voltageDivider,
         resistors,
         resistanceTemperature,
         btuWatts,
+        batteryRuntime,
         energy,
         efficiency,
     )

@@ -568,10 +568,11 @@ private fun ConductorsSection(
             }
         }
 
-        // 1-tap preset strip
-        FlowRow(
+        // 1-tap preset strip (single horizontal row on phones so conductor cards stay above the fold)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             CircuitPreset.entries.forEach { preset ->
                 val enabled = preset == CircuitPreset.NAMED_CABLE || inputs.groups.size < ConduitFillViewModel.MAX_GROUPS ||
@@ -727,15 +728,15 @@ private fun CompactConductorRow(
                         selected = size,
                         onSelect = { vm.setSize(index, it) },
                         optionLabel = { sizeLabel(it, settings) },
-                        modifier = Modifier.weight(0.45f),
+                        modifier = Modifier.weight(0.42f),
                     )
                     ChoiceField(
                         label = "Insulation",
                         options = insulationCodes,
                         selected = group.insulation,
                         onSelect = { vm.setInsulation(index, it) },
-                        optionLabel = ::insulationLabel,
-                        modifier = Modifier.weight(0.55f),
+                        optionLabel = { code -> code.ifBlank { insulationLabel(code) } },
+                        modifier = Modifier.weight(0.58f),
                     )
                 }
             }
