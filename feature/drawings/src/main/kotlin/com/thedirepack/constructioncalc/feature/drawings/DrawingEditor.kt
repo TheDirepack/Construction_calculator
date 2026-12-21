@@ -26,6 +26,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.ImeAction
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -989,6 +991,8 @@ internal fun DrawingEditor(
                         return
                     }
                 }
+                val hadSelection = selectedMarkId != null || activeSelectedMarkIds.isNotEmpty() ||
+                    selectedPathId != null || selectedMeasurementId != null
                 clearSelection()
                 selectedMarkId = markAt(visibleMarks, point, tolerance)?.id
                 if (selectedMarkId == null) {
@@ -1000,6 +1004,13 @@ internal fun DrawingEditor(
                         return
                     }
                     selectedMeasurementId = EditorActions.measurementAt(fittedMeasurements.map { it.first }, point, tolerance)?.id
+                }
+                // Single tap on blank canvas (when nothing was selected) toggles full screen,
+                // matching Xodo/Foxit/Drive ergonomics for 100%-canvas blueprint inspection.
+                if (!hadSelection && selectedMarkId == null && selectedPathId == null &&
+                    selectedMeasurementId == null && !multiSelectMode && !sheetSearchOpen
+                ) {
+                    fullScreen = !fullScreen
                 }
             }
             DrawingMode.Eraser -> {
@@ -1500,9 +1511,14 @@ internal fun DrawingEditor(
                 onTakeoff = { session = session.open(EditorDialog.Takeoff) },
                 onPageItems = { session = session.open(EditorDialog.PageItems) },
                 markupCount = projectMarkupCount,
-                onMarkupsList = { session = session.open(EditorDialog.MarkupsList) },
+                onMarkupsList = if (compactLandscape) ({ session = session.open(EditorDialog.MarkupsList) }) else null,
                 visibilityFilterActive = visibilityFilter.isActive,
                 onVisibilityFilter = { session = session.open(EditorDialog.VisibilityFilter) },
+                multiSelectMode = multiSelectMode,
+                onToggleMultiSelect = if (editable) ({
+                    if (mode != DrawingMode.Adjust) switchMode(DrawingMode.Adjust)
+                    multiSelectMode = !multiSelectMode
+                }) else null,
                 onExportSheet = { sheetExportOpen = true },
                 onExportPdf = { prepareBluebeamExport() },
                 onExportJson = { json.launch("$baseName.drawing.json") },
@@ -1512,7 +1528,7 @@ internal fun DrawingEditor(
                 onReview = { reviewOpen = true },
                 highlightsVisible = highlightsVisible,
                 onToggleHighlights = ::toggleHighlights,
-                onSearch = { sheetSearchOpen = true },
+                onSearch = null,
                 fullScreen = fullScreen,
                 onToggleFullScreen = { fullScreen = !fullScreen },
             )
@@ -1810,7 +1826,8 @@ internal fun DrawingEditor(
                     val hasPasteAction = selectedMark == null && selectedMarks.size <= 1 && copiedMark != null && editable
                     val hasActions = selectedMark != null || selectedMarks.size > 1 || selectedPath != null || result != null ||
                         routePoints.isNotEmpty() || session.firstPoint != null ||
-                        mode == DrawingMode.Adjust || mode == DrawingMode.Reference || mode == DrawingMode.Zone || mode == DrawingMode.Measure ||
+                        (mode == DrawingMode.Adjust && multiSelectMode) ||
+                        mode == DrawingMode.Reference || mode == DrawingMode.Zone || mode == DrawingMode.Measure ||
                         hasPasteAction
                     val contextualVisible = !fullScreen && !sheetSearchOpen && (hasActions || mode == DrawingMode.Route || mode == DrawingMode.Area ||
                         mode == DrawingMode.Eraser || (mode == DrawingMode.Symbol && symbol != null) || activeToolStyle != null)
@@ -2988,6 +3005,10 @@ private fun SheetSearchBar(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    val focusRequester = remember { FocusRequester() }
+                    LaunchedEffect(Unit) {
+                        focusRequester.requestFocus()
+                    }
                     BasicTextField(
                         value = query,
                         onValueChange = { onQueryChange(it.take(120)) },
@@ -2996,7 +3017,7 @@ private fun SheetSearchBar(
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = { onNext() }),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     )
                 }
                 val countText = when {

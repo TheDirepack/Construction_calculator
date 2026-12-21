@@ -900,6 +900,8 @@ internal fun EditorOptions(
     onSearch: (() -> Unit)? = null,
     fullScreen: Boolean = false,
     onToggleFullScreen: (() -> Unit)? = null,
+    multiSelectMode: Boolean = false,
+    onToggleMultiSelect: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -919,7 +921,14 @@ internal fun EditorOptions(
                     action = onToggleFullScreen,
                 )
             }
-            if (onSearch != null || onToggleFullScreen != null) {
+            if (onToggleMultiSelect != null) {
+                DropdownMenuItem(
+                    text = { Text("Multi-select") },
+                    trailingIcon = { Checkbox(multiSelectMode, onCheckedChange = null) },
+                    onClick = { close(); onToggleMultiSelect() },
+                )
+            }
+            if (onSearch != null || onToggleFullScreen != null || onToggleMultiSelect != null) {
                 HorizontalDivider()
             }
             MenuItem("Scale · ${scale.label}", close, R.drawable.ic_plan_tool_calibrate, action = onScale)
