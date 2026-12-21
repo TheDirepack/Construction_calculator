@@ -20,6 +20,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -68,9 +69,9 @@ internal fun PanelEditor(ctx: PanelsContext, panel: Panel, modifier: Modifier = 
     }
     val pd = ctx.design.panels.firstOrNull { it.panel.id == panel.id }
 
-    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.padding(horizontal = 4.dp)) {
-            Text(panel.name, style = MaterialTheme.typography.titleLarge)
+            Text(panel.name, style = MaterialTheme.typography.titleMedium)
             Text(PanelFacts.summary(panel), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (panel.location.isNotBlank()) {
                 Text(panel.location, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -87,7 +88,23 @@ internal fun PanelEditor(ctx: PanelsContext, panel: Panel, modifier: Modifier = 
     }
 
     sheet?.let { target ->
-        CircuitSheet(ctx, panel.id, target.circuit, target.isNew, onDismiss = { sheet = null })
+        CircuitSheet(
+            ctx = ctx,
+            initialPanelId = panel.id,
+            initial = target.circuit,
+            isNew = target.isNew,
+            onDismiss = { sheet = null },
+            onSavedAndNext = { savedPanelId ->
+                val latestPanel = ctx.project.panel(savedPanelId) ?: panel
+                val next = newCircuit(latestPanel, 1, -1)
+                if (next == null) {
+                    sheet = null
+                    ctx.host.showMessage("${latestPanel.name} is full")
+                } else {
+                    sheet = SheetTarget(next, true)
+                }
+            },
+        )
     }
     scanPhotoUri?.let { uri ->
         PanelOcrImportDialog(
@@ -118,18 +135,39 @@ private fun ScheduleSection(
     val activeFilter = filter?.takeIf { id -> ctx.project.groups.any { it.id == id } }
 
     if (!ctx.readOnly) {
-        FlowRow(
+        Row(
+            Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(onClick = { onAddAt(-1) }) { Text("Add circuit") }
             OutlinedButton(onClick = onScanPhoto) { Text("Scan photo") }
-            Text(
-                "Tap a position to add or edit.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.CenterVertically),
-            )
+        }
+    }
+    if (pd != null) {
+        val used = panel.circuits.sumOf { if (it.kind == CircuitKind.SPACE) 0 else it.poles }
+        val phaseSummary = pd.phaseAmps.entries.joinToString(" · ") { (ph, a) -> "${ph.name} ${Wire.amps(a)}" }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    phaseSummary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    "${Wire.va(pd.totalVa)} · $used/${panel.spaces}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
     if (ctx.project.groups.isNotEmpty()) {

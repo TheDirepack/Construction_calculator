@@ -86,10 +86,12 @@ fun formulaTopic(formulaId: String) = "formula:$formulaId"
 
 private val QUICK_FORMULA_CHIPS = listOf(
     "ohms-law" to "Ohm's Law",
+    "continuous-load" to "80% Breaker",
     "power-single-phase" to "1φ Power",
     "power-three-phase" to "3φ Power",
     "motor-current-three-phase" to "3φ Motor",
-    "motor-current-single-phase" to "1φ Motor",
+    "short-circuit-current" to "Fault Isc",
+    "btu-watts" to "BTU ↔ kW",
     "transformer-three-phase" to "3φ Xfmr",
 )
 
@@ -163,8 +165,8 @@ fun FormulasScreen(host: ToolHost) {
         }),
     ) { padding ->
         Column(
-            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SegmentedChoice(
                 options = FormulasMode.entries,
@@ -360,9 +362,13 @@ fun FormulasScreen(host: ToolHost) {
                     Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FlowRow(
+                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         formula.relations.forEach { r ->
-                            Text(r.expression, style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif)
+                            Text(r.expression, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Serif)
                         }
                     }
                 }

@@ -478,8 +478,150 @@ object FormulaCatalog {
         keywords = listOf("efficiency", "losses", "heat", "input", "output"),
     )
 
+    private val continuousLoad = Formula(
+        id = "continuous-load",
+        title = "Continuous load & 80% breaker limit",
+        group = FormulaGroup.BASICS,
+        summary = "NEC 125% OCPD sizing and 80% max continuous current for standard breakers.",
+        variables = listOf(
+            i("I", "I", "Continuous load current"),
+            i("OCPD", "OCPD", "Breaker / fuse rating"),
+        ),
+        relations = listOf(
+            relation("OCPD = I × 1.25  (I = OCPD × 0.80)", "OCPD", "I") {
+                solve("OCPD") { it["I"] * 1.25 }
+                solve("I") { it["OCPD"] * 0.80 }
+            },
+        ),
+        notes = listOf("Standard (non-100% rated) breakers may carry up to 80% of their rating continuously (${CodeRule.BRANCH_CONDUCTOR_CONTINUOUS.cite})."),
+        keywords = listOf("continuous", "80%", "125%", "breaker", "ocpd", "nec 210.20", "max amps"),
+    )
+
+    private val shortCircuitCurrent = Formula(
+        id = "short-circuit-current",
+        title = "Transformer fault current (3φ Isc)",
+        group = FormulaGroup.MOTORS_TRANSFORMERS,
+        summary = "Point-to-point available symmetrical fault current at a 3-phase transformer secondary.",
+        variables = listOf(
+            s(unit = 1),
+            v(name = "Secondary line-to-line voltage"),
+            percent("Z", "%Z", "Transformer impedance", hint = "Nameplate %Z, e.g. 2.5 to 5.75"),
+            i("IFLA", "I_FLA", "Secondary full-load amps"),
+            Variable("ISC", "I_sc", "Available fault current", CURRENT, amps, defaultUnit = 2),
+        ),
+        relations = listOf(
+            relation("I_FLA = S ÷ (√3 × V)", "IFLA", "S", "V") {
+                solve("IFLA") { it["S"] / (SQRT3 * it["V"]) }
+                solve("S") { SQRT3 * it["V"] * it["IFLA"] }
+                solve("V") { it["S"] / (SQRT3 * it["IFLA"]) }
+            },
+            relation("I_sc = I_FLA ÷ (%Z ÷ 100)", "ISC", "IFLA", "Z") {
+                solve("ISC") { it["IFLA"] / (it["Z"] / 100.0) }
+                solve("IFLA") { it["ISC"] * (it["Z"] / 100.0) }
+                solve("Z") { it["IFLA"] / it["ISC"] * 100.0 }
+            },
+        ),
+        notes = listOf("Assumes an infinite primary utility bus (conservative upper bound at the transformer terminals). Use for quick AIC / SCCR checks."),
+        keywords = listOf("fault current", "short circuit", "aic", "sccr", "isc", "kaic", "impedance", "transformer"),
+    )
+
+    private val btuWatts = Formula(
+        id = "btu-watts",
+        title = "HVAC & electric heat (BTU/h, tons, kW)",
+        group = FormulaGroup.ENERGY,
+        summary = "Convert between electric power (W/kW), heat output (BTU/h), and cooling tons.",
+        variables = listOf(
+            p(unit = 1),
+            Variable("BTU", "BTU/h", "Heat rate", POWER, listOf(FormulaUnit("BTU/h"), FormulaUnit("kBTU/h", 1e3))),
+            Variable("TONS", "Tons", "Refrigeration tons", RATIO, listOf(FormulaUnit("tons")), hint = "1 ton = 12,000 BTU/h"),
+        ),
+        relations = listOf(
+            relation("BTU/h = W × 3.41214", "BTU", "P") {
+                solve("BTU") { it["P"] * 3.41214 }
+                solve("P") { it["BTU"] / 3.41214 }
+            },
+            relation("Tons = BTU/h ÷ 12,000", "TONS", "BTU") {
+                solve("TONS") { it["BTU"] / 12_000.0 }
+                solve("BTU") { it["TONS"] * 12_000.0 }
+            },
+        ),
+        notes = listOf("For resistance heaters, 1 kW = 3,412 BTU/h. Heat pumps and AC units multiply electrical input by COP / EER."),
+        keywords = listOf("btu", "hvac", "heat", "heater", "tons", "cooling", "strip heat", "kw"),
+    )
+
+    private val freqUnits = listOf(FormulaUnit("Hz"), FormulaUnit("kHz", 1e3))
+    private val henryUnits = listOf(FormulaUnit("H"), FormulaUnit("mH", 1e-3), FormulaUnit("µH", 1e-6))
+    private val faradUnits = listOf(FormulaUnit("F"), FormulaUnit("µF", 1e-6), FormulaUnit("nF", 1e-9))
+
+    private val inductiveReactance = Formula(
+        id = "inductive-reactance",
+        title = "Inductive reactance (XL)",
+        group = FormulaGroup.CIRCUITS,
+        summary = "Reactance of an inductor or coil at a given frequency.",
+        variables = listOf(
+            Variable("F", "f", "Frequency", FREQUENCY, freqUnits, default = 60.0),
+            Variable("L", "L", "Inductance", INDUCTANCE, henryUnits, defaultUnit = 1),
+            r("XL", "XL", "Inductive reactance"),
+        ),
+        relations = listOf(
+            relation("XL = 2π × f × L", "XL", "F", "L") {
+                solve("XL") { 2.0 * PI * it["F"] * it["L"] }
+                solve("L") { it["XL"] / (2.0 * PI * it["F"]) }
+                solve("F") { it["XL"] / (2.0 * PI * it["L"]) }
+            },
+        ),
+        keywords = listOf("reactance", "inductive", "xl", "inductor", "coil", "henry"),
+    )
+
+    private val capacitiveReactance = Formula(
+        id = "capacitive-reactance",
+        title = "Capacitive reactance (XC)",
+        group = FormulaGroup.CIRCUITS,
+        summary = "Reactance of a capacitor at a given frequency.",
+        variables = listOf(
+            Variable("F", "f", "Frequency", FREQUENCY, freqUnits, default = 60.0),
+            Variable("C", "C", "Capacitance", CAPACITANCE, faradUnits, defaultUnit = 1),
+            r("XC", "XC", "Capacitive reactance"),
+        ),
+        relations = listOf(
+            relation("XC = 1 ÷ (2π × f × C)", "XC", "F", "C") {
+                solve("XC") { 1.0 / (2.0 * PI * it["F"] * it["C"]) }
+                solve("C") { 1.0 / (2.0 * PI * it["F"] * it["XC"]) }
+                solve("F") { 1.0 / (2.0 * PI * it["C"] * it["XC"]) }
+            },
+        ),
+        keywords = listOf("reactance", "capacitive", "xc", "capacitor", "farad", "microfarad"),
+    )
+
+    private val resonantFrequency = Formula(
+        id = "resonant-frequency",
+        title = "LC resonant frequency",
+        group = FormulaGroup.CIRCUITS,
+        summary = "Resonant frequency of an inductor-capacitor circuit or harmonic filter.",
+        variables = listOf(
+            Variable("F", "f", "Resonant frequency", FREQUENCY, freqUnits),
+            Variable("L", "L", "Inductance", INDUCTANCE, henryUnits, defaultUnit = 1),
+            Variable("C", "C", "Capacitance", CAPACITANCE, faradUnits, defaultUnit = 1),
+        ),
+        relations = listOf(
+            relation("f = 1 ÷ (2π × √(L × C))", "F", "L", "C") {
+                solve("F") { 1.0 / (2.0 * PI * sqrt(it["L"] * it["C"])) }
+                solve("L") {
+                    val w = 2.0 * PI * it["F"]
+                    1.0 / (w * w * it["C"])
+                }
+                solve("C") {
+                    val w = 2.0 * PI * it["F"]
+                    1.0 / (w * w * it["L"])
+                }
+            },
+        ),
+        keywords = listOf("resonance", "resonant", "lc", "filter", "harmonics", "frequency"),
+    )
+
     val all: List<Formula> = listOf(
         ohmsLaw,
+        continuousLoad,
         voltageDrop(threePhase = false),
         voltageDrop(threePhase = true),
         acPower(threePhase = false),
@@ -492,9 +634,14 @@ object FormulaCatalog {
         transformer(threePhase = true),
         transformer(threePhase = false),
         transformerRatio,
+        shortCircuitCurrent,
         impedance,
+        inductiveReactance,
+        capacitiveReactance,
+        resonantFrequency,
         resistors,
         resistanceTemperature,
+        btuWatts,
         energy,
         efficiency,
     )

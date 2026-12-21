@@ -175,6 +175,33 @@ class FormulaCatalogTest {
     }
 
     @Test
+    fun continuousLoadFaultCurrentHvacAndReactance() {
+        val cont = solve("continuous-load", "OCPD" to 20.0)
+        assertNear(16.0, cont.values["I"])
+        assertNear(25.0, solve("continuous-load", "I" to 20.0).values["OCPD"])
+
+        // 75 kVA, 208 V 3φ, 2.5% Z → I_FLA = 208.18 A, I_sc = 8,327.2 A
+        val isc = solve("short-circuit-current", "S" to 75_000.0, "V" to 208.0, "Z" to 2.5)
+        assertNear(75_000.0 / (sqrt(3.0) * 208.0), isc.values["IFLA"])
+        assertNear(75_000.0 / (sqrt(3.0) * 208.0) / 0.025, isc.values["ISC"])
+
+        // 10 kW electric heater → 34,121.4 BTU/h → 2.843 tons
+        val hvac = solve("btu-watts", "P" to 10_000.0)
+        assertNear(34_121.4, hvac.values["BTU"])
+        assertNear(34_121.4 / 12_000.0, hvac.values["TONS"])
+
+        // 60 Hz, 0.1 H → XL = 37.699 Ω; 60 Hz, 100 µF → XC = 26.526 Ω
+        val xl = solve("inductive-reactance", "F" to 60.0, "L" to 0.1)
+        assertNear(2.0 * Math.PI * 60.0 * 0.1, xl.values["XL"])
+        val xc = solve("capacitive-reactance", "F" to 60.0, "C" to 100e-6)
+        assertNear(1.0 / (2.0 * Math.PI * 60.0 * 100e-6), xc.values["XC"])
+
+        // LC resonance: 10 mH & 100 µF → 159.155 Hz
+        val res = solve("resonant-frequency", "L" to 10e-3, "C" to 100e-6)
+        assertNear(1.0 / (2.0 * Math.PI * sqrt(10e-3 * 100e-6)), res.values["F"])
+    }
+
+    @Test
     fun everyFormulaHasUniqueIdsAndSolvableVariables() {
         FormulaCatalog.all.forEach { f ->
             f.variables.forEach { v ->
