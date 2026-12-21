@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.thedirepack.constructioncalc.core.electrical.ConduitTable
 import com.thedirepack.constructioncalc.feature.conduitbending.domain.Pipe3DPath
 import com.thedirepack.constructioncalc.feature.conduitbending.domain.StickPlan
 import com.thedirepack.constructioncalc.feature.conduitbending.domain.Vec3
@@ -81,29 +82,37 @@ internal fun pipe3DDescription(plan: StickPlan): String {
         return "3D preview of an unbent ${plan.stickLengthDouble.fmt()} inch conduit stick. Enter bend measurements to preview the bent pipe."
     }
     return "3D preview of ${plan.bendResults.count { it.hasResults }} bend group(s), " +
-        "total ${plan.totalDegrees.fmt()} degrees, cut length ${plan.cutLengthDouble.fmt()} inches."
+        "total ${plan.totalDegrees.fmt()} degrees, bend radius ${plan.centerlineRadiusIn.fmt()} inches, " +
+        "cut length ${plan.cutLengthDouble.fmt()} inches."
+}
+
+private fun approximateOuterDiameterIn(plan: StickPlan): Double {
+    val id = ConduitTable.find(plan.conduit, plan.conduitSize)?.internalDiameterIn
+    return if (id != null) id + 0.14 else (plan.conduitSize.inches + 0.22).coerceAtLeast(0.65)
 }
 
 /**
- * Interactive 3D metallic conduit preview with floor reference grid, drop shadow, bend mark
- * bands, and a Full-Screen pinch-to-zoom viewer.
+ * Interactive 3D CAD conduit preview showing true circular bend radii, scaled conduit diameter,
+ * floor grid, dimension lines (run, rise, bend radius, mark spacing), and a Full-Screen viewer.
  */
 @Composable
 fun Pipe3DPreview(
     path: Pipe3DPath,
     plan: StickPlan,
     modifier: Modifier = Modifier,
-    canvasHeight: Dp = 148.dp,
+    canvasHeight: Dp = 160.dp,
 ) {
     var yawDeg by rememberSaveable { mutableFloatStateOf(PreviewViewPreset.ISO.yawDeg) }
     var pitchDeg by rememberSaveable { mutableFloatStateOf(PreviewViewPreset.ISO.pitchDeg) }
     var fullScreen by rememberSaveable { mutableStateOf(false) }
 
     val primaryColor = MaterialTheme.colorScheme.primary
+    val onSurface = MaterialTheme.colorScheme.onSurface
     val surfaceColor = MaterialTheme.colorScheme.surface
-    val variantBg = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
+    val variantBg = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.50f)
     val softInk = MaterialTheme.colorScheme.onSurfaceVariant
     val markColor = MaterialTheme.colorScheme.tertiary
+    val dimColor = MaterialTheme.colorScheme.secondary
     val errorColor = MaterialTheme.colorScheme.error
     val measurer = rememberTextMeasurer()
 
@@ -129,18 +138,21 @@ fun Pipe3DPreview(
                     }
                     .semantics { contentDescription = pipe3DDescription(plan) },
             ) {
-                drawRealisticConduit3D(
+                drawConduitCad3D(
                     path = path,
                     plan = plan,
                     yawDeg = yawDeg,
                     pitchDeg = pitchDeg,
                     zoom = 1f,
                     focusBends = plan.hasResults,
-                    showCallouts = false,
+                    showDims = true,
+                    fullDetail = false,
                     primaryColor = primaryColor,
+                    onSurface = onSurface,
                     surfaceColor = surfaceColor,
                     softInk = softInk,
                     markColor = markColor,
+                    dimColor = dimColor,
                     errorColor = errorColor,
                     measurer = measurer,
                 )
@@ -167,9 +179,13 @@ fun Pipe3DPreview(
             )
 
             Text(
-                if (!plan.hasResults) "Enter bend below" else "Drag to orbit",
+                if (!plan.hasResults) {
+                    "Enter bend below"
+                } else {
+                    "R ${plan.centerlineRadiusIn.fmt()}\" · Drag"
+                },
                 style = MaterialTheme.typography.labelSmall,
-                color = softInk.copy(alpha = 0.8f),
+                color = softInk.copy(alpha = 0.85f),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -232,10 +248,14 @@ private fun Pipe3DFullScreenDialog(
 ) {
     var zoom by rememberSaveable { mutableFloatStateOf(1f) }
     var focusBends by rememberSaveable { mutableStateOf(true) }
+    var showDims by rememberSaveable { mutableStateOf(true) }
+
     val primaryColor = MaterialTheme.colorScheme.primary
+    val onSurface = MaterialTheme.colorScheme.onSurface
     val surfaceColor = MaterialTheme.colorScheme.surface
     val softInk = MaterialTheme.colorScheme.onSurfaceVariant
     val markColor = MaterialTheme.colorScheme.tertiary
+    val dimColor = MaterialTheme.colorScheme.secondary
     val errorColor = MaterialTheme.colorScheme.error
     val measurer = rememberTextMeasurer()
 
@@ -259,12 +279,12 @@ private fun Pipe3DFullScreenDialog(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "3D Conduit Preview",
+                            "${plan.conduitSize.label}\" ${plan.conduit.code} · 3D Dimensions",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
                         val subtitle = if (plan.hasResults) {
-                            "${path.bends.size} bend(s) · ${plan.totalDegrees.fmt()}° total · Cut ${plan.cutLengthDouble.fmt()}\""
+                            "${path.bends.size} bend(s) · ${plan.totalDegrees.fmt()}° · R ${plan.centerlineRadiusIn.fmt()}\" · Cut ${plan.cutLengthDouble.fmt()}\""
                         } else {
                             "Unbent ${plan.stickLengthDouble.fmt()}\" stick · Drag to orbit, pinch to zoom"
                         }
@@ -284,7 +304,7 @@ private fun Pipe3DFullScreenDialog(
                     Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f)),
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.40f)),
                 ) {
                     Canvas(
                         Modifier
@@ -292,7 +312,7 @@ private fun Pipe3DFullScreenDialog(
                             .pointerInput(Unit) {
                                 detectTransformGestures { _, pan, gestureZoom, _ ->
                                     if (gestureZoom != 1f) {
-                                        zoom = (zoom * gestureZoom).coerceIn(0.6f, 3.2f)
+                                        zoom = (zoom * gestureZoom).coerceIn(0.6f, 3.5f)
                                     }
                                     if (pan != Offset.Zero) {
                                         val nextYaw = (yawDeg + pan.x * 0.42f) % 360f
@@ -303,18 +323,21 @@ private fun Pipe3DFullScreenDialog(
                             }
                             .semantics { contentDescription = pipe3DDescription(plan) },
                     ) {
-                        drawRealisticConduit3D(
+                        drawConduitCad3D(
                             path = path,
                             plan = plan,
                             yawDeg = yawDeg,
                             pitchDeg = pitchDeg,
                             zoom = zoom,
                             focusBends = focusBends && plan.hasResults,
-                            showCallouts = true,
+                            showDims = showDims,
+                            fullDetail = true,
                             primaryColor = primaryColor,
+                            onSurface = onSurface,
                             surfaceColor = surfaceColor,
                             softInk = softInk,
                             markColor = markColor,
+                            dimColor = dimColor,
                             errorColor = errorColor,
                             measurer = measurer,
                         )
@@ -332,10 +355,19 @@ private fun Pipe3DFullScreenDialog(
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
+                            .horizontalScroll(rememberScrollState())
                             .padding(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        FilterChip(
+                            selected = showDims,
+                            onClick = { showDims = !showDims },
+                            label = { Text("Dims") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                            ),
+                        )
                         if (plan.hasResults && path.remainingPoints.size > 1) {
                             FilterChip(
                                 selected = !focusBends,
@@ -363,7 +395,7 @@ private fun Pipe3DFullScreenDialog(
                     }
                 }
 
-                // Bottom tape-measure bend marks legend
+                // Bottom bend marks & radius legend
                 if (path.bends.isNotEmpty()) {
                     Row(
                         Modifier
@@ -387,7 +419,7 @@ private fun Pipe3DFullScreenDialog(
                                         color = markColor,
                                     )
                                     Text(
-                                        "@ ${bend.positionOnStickIn.fmt()}\" · R ${bend.radiusIn.fmt()}\"",
+                                        "Mark ${bend.positionOnStickIn.fmt()}\" · R ${bend.radiusIn.fmt()}\"",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = softInk,
                                     )
@@ -401,18 +433,21 @@ private fun Pipe3DFullScreenDialog(
     }
 }
 
-private fun DrawScope.drawRealisticConduit3D(
+private fun DrawScope.drawConduitCad3D(
     path: Pipe3DPath,
     plan: StickPlan,
     yawDeg: Float,
     pitchDeg: Float,
     zoom: Float,
     focusBends: Boolean,
-    showCallouts: Boolean,
+    showDims: Boolean,
+    fullDetail: Boolean,
     primaryColor: Color,
+    onSurface: Color,
     surfaceColor: Color,
     softInk: Color,
     markColor: Color,
+    dimColor: Color,
     errorColor: Color,
     measurer: TextMeasurer,
 ) {
@@ -436,7 +471,7 @@ private fun DrawScope.drawRealisticConduit3D(
     val fMaxZ = framedPoints.maxOfOrNull { it.z } ?: path.maxBounds.z
 
     val center = Vec3((fMinX + fMaxX) * 0.5, (fMinY + fMaxY) * 0.5, (fMinZ + fMaxZ) * 0.5)
-    val floorZ = fMinZ - 2.0
+    val floorZ = fMinZ - 1.5
 
     fun projectRaw(p: Vec3): ProjectedVec3 {
         val q = p - center
@@ -451,6 +486,12 @@ private fun DrawScope.drawRealisticConduit3D(
 
     val allPoints = buildList {
         addAll(framedPoints)
+        if (showDims) {
+            if (fullDetail) path.bends.forEach { add(it.arcCenter) }
+            // Keep right-side vertical rise dimension (fMaxX + 2.5) and front run dimension (fMinY - 2.5) inside viewport
+            add(Vec3(fMaxX + 3.0, fMaxY, fMaxZ))
+            add(Vec3(fMinX, fMinY - 2.8, floorZ))
+        }
         add(Vec3(fMinX, fMinY, floorZ))
         add(Vec3(fMaxX, fMaxY, floorZ))
         if (!focusBends) {
@@ -464,9 +505,9 @@ private fun DrawScope.drawRealisticConduit3D(
     val minSY = rawProj.minOf { it.sy }
     val maxSY = rawProj.maxOf { it.sy }
 
-    val padH = if (showCallouts) 44.dp.toPx() else 28.dp.toPx()
-    val padTop = if (showCallouts) 42.dp.toPx() else 24.dp.toPx()
-    val padBottom = if (showCallouts) 60.dp.toPx() else 34.dp.toPx()
+    val padH = if (fullDetail) 48.dp.toPx() else 30.dp.toPx()
+    val padTop = if (fullDetail) 44.dp.toPx() else 28.dp.toPx()
+    val padBottom = if (fullDetail) 68.dp.toPx() else 36.dp.toPx()
     val availW = (size.width - padH * 2f).coerceAtLeast(24f)
     val availH = (size.height - padTop - padBottom).coerceAtLeast(24f)
 
@@ -486,13 +527,40 @@ private fun DrawScope.drawRealisticConduit3D(
         ) to pr.depth
     }
 
-    // 1. Floor reference grid (6" or 12" squares) for immediate 3D spatial grounding
+    // Helper: draw a crisp CAD dimension line with extension ticks and centered text
+    val dimStyle = TextStyle(
+        fontSize = if (fullDetail) 11.sp else 9.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = dimColor,
+    )
+    fun drawDimLine(pA: Vec3, pB: Vec3, label: String, color: Color = dimColor, tickPx: Float = 5.dp.toPx()) {
+        val (a, _) = toOffset(pA)
+        val (b, _) = toOffset(pB)
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val len = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (len < 16f) return
+        val nx = -dy / len
+        val ny = dx / len
+        val stroke = 1.25.dp.toPx()
+        drawLine(color.copy(alpha = 0.85f), a, b, strokeWidth = stroke)
+        drawLine(color.copy(alpha = 0.85f), Offset(a.x - nx * tickPx, a.y - ny * tickPx), Offset(a.x + nx * tickPx, a.y + ny * tickPx), strokeWidth = stroke)
+        drawLine(color.copy(alpha = 0.85f), Offset(b.x - nx * tickPx, b.y - ny * tickPx), Offset(b.x + nx * tickPx, b.y + ny * tickPx), strokeWidth = stroke)
+
+        val layout = measurer.measure(label, dimStyle.copy(color = color))
+        val mid = Offset((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f)
+        val tx = (mid.x - layout.size.width / 2f).coerceIn(4f, size.width - layout.size.width - 4f)
+        val ty = (mid.y - layout.size.height - 3.dp.toPx()).coerceIn(4f, size.height - layout.size.height - 4f)
+        drawText(layout, topLeft = Offset(tx, ty))
+    }
+
+    // 1. Floor reference grid (6" or 12" squares)
     val gridStep = if (focusBends && (fMaxX - fMinX) < 36.0) 6.0 else 12.0
     val gx0 = floor((fMinX - gridStep) / gridStep) * gridStep
     val gx1 = ceil((max(fMinX + gridStep * 2, fMaxX) + gridStep) / gridStep) * gridStep
     val gy0 = floor((fMinY - gridStep) / gridStep) * gridStep
     val gy1 = ceil((fMaxY + gridStep) / gridStep) * gridStep
-    val gridColor = softInk.copy(alpha = 0.14f)
+    val gridColor = softInk.copy(alpha = 0.13f)
     val gridStroke = 1.dp.toPx()
 
     var xLine = gx0
@@ -512,35 +580,21 @@ private fun DrawScope.drawRealisticConduit3D(
         yLine += gridStep
     }
 
-    // 2. Soft drop shadow projected onto floorZ for true 3D elevation perception
-    val tubeWidth = if (showCallouts) {
-        (scale * 1.15f).coerceIn(7.dp.toPx(), 18.dp.toPx())
-    } else {
-        (scale * 0.95f).coerceIn(5.5.dp.toPx(), 11.dp.toPx())
-    }
-    val shadowColor = Color.Black.copy(alpha = 0.13f)
+    // 2. True-to-scale conduit outer diameter
+    val odIn = approximateOuterDiameterIn(plan)
+    val tubeWidth = (odIn * scale).toFloat().coerceIn(
+        if (fullDetail) 6.dp.toPx() else 5.dp.toPx(),
+        if (fullDetail) 26.dp.toPx() else 14.dp.toPx(),
+    )
+
+    // Subtle floor shadow for 3D elevation depth
+    val shadowColor = Color.Black.copy(alpha = 0.12f)
     for (i in 0 until path.points.size - 1) {
         val a = path.points[i]
         val b = path.points[i + 1]
         val (sa, _) = toOffset(Vec3(a.x, a.y, floorZ))
         val (sb, _) = toOffset(Vec3(b.x, b.y, floorZ))
-        drawLine(shadowColor, sa, sb, strokeWidth = tubeWidth * 0.95f, cap = StrokeCap.Round)
-    }
-
-    // Subtle elevation drop-lines at bends & endpoints when lifted above floor
-    val dropDash = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
-    val dropColor = softInk.copy(alpha = 0.25f)
-    val elevationPoints = buildList {
-        path.points.firstOrNull()?.let(::add)
-        path.points.lastOrNull()?.let(::add)
-        path.bends.forEach { add(it.centerPoint) }
-    }
-    elevationPoints.forEach { pt ->
-        if (pt.z - floorZ > 2.5) {
-            val (topOff, _) = toOffset(pt)
-            val (botOff, _) = toOffset(Vec3(pt.x, pt.y, floorZ))
-            drawLine(dropColor, topOff, botOff, strokeWidth = 1.dp.toPx(), pathEffect = dropDash)
-        }
+        drawLine(shadowColor, sa, sb, strokeWidth = tubeWidth * 0.85f, cap = StrokeCap.Round)
     }
 
     // 3. Collect conduit segments and painter-sort back-to-front
@@ -557,17 +611,17 @@ private fun DrawScope.drawRealisticConduit3D(
     }
     segments.sortBy { it.depth }
 
-    // Realistic galvanized EMT / metallic steel shading palette
-    val rimColor = if (plan.overflowsStick) errorColor.copy(alpha = 0.95f) else Color(0xFF333D4B)
-    val bodyColor = if (plan.overflowsStick) errorColor.copy(alpha = 0.85f) else Color(0xFF7D8B9B)
-    val sheenColor = if (plan.overflowsStick) Color(0xFFFFB4AB) else Color(0xFFC2CDD9)
-    val specularColor = Color.White.copy(alpha = 0.72f)
+    // Clean technical CAD conduit shading (crisp contour + smooth cylindrical core + centerline)
+    val edgeColor = if (plan.overflowsStick) errorColor else onSurface.copy(alpha = 0.78f)
+    val coreColor = if (plan.overflowsStick) errorColor.copy(alpha = 0.72f) else primaryColor.copy(alpha = 0.86f)
+    val highlightColor = surfaceColor.copy(alpha = 0.35f)
     val dashEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
 
+    // Three-pass seamless tubing (contours -> core -> highlight) so bend arcs have zero joint rings
     for (seg in segments) {
         if (seg.remaining) {
             drawLine(
-                color = softInk.copy(alpha = 0.45f),
+                color = softInk.copy(alpha = 0.40f),
                 start = seg.a,
                 end = seg.b,
                 strokeWidth = tubeWidth * 0.72f,
@@ -575,48 +629,127 @@ private fun DrawScope.drawRealisticConduit3D(
                 pathEffect = dashEffect,
             )
         } else if (plan.hasResults) {
-            // Compute perpendicular light-shift vector so specular highlight sits on top-left of cylinder
-            val dx = seg.b.x - seg.a.x
-            val dy = seg.b.y - seg.a.y
-            val len = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
-            // Normal pointing generally "up-left"
-            var nx = -dy / len
-            var ny = dx / len
-            if (ny > 0f) {
-                nx = -nx
-                ny = -ny
-            }
-            val sheenShift = Offset(nx * tubeWidth * 0.14f, ny * tubeWidth * 0.14f)
-            val specShift = Offset(nx * tubeWidth * 0.24f, ny * tubeWidth * 0.24f)
-
-            drawLine(rimColor, seg.a, seg.b, strokeWidth = tubeWidth + 2.2.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(bodyColor, seg.a, seg.b, strokeWidth = tubeWidth, cap = StrokeCap.Round)
-            drawLine(sheenColor, seg.a + sheenShift, seg.b + sheenShift, strokeWidth = tubeWidth * 0.48f, cap = StrokeCap.Round)
-            drawLine(specularColor, seg.a + specShift, seg.b + specShift, strokeWidth = (tubeWidth * 0.17f).coerceAtLeast(1.4.dp.toPx()), cap = StrokeCap.Round)
+            drawLine(edgeColor, seg.a, seg.b, strokeWidth = tubeWidth + 2.dp.toPx(), cap = StrokeCap.Round)
         } else {
-            drawLine(rimColor.copy(alpha = 0.7f), seg.a, seg.b, strokeWidth = tubeWidth + 1.5.dp.toPx(), cap = StrokeCap.Round)
-            drawLine(bodyColor.copy(alpha = 0.75f), seg.a, seg.b, strokeWidth = tubeWidth * 0.9f, cap = StrokeCap.Round)
-            drawLine(specularColor.copy(alpha = 0.45f), seg.a, seg.b, strokeWidth = 1.4.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(edgeColor.copy(alpha = 0.55f), seg.a, seg.b, strokeWidth = tubeWidth + 1.5.dp.toPx(), cap = StrokeCap.Round)
+        }
+    }
+    for (seg in segments) {
+        if (!seg.remaining) {
+            if (plan.hasResults) {
+                drawLine(coreColor, seg.a, seg.b, strokeWidth = tubeWidth, cap = StrokeCap.Round)
+            } else {
+                drawLine(softInk.copy(alpha = 0.45f), seg.a, seg.b, strokeWidth = tubeWidth * 0.88f, cap = StrokeCap.Round)
+            }
+        }
+    }
+    if (plan.hasResults) {
+        for (seg in segments) {
+            if (!seg.remaining) {
+                drawLine(highlightColor, seg.a, seg.b, strokeWidth = (tubeWidth * 0.24f).coerceAtLeast(1.4.dp.toPx()), cap = StrokeCap.Round)
+            }
         }
     }
 
     val labelStyle = TextStyle(
-        fontSize = if (showCallouts) 11.sp else 10.sp,
+        fontSize = if (fullDetail) 11.sp else 9.5.sp,
         fontWeight = FontWeight.SemiBold,
         color = softInk,
     )
 
-    // 4. Tape-measure bend mark rings + callouts
+    // 4. Bend radius geometry (arc center + dashed radius lines + tangent points) & CAD Dimensions
+    if (plan.hasResults && showDims) {
+        val radiusDash = PathEffect.dashPathEffect(floatArrayOf(6f, 5f))
+        val guideDash = PathEffect.dashPathEffect(floatArrayOf(3f, 5f))
+
+        // Bend radius visualization (show for first bend in compact, all bends in full screen)
+        val bendsForRadius = if (fullDetail) path.bends else path.bends.take(1)
+        bendsForRadius.forEach { bend ->
+            val (centerOff, _) = toOffset(bend.arcCenter)
+            val (midOff, _) = toOffset(bend.centerPoint)
+            val (startOff, _) = toOffset(bend.startPoint)
+            val (endOff, _) = toOffset(bend.endPoint)
+
+            // Tangent transition ticks at arc start/end
+            drawCircle(surfaceColor, radius = 2.6.dp.toPx(), center = startOff)
+            drawCircle(surfaceColor, radius = 2.6.dp.toPx(), center = endOff)
+
+            if (fullDetail) {
+                // Faint radial construction lines to arc start & end so the circular arc is unmistakable
+                drawLine(markColor.copy(alpha = 0.24f), centerOff, startOff, strokeWidth = 1.dp.toPx(), pathEffect = guideDash)
+                drawLine(markColor.copy(alpha = 0.24f), centerOff, endOff, strokeWidth = 1.dp.toPx(), pathEffect = guideDash)
+            }
+
+            // Radius line from true center of curvature to bend arc midpoint
+            drawLine(markColor.copy(alpha = 0.78f), centerOff, midOff, strokeWidth = 1.3.dp.toPx(), pathEffect = radiusDash)
+            // Center of curvature crosshair (+)
+            val ch = 4.dp.toPx()
+            drawLine(markColor, Offset(centerOff.x - ch, centerOff.y), Offset(centerOff.x + ch, centerOff.y), strokeWidth = 1.3.dp.toPx())
+            drawLine(markColor, Offset(centerOff.x, centerOff.y - ch), Offset(centerOff.x, centerOff.y + ch), strokeWidth = 1.3.dp.toPx())
+
+            // Radius dimension text
+            val rLayout = measurer.measure("R ${bend.radiusIn.fmt()}\"", dimStyle.copy(color = markColor))
+            val rMid = Offset((centerOff.x + midOff.x) * 0.5f, (centerOff.y + midOff.y) * 0.5f)
+            drawText(
+                rLayout,
+                topLeft = Offset(
+                    (rMid.x - rLayout.size.width / 2f).coerceIn(4f, size.width - rLayout.size.width - 4f),
+                    (rMid.y - rLayout.size.height / 2f).coerceIn(4f, size.height - rLayout.size.height - 4f),
+                ),
+            )
+        }
+
+        // Consecutive bend mark-to-mark / center-to-center spacing (e.g. offset travel)
+        if (fullDetail && path.bends.size >= 2) {
+            for (i in 0 until path.bends.size - 1) {
+                val b1 = path.bends[i]
+                val b2 = path.bends[i + 1]
+                val dist = (b2.centerPoint - b1.centerPoint).length()
+                if (dist > 1.0) {
+                    val lift = Vec3(0.0, 0.0, 2.2)
+                    drawDimLine(b1.centerPoint + lift, b2.centerPoint + lift, "${dist.fmt()}\"", color = dimColor)
+                }
+            }
+        }
+
+        // Overall bounding dimensions of the bent section (Run ΔX, Rise ΔZ, Lateral ΔY)
+        val dxSpan = fMaxX - fMinX
+        val dySpan = fMaxY - fMinY
+        val dzSpan = fMaxZ - fMinZ
+        val extDash = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
+
+        if (dxSpan > 0.5) {
+            val dimY = fMinY - 2.2
+            val p1 = Vec3(fMinX, dimY, floorZ)
+            val p2 = Vec3(fMaxX, dimY, floorZ)
+            drawDimLine(p1, p2, "Run ${dxSpan.fmt()}\"", color = dimColor)
+        }
+        if (dzSpan > 0.25) {
+            val dimX = fMaxX + 2.0
+            val pBot = Vec3(dimX, fMaxY, fMinZ)
+            val pTop = Vec3(dimX, fMaxY, fMaxZ)
+            // Extension lines from pipe min/max Z to vertical dimension line
+            val (topPipe, _) = toOffset(Vec3(fMaxX, fMaxY, fMaxZ))
+            val (topDim, _) = toOffset(pTop)
+            drawLine(dimColor.copy(alpha = 0.4f), topPipe, topDim, strokeWidth = 1.dp.toPx(), pathEffect = extDash)
+            drawDimLine(pBot, pTop, "↑ ${dzSpan.fmt()}\"", color = dimColor)
+        }
+        if (fullDetail && dySpan > 0.25) {
+            val dimX = fMinX - 2.0
+            drawDimLine(Vec3(dimX, fMinY, floorZ), Vec3(dimX, fMaxY, floorZ), "↔ ${dySpan.fmt()}\"", color = dimColor)
+        }
+    }
+
+    // 5. Bend mark rings & angle/position callouts
     if (plan.hasResults) {
         path.bends.forEachIndexed { idx, bendArc ->
             val (pt, _) = toOffset(bendArc.centerPoint)
-            val bandR = (tubeWidth * 0.56f).coerceIn(4.dp.toPx(), 9.dp.toPx())
+            val bandR = (tubeWidth * 0.45f).coerceIn(3.5.dp.toPx(), 7.dp.toPx())
             drawCircle(surfaceColor, radius = bandR + 1.4.dp.toPx(), center = pt)
             drawCircle(markColor, radius = bandR, center = pt)
-            drawCircle(surfaceColor, radius = bandR * 0.36f, center = pt)
 
-            if (showCallouts || path.bends.size <= 3) {
-                val tag = if (showCallouts) {
+            if (fullDetail || path.bends.size <= 3) {
+                val tag = if (fullDetail) {
                     "${bendArc.markLabel.ifBlank { "B${idx + 1}" }} ${bendArc.angleDeg.fmt()}° @ ${bendArc.positionOnStickIn.fmt()}\""
                 } else {
                     "${bendArc.angleDeg.fmt()}°"
@@ -633,16 +766,19 @@ private fun DrawScope.drawRealisticConduit3D(
         }
     }
 
-    // 5. Metallic hollow conduit end caps (End A and End B)
+    // 6. Conduit end caps (End A and End B)
     val startPoint = path.points.firstOrNull() ?: Vec3.ZERO
-    val endPoint = path.remainingPoints.lastOrNull() ?: path.points.lastOrNull() ?: startPoint
+    val endPoint = if (focusBends) {
+        path.points.lastOrNull() ?: startPoint
+    } else {
+        path.remainingPoints.lastOrNull() ?: path.points.lastOrNull() ?: startPoint
+    }
     val (endAOff, _) = toOffset(startPoint)
     val (endBOff, _) = toOffset(endPoint)
-    val capR = (tubeWidth * 0.52f).coerceIn(3.5.dp.toPx(), 8.dp.toPx())
+    val capR = (tubeWidth * 0.46f).coerceIn(3.dp.toPx(), 7.dp.toPx())
 
-    // End A (measurement zero)
-    drawCircle(primaryColor, radius = capR + 1.5.dp.toPx(), center = endAOff)
-    drawCircle(Color(0xFF1F2630), radius = capR * 0.62f, center = endAOff)
+    drawCircle(primaryColor, radius = capR + 1.2.dp.toPx(), center = endAOff)
+    drawCircle(surfaceColor, radius = capR * 0.55f, center = endAOff)
     val aLayout = measurer.measure("A (0\")", labelStyle.copy(color = primaryColor))
     drawText(
         aLayout,
@@ -652,21 +788,21 @@ private fun DrawScope.drawRealisticConduit3D(
         ),
     )
 
-    // End B
-    drawCircle(rimColor, radius = capR + 1.dp.toPx(), center = endBOff)
-    drawCircle(Color(0xFF1F2630), radius = capR * 0.62f, center = endBOff)
-    val bLayout = measurer.measure("B", labelStyle)
+    drawCircle(edgeColor, radius = capR + 1.dp.toPx(), center = endBOff)
+    drawCircle(surfaceColor, radius = capR * 0.55f, center = endBOff)
+    val bTag = if (focusBends && plan.hasResults) "Cut ${plan.cutLengthDouble.fmt()}\"" else "B"
+    val bLayout = measurer.measure(bTag, labelStyle)
     drawText(
         bLayout,
         topLeft = Offset(
             (endBOff.x - bLayout.size.width / 2f).coerceIn(4f, size.width - bLayout.size.width - 4f),
-            (endBOff.y + capR + 4.dp.toPx()).coerceIn(2f, size.height - bLayout.size.height - 2f),
+            (endBOff.y - capR - bLayout.size.height - 6.dp.toPx()).coerceIn(2f, size.height - bLayout.size.height - 2f),
         ),
     )
 
-    // 6. Compact 3D orientation triad in bottom-left
+    // 7. Compact 3D orientation triad in bottom-left
     val triadOrigin = Offset(22.dp.toPx(), size.height - 18.dp.toPx())
-    val triadLen = if (showCallouts) 16.dp.toPx() else 12.dp.toPx()
+    val triadLen = if (fullDetail) 16.dp.toPx() else 12.dp.toPx()
     fun triadEnd(dir: Vec3): Offset {
         val x1 = dir.x * cosY - dir.y * sinY
         val y1 = dir.x * sinY + dir.y * cosY

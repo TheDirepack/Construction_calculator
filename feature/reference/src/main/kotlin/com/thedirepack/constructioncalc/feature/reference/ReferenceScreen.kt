@@ -6,10 +6,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,12 +24,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -158,6 +163,25 @@ fun ReferenceScreen(host: ToolHost) {
     }
 }
 
+private val TOP_REF_SECTIONS = listOf(
+    RefSection.CONDUCTORS to "Ampacity",
+    RefSection.RACEWAY to "Conduit",
+    RefSection.BENDING to "Bending",
+)
+
+private fun shortSectionLabel(section: RefSection): String = when (section) {
+    RefSection.FORMULAS -> "Formulas"
+    RefSection.CONDUCTORS -> "Ampacity"
+    RefSection.PROTECTION -> "OCPD & Ground"
+    RefSection.LOADS -> "Loads"
+    RefSection.RACEWAY -> "Conduit"
+    RefSection.BENDING -> "Bending"
+    RefSection.MOTORS -> "Motors"
+    RefSection.DEVICES -> "Devices"
+    RefSection.FIELD -> "Field"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ListScreen(
     host: ToolHost,
@@ -175,12 +199,12 @@ private fun ListScreen(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var showAll by rememberSaveable { mutableStateOf(false) }
+    var selectedSectionName by rememberSaveable { mutableStateOf<String?>(null) }
+    var showSectionSheet by rememberSaveable { mutableStateOf(false) }
+    val selectedSection = selectedSectionName?.let { name -> RefSection.entries.firstOrNull { it.name == name } }
     val tools = LocalTools.current
     val results = remember(query, overrideProfile, activeProfile) {
         withOptionalCodeProfile(overrideProfile) { ReferenceCatalog.search(query) }
-    }
-    val codeLabel = remember(overrideProfile, activeProfile) {
-        withOptionalCodeProfile(overrideProfile) { Code.label }
     }
     val sourceLabels = remember(overrideProfile, activeProfile) {
         withOptionalCodeProfile(overrideProfile) {
@@ -191,38 +215,61 @@ private fun ListScreen(
     ToolScaffold(title = ReferenceTool.title, host = host) { padding ->
         LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), modifier = Modifier.padding(padding)) {
             item {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        label = { Text("Search tables, formulas, topics") },
-                        singleLine = true,
-                        trailingIcon = if (query.isEmpty()) null else ({
-                            IconButton(onClick = { query = "" }) { Icon(painterResource(R.drawable.ic_close), contentDescription = "Clear search") }
-                        }),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            label = { Text("Search tables, NEC, formulas") },
+                            singleLine = true,
+                            trailingIcon = if (query.isEmpty()) null else ({
+                                IconButton(onClick = { query = "" }) { Icon(painterResource(R.drawable.ic_close), contentDescription = "Clear search") }
+                            }),
+                            modifier = Modifier.weight(1f),
+                        )
                         FilterChip(
                             selected = isCodeOverridden,
                             onClick = onOpenCodeDialog,
-                            label = { Text(chipLabel) },
-                        )
-                        Text(
-                            if (isCodeOverridden) "Per-tool override · Tap to change" else "App setting · Tap to override",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            label = { Text(chipLabel, maxLines = 1) },
                         )
                     }
-                    Text(
-                        "Code tables follow $codeLabel. Check which edition your jurisdiction has adopted, and any local amendments.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+
+                    if (query.isBlank() && (toolFilter == null || showAll)) {
+                        val quickSections = remember(selectedSection) {
+                            if (selectedSection == null || TOP_REF_SECTIONS.any { it.first == selectedSection }) {
+                                TOP_REF_SECTIONS
+                            } else {
+                                TOP_REF_SECTIONS.take(2) + (selectedSection to shortSectionLabel(selectedSection))
+                            }
+                        }
+                        FlowRow(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            FilterChip(
+                                selected = selectedSection == null,
+                                onClick = { selectedSectionName = null },
+                                label = { Text("All") },
+                            )
+                            quickSections.forEach { (section, label) ->
+                                FilterChip(
+                                    selected = selectedSection == section,
+                                    onClick = { selectedSectionName = if (selectedSection == section) null else section.name },
+                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                )
+                            }
+                            FilterChip(
+                                selected = false,
+                                onClick = { showSectionSheet = true },
+                                label = { Text("More (${RefSection.entries.size})…") },
+                            )
+                        }
+                    }
                 }
             }
             when {
@@ -252,6 +299,18 @@ private fun ListScreen(
                         )
                     }
                     item { TextButton(onClick = { showAll = true }, Modifier.padding(horizontal = 8.dp)) { Text("Browse everything") } }
+                }
+                selectedSection != null -> {
+                    item(key = "s:" + selectedSection.name) { SectionHeader(selectedSection.label) }
+                    items(ReferenceCatalog.section(selectedSection), key = { "e:" + it.id }) { entry ->
+                        EntryRow(
+                            entry = entry,
+                            favorite = entry.id in favoriteIds,
+                            sourceLabel = sourceLabels[entry.id] ?: entry.source.label,
+                            onOpen = onOpen,
+                            onToggleFavorite = { onToggleFavorite(entry.id) },
+                        )
+                    }
                 }
                 else -> {
                     if (favorites.isNotEmpty()) {
@@ -291,6 +350,37 @@ private fun ListScreen(
                                 onToggleFavorite = { onToggleFavorite(entry.id) },
                             )
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSectionSheet) {
+        ModalBottomSheet(onDismissRequest = { showSectionSheet = false }) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Reference topics", style = MaterialTheme.typography.titleMedium)
+                RefSection.entries.chunked(2).forEach { pair ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pair.forEach { section ->
+                            FilterChip(
+                                selected = selectedSection == section,
+                                onClick = {
+                                    selectedSectionName = section.name
+                                    showSectionSheet = false
+                                },
+                                label = { Text(shortSectionLabel(section), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }
