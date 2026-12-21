@@ -23,6 +23,7 @@ enum class ConversionCategory(val label: String, val kind: ValueKind) {
     SPEED("Speed", ValueKind.NUMBER),
     FLOW("Flow", ValueKind.FLOW),
     ANGLE("Angle", ValueKind.ANGLE),
+    TORQUE("Torque", ValueKind.NUMBER),
     WIRE_SIZE("Wire size (AWG, cmil, mm²)", ValueKind.TEXT),
     RESISTANCE_LENGTH("Resistance per length", ValueKind.NUMBER);
 

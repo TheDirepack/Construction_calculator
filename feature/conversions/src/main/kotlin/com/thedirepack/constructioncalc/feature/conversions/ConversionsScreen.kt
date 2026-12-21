@@ -1,20 +1,29 @@
 package com.thedirepack.constructioncalc.feature.conversions
 
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.thedirepack.constructioncalc.core.ui.tool.toolViewModel
 import com.thedirepack.constructioncalc.core.electrical.ConductorSize
@@ -41,6 +50,19 @@ import com.thedirepack.constructioncalc.feature.conversions.domain.UnitTable
 
 private val SQ_IN_PER_MM2 = Rational.of(64516, 100)
 
+private val TOP_CONVERSION_CATEGORIES = listOf(
+    ConversionCategory.LENGTH,
+    ConversionCategory.WIRE_SIZE,
+    ConversionCategory.POWER,
+)
+
+private fun shortCategoryLabel(category: ConversionCategory): String = when (category) {
+    ConversionCategory.WIRE_SIZE -> "Wire size"
+    ConversionCategory.RESISTANCE_LENGTH -> "Ω / length"
+    else -> category.label
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversionsScreen(host: ToolHost) {
     val vm: ConversionsViewModel = toolViewModel(ConversionsTool.ID, host)
@@ -48,9 +70,27 @@ fun ConversionsScreen(host: ToolHost) {
     val settings = rememberAppSettings()
     val output = remember(inputs, settings) { conversionsOutput(inputs, settings) }
     val results = output.results
+    var showCategorySheet by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(results) {
         if (results.isNotEmpty()) host.publish(results, context = output.summary)
+    }
+
+    fun selectCategory(category: ConversionCategory) {
+        vm.update {
+            it.copy(
+                category = category,
+                fromUnit = UnitTable.defaultUnitId(category, settings.unitSystem),
+            )
+        }
+    }
+
+    val quickCategories = remember(inputs.category) {
+        if (inputs.category in TOP_CONVERSION_CATEGORIES) {
+            TOP_CONVERSION_CATEGORIES
+        } else {
+            TOP_CONVERSION_CATEGORIES.take(2) + inputs.category
+        }
     }
 
     ToolScaffold(
@@ -70,35 +110,77 @@ fun ConversionsScreen(host: ToolHost) {
     ) { padding ->
         Column(
             Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            FlowRow(
+                Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                ConversionCategory.entries.forEach { category ->
+                quickCategories.forEach { category ->
                     FilterChip(
                         selected = category == inputs.category,
-                        onClick = {
-                            vm.update {
-                                it.copy(
-                                    category = category,
-                                    fromUnit = UnitTable.defaultUnitId(category, settings.unitSystem),
-                                )
-                            }
-                        },
-                        label = { Text(category.label) },
+                        onClick = { selectCategory(category) },
+                        label = { Text(shortCategoryLabel(category), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     )
                 }
-            }
-            TextButton(onClick = { host.openTool(ToolIds.FORMULAS, target = ToolTarget.OfTopic("power-three-phase")) }) {
-                Text("Amps ↔ kW ↔ kVA: open Electrical Formulas")
+                FilterChip(
+                    selected = false,
+                    onClick = { showCategorySheet = true },
+                    label = { Text("Other (${ConversionCategory.entries.size})…") },
+                )
             }
             when (inputs.category) {
                 ConversionCategory.WIRE_SIZE -> WireSizeForm(inputs, vm)
                 else -> TableForm(inputs, vm)
             }
             ResultCard(results, notices = output.notices)
+            TextButton(onClick = { host.openTool(ToolIds.FORMULAS, target = ToolTarget.OfTopic("power-three-phase")) }) {
+                Text("Amps ↔ kW ↔ kVA: open Electrical Formulas")
+            }
+        }
+    }
+
+    if (showCategorySheet) {
+        ModalBottomSheet(onDismissRequest = { showCategorySheet = false }) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Conversion category", style = MaterialTheme.typography.titleMedium)
+                val rows = ConversionCategory.entries.chunked(2)
+                rows.forEach { pair ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        pair.forEach { category ->
+                            FilterChip(
+                                selected = category == inputs.category,
+                                onClick = {
+                                    selectCategory(category)
+                                    showCategorySheet = false
+                                },
+                                label = {
+                                    Text(
+                                        shortCategoryLabel(category),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (pair.size == 1) {
+                            androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
         }
     }
 }

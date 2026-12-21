@@ -187,6 +187,14 @@ object UnitTable {
         u("turn", "rev", "Revolutions", n(360)),
     )
 
+    /** Base unit is N·m (1 ft·lbf = 1.3558179483314… N·m; 1 in·lbf = 1/12 ft·lbf). */
+    private val torque = listOf(
+        u("inlbf", "in·lb", "Inch-pounds", JOULE_PER_FT_LBF / n(12)),
+        u("ftlbf", "ft·lb", "Foot-pounds", JOULE_PER_FT_LBF),
+        u("nm", "N·m", "Newton-meters", Rational.ONE),
+        u("kgfm", "kgf·m", "Kilogram-force meters", d("9.80665")),
+    )
+
     /** Base unit is Ω per 1000 ft. 1 Ω/km is 0.3048 Ω/1000 ft; 1 Ω/mi is 1/5.28 Ω/1000 ft. */
     private val resistanceLength = listOf(
         u("okft", "Ω/1000 ft", "Ohms per 1000 ft", Rational.ONE),
@@ -208,6 +216,7 @@ object UnitTable {
         ConversionCategory.SPEED -> speed
         ConversionCategory.FLOW -> flow
         ConversionCategory.ANGLE -> angle
+        ConversionCategory.TORQUE -> torque
         ConversionCategory.RESISTANCE_LENGTH -> resistanceLength
         ConversionCategory.WIRE_SIZE -> emptyList()
     }
@@ -225,6 +234,7 @@ object UnitTable {
         ConversionCategory.PRESSURE -> "kpa"
         ConversionCategory.SPEED -> "kmh"
         ConversionCategory.FLOW -> "lpm"
+        ConversionCategory.TORQUE -> "nm"
         else -> null
     }
 
@@ -240,6 +250,7 @@ object UnitTable {
         ConversionCategory.SPEED -> "mph"
         ConversionCategory.FLOW -> "gpm"
         ConversionCategory.ANGLE -> "deg"
+        ConversionCategory.TORQUE -> "inlbf"
         ConversionCategory.RESISTANCE_LENGTH -> "okft"
         ConversionCategory.WIRE_SIZE -> ""
     }
