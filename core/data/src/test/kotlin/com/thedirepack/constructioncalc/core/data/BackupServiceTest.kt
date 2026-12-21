@@ -130,6 +130,7 @@ class BackupServiceTest {
         val failingTool = object : ToolBackup {
             override fun export(): JsonElement? = throw IOException("History is unreadable")
             override fun import(data: JsonElement, replace: Boolean) = Unit
+            override fun clear() = Unit
         }
         val projects = ProjectRepository(MemoryProjectStore(), CoroutineScope(Dispatchers.Unconfined), clock = { 1L })
         val service = BackupService(
@@ -282,7 +283,8 @@ class BackupServiceTest {
         val service = BackupService(FakeSettingsPort(), projects, FakeRecentsPort(), mapOf("bad" to failing), clock = { 1L })
 
         val error = assertThrows(IOException::class.java) { service.create(BackupSections.ALL) }
-        assertEquals("Can't read tool data", error.message)
+        assertTrue(error.message.orEmpty().contains("bad"))
+        assertEquals("Can't read tool data", error.cause?.message)
     }
 
     @Test fun failedToolDataImportRestoresEarlierSectionsAndIsReported() {
