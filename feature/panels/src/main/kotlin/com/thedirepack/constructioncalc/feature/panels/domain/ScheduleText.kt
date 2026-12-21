@@ -120,10 +120,12 @@ object ScheduleText {
         pd: PanelDesign?,
         length: (Quantity) -> String,
     ): String = buildString {
+        val used = panel.circuits.sumOf { if (it.kind == CircuitKind.SPACE) 0 else it.poles }
         appendLine("PANEL ${panel.name}")
         if (panel.location.isNotBlank()) appendLine("Location: ${panel.location.trim()}")
         appendLine(PanelFacts.summary(panel))
         PanelFacts.fedFromText(project, panel)?.let { appendLine("Fed from: $it") }
+        appendLine("Used: $used of ${panel.spaces} spaces")
         if (panel.note.isNotBlank()) appendLine("Note: ${panel.note.trim()}")
         appendLine()
 
@@ -132,37 +134,55 @@ object ScheduleText {
         val schedule = ScheduleLayout.build(panel)
         val owner = PanelLayout.occupancy(panel)
 
-        var emptyRun = mutableListOf<Int>()
-        fun flushEmpty() {
-            when {
-                emptyRun.isEmpty() -> Unit
-                emptyRun.size <= 2 -> emptyRun.forEach { appendLine("$it · space") }
-                else -> appendLine("${emptyRun.first()}–${emptyRun.last()} · space (${emptyRun.size})")
-            }
-            emptyRun = mutableListOf()
+        // Circuit directory grouped cleanly for mobile/text sharing (Odd left side, Even right side, no wide wrapping).
+        appendLine("CIRCUIT DIRECTORY")
+        appendLine("  ODD (Left) / EVEN (Right)")
+        val rows = schedule.rows
+        val lastUsedRow = rows.indexOfLast { row ->
+            owner[row.leftSlot] != null || (row.rightSlot != null && owner[row.rightSlot] != null)
         }
+        val shownRows = if (lastUsedRow >= 0) rows.take(lastUsedRow + 1) else emptyList()
+        shownRows.forEach { row ->
+            val left = formatDirectorySide(row.leftSlot, owner[row.leftSlot])
+            val right = row.rightSlot?.let { formatDirectorySide(it, owner[it]) }
+            appendLine("#${row.leftSlot} [${row.phase.name}] $left" + (right?.let { "  ||  #${row.rightSlot} $it" }.orEmpty()))
+        }
+        val firstTrailingSlot = if (shownRows.isEmpty()) 1 else (shownRows.last().rightSlot ?: shownRows.last().leftSlot) + 1
+        if (firstTrailingSlot <= panel.spaces) {
+            val count = panel.spaces - firstTrailingSlot + 1
+            if (count <= 2) {
+                for (s in firstTrailingSlot..panel.spaces) appendLine("$s · space")
+            } else {
+                appendLine("$firstTrailingSlot–${panel.spaces} · space ($count)")
+            }
+        }
+
+        // Circuit details (wire size, conduit, groups, length, VD%) for all non-empty circuits.
         val printed = mutableSetOf<String>()
+        val detailLines = mutableListOf<String>()
         for (slot in 1..panel.spaces) {
-            val c = owner[slot]
-            when {
-                c == null -> {
-                    if (emptyRun.isNotEmpty() && emptyRun.last() != slot - 1) flushEmpty()
-                    emptyRun += slot
-                }
-                !printed.add(c.id) -> Unit // continuation of a multi-pole breaker
-                else -> {
-                    flushEmpty()
-                    appendLine(circuitLine(c, panel, design, groupNames, runNames, length))
-                }
-            }
+            val c = owner[slot] ?: continue
+            if (!printed.add(c.id)) continue
+            detailLines += circuitLine(c, panel, design, groupNames, runNames, length)
         }
-        flushEmpty()
+        if (detailLines.isNotEmpty()) {
+            appendLine()
+            appendLine("CIRCUIT DETAILS")
+            detailLines.forEach(::appendLine)
+        }
         schedule.unplaced.forEach { appendLine("Not on the panel: ${circuitLine(it, panel, design, groupNames, runNames, length)}") }
 
         if (pd != null) {
             appendLine()
+            appendLine("PHASE SUMMARY")
+            val ratingAmps = panel.mainAmps ?: panel.busAmps
+            val ratingLabel = if (panel.mainAmps != null) "main" else "bus"
             pd.phaseVa.forEach { (phase, va) ->
-                appendLine("Phase ${phase.name}: ${Wire.va(va)} · ${Wire.amps(pd.phaseAmps.getValue(phase))}")
+                val amps = pd.phaseAmps.getValue(phase)
+                val pctSuffix = ratingAmps?.takeIf { it > 0 }?.let { r ->
+                    " (${Wire.percent(amps / r * 100.0)} of $r A $ratingLabel)"
+                }.orEmpty()
+                appendLine("Phase ${phase.name}: ${Wire.va(va)} · ${Wire.amps(amps)}$pctSuffix")
             }
             append("Total: ${Wire.va(pd.totalVa)}")
             LoadMath.imbalancePercent(pd.phaseVa.values)?.let { append(" · imbalance ${Wire.percent(it)}") }
@@ -170,6 +190,18 @@ object ScheduleText {
             val warnings = pd.conflicts + pd.notes.map { it.text }
             warnings.forEach { appendLine("⚠ $it") }
         }
+    }
+
+    private fun formatDirectorySide(slot: Int, c: Circuit?): String {
+        if (c == null) return "Space"
+        if (c.kind == CircuitKind.SPACE) return c.description.trim().ifEmpty { "Space" }
+        val desc = when {
+            c.kind == CircuitKind.SPARE -> "Spare" + c.description.trim().takeIf { it.isNotEmpty() }?.let { " - $it" }.orEmpty()
+            c.description.isBlank() -> "(no description)"
+            else -> c.description.trim()
+        }
+        val bkr = if (c.slot == slot) " (${ScheduleLayout.breakerText(c)})" else " (cont.)"
+        return "$desc$bkr"
     }
 
     private fun circuitLine(

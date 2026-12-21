@@ -56,11 +56,12 @@ class SheetOcrTest {
 
     @Test
     fun ocrCacheRoundTripsAndRejectsWrongPageOrVersion() {
-        val encoded = encodeOcrCache(page)
-        assertEquals(page, decodeOcrCache(encoded, expectedPage = 3))
+        val dimensionedPage = page.copy(widthPoints = 3024.0, heightPoints = 2160.0)
+        val encoded = encodeOcrCache(dimensionedPage)
+        assertEquals(dimensionedPage, decodeOcrCache(encoded, expectedPage = 3))
         assertNull(decodeOcrCache(encoded, expectedPage = 4))
         assertNull(decodeOcrCache("not json", expectedPage = 3))
-        assertNull(decodeOcrCache(encoded.replace("\"version\":1", "\"version\":2"), expectedPage = 3))
+        assertNull(decodeOcrCache(encoded.replace("\"version\":2", "\"version\":1"), expectedPage = 3))
         assertNull(decodeOcrCache(encoded.replace("construction-calc/sheet-ocr", "other"), expectedPage = 3))
     }
 
@@ -101,5 +102,26 @@ class SheetOcrTest {
         assertTrue(result.matches.pages.isEmpty())
         assertTrue(result.textPages.isEmpty())
         assertTrue(result.matches.status!!.contains("OCR"))
+    }
+
+    @Test
+    fun titleBlockLabelFiltersBoilerplateAndGarbledCoverFragments() {
+        val noisy = """
+            PROJECT NO.
+            80479.32
+            ISSUE DATE
+            08.28.26
+            DRAWN BY
+            Author
+            CHECKED BY
+            MO
+            A1.51
+        """.trimIndent()
+        val label = titleBlockLabel(noisy)
+        assertEquals("A1.51", label?.number)
+        assertEquals("", label?.title)
+
+        // Garbled vertical cover-page fragment with spaces must not match as a sheet number.
+        assertNull(titleBlockLabel("ERIT ECT NO.804"))
     }
 }

@@ -106,7 +106,7 @@ class AppFlowTest : AppUiTest() {
         compose.onNodeWithText("Load current").performScrollTo().assertIsDisplayed()
         icon("Save to project").assertDoesNotExist()
         openTool("Conduit Bending")
-        compose.onNodeWithText("Bend type").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Offset depth").performScrollTo().assertIsDisplayed()
         openTool("Settings")
         compose.onNodeWithText("General").performScrollTo().assertIsDisplayed()
     }
@@ -180,7 +180,7 @@ abstract class AppUiTest {
         compose.onAllNodes(hasText("New project") and hasClickAction()).onFirst().activate()
         compose.onNode(hasSetTextAction()).performTextReplacement(projectName)
         click("Create")
-        await(hasText("Drawings · 0"))
+        await(hasText("Project Drawings"))
     }
 
     protected fun openProject() {

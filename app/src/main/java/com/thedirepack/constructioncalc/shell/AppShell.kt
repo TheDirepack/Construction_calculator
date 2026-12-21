@@ -46,6 +46,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.thedirepack.constructioncalc.core.data.ProjectSharing
 import com.thedirepack.constructioncalc.core.model.AppFile
+import com.thedirepack.constructioncalc.core.model.PlanDrawing
+import com.thedirepack.constructioncalc.core.model.Project
+import com.thedirepack.constructioncalc.feature.drawings.DrawingsTool
+import kotlinx.coroutines.flow.emptyFlow
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
 import com.thedirepack.constructioncalc.core.model.ProjectItem
 import com.thedirepack.constructioncalc.core.model.RecentResult
@@ -146,7 +150,10 @@ private val StackSaver = listSaver<SnapshotStateList<Destination>, String>(
 )
 
 @Composable
-fun AppShell(imports: Flow<Result<AppFile>>) {
+fun AppShell(
+    imports: Flow<Result<AppFile>>,
+    pdfImports: Flow<Result<PlanDrawing>> = emptyFlow(),
+) {
     val services = LocalAppServices.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -202,6 +209,43 @@ fun AppShell(imports: Flow<Result<AppFile>>) {
         imports.collect { result ->
             result.onSuccess { pendingImport = it }
                 .onFailure { message(it.message ?: "Couldn't open that file") }
+        }
+    }
+
+    LaunchedEffect(pdfImports) {
+        pdfImports.collect { result ->
+            result.onSuccess { imported ->
+                services.projects.loaded.first { it }
+                val activeId = services.settings.settings.value.activeProjectId
+                val activeProject = activeId?.let { services.projects.get(it) }?.takeIf { !it.archived }
+                val targetProjectId = activeProject?.id ?: run {
+                    val existing = services.projects.projects.value.firstOrNull { !it.archived }
+                    existing?.id ?: services.projects.create("Drawings").id
+                }
+                if (activeId != targetProjectId) {
+                    services.settings.setActiveTarget(targetProjectId, null)
+                }
+                var openedDrawingId: String? = null
+                services.projects.edit(targetProjectId) { proj, now ->
+                    val dup = proj.drawings.firstOrNull { it.sha256 == imported.sha256 }
+                    if (dup != null) {
+                        openedDrawingId = dup.id
+                        proj
+                    } else {
+                        openedDrawingId = imported.id
+                        proj.copy(drawings = proj.drawings + imported, updatedAt = now)
+                    }
+                }
+                openedDrawingId?.let { id ->
+                    context.getSharedPreferences("drawing-views", 0)
+                        .edit()
+                        .putString("pendingOpenDrawingId", id)
+                        .apply()
+                }
+                navigateTopLevel(Destination.Tool(DrawingsTool.ID))
+            }.onFailure {
+                message(it.message ?: "Couldn't open that PDF")
+            }
         }
     }
 

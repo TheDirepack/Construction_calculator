@@ -1,6 +1,7 @@
 package com.thedirepack.constructioncalc.feature.panels
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +20,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -101,6 +104,17 @@ private enum class LoadUnit(val label: String) { VA("VA"), AMPS("Amps") }
 
 private val QUICK_BREAKER_AMPS = listOf(15, 20, 30, 40, 50, 60)
 
+/** Maximum continuous load per NEC 210.20(A): 80% of the breaker's ampere rating. */
+internal fun defaultContinuousAmps(breakerAmps: Int?): Double? = breakerAmps?.let { it * 0.8 }
+
+private fun defaultLoadText(breakerAmps: Int?, unit: LoadUnit, panel: Panel, poles: Int): String {
+    val contAmps = defaultContinuousAmps(breakerAmps) ?: return ""
+    return when (unit) {
+        LoadUnit.AMPS -> formatDecimal(contAmps, 1)
+        LoadUnit.VA -> formatDecimal(LoadMath.va(panel.system, poles, contAmps), 1)
+    }
+}
+
 private data class CircuitAnalysisState(
     val design: CircuitDesign? = null,
     val upsizePreview: CircuitDesign? = null,
@@ -131,6 +145,7 @@ internal fun CircuitSheet(
     initial: Circuit,
     isNew: Boolean,
     onDismiss: () -> Unit,
+    onSavedAndNext: ((savedPanelId: String) -> Unit)? = null,
 ) {
     var panelId by remember { mutableStateOf(initialPanelId) }
     val panel = ctx.project.panel(panelId)
@@ -138,12 +153,21 @@ internal fun CircuitSheet(
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
-    var draft by remember {
+    var draft by remember(initial.id) {
         val start = ctx.project.panel(initialPanelId)
         mutableStateOf(initial.copy(slot = start?.let { fitSlot(it, initial.poles, initial.slot, initial.id) } ?: initial.slot))
     }
-    var loadUnit by remember { mutableStateOf(LoadUnit.VA) }
-    var loadText by remember { mutableStateOf(initial.loadVa?.let { formatDecimal(it, 1) }.orEmpty()) }
+    val startsWithDefault80 = isNew && initial.kind == CircuitKind.LOAD && initial.loadVa == null && initial.breakerAmps != null
+    var loadUnit by remember(initial.id) { mutableStateOf(if (startsWithDefault80) LoadUnit.AMPS else LoadUnit.VA) }
+    var loadManuallyEdited by remember(initial.id) { mutableStateOf(!startsWithDefault80) }
+    var loadText by remember(initial.id) {
+        val initialText = when {
+            initial.loadVa != null -> formatDecimal(initial.loadVa!!, 1)
+            startsWithDefault80 -> defaultLoadText(initial.breakerAmps, LoadUnit.AMPS, panel, initial.poles)
+            else -> ""
+        }
+        mutableStateOf(initialText)
+    }
     var confirmDelete by remember { mutableStateOf(false) }
     var newGroupPrompt by remember { mutableStateOf(false) }
     var newRunPrompt by remember { mutableStateOf(false) }
@@ -191,6 +215,13 @@ internal fun CircuitSheet(
         }
     }
 
+    fun updateBreakerAmps(amps: Int) {
+        draft = draft.copy(breakerAmps = amps)
+        if (!loadManuallyEdited && draft.kind == CircuitKind.LOAD) {
+            loadText = defaultLoadText(amps, loadUnit, panel, draft.poles)
+        }
+    }
+
     fun retarget(newPanelId: String = panelId, poles: Int = draft.poles) {
         val target = ctx.project.panel(newPanelId) ?: return
         val maxPoles = supportedPoles(target, draft.id).maxOrNull() ?: 1
@@ -202,6 +233,9 @@ internal fun CircuitSheet(
             slot = slot,
             neutral = if (p != draft.poles) p == 1 && target.system.lineToNeutral != null else draft.neutral && target.system.lineToNeutral != null,
         )
+        if (!loadManuallyEdited && draft.kind == CircuitKind.LOAD && loadUnit == LoadUnit.VA) {
+            loadText = defaultLoadText(draft.breakerAmps, loadUnit, target, p)
+        }
     }
 
     fun normalizedForSave(): Circuit = when (effective.kind) {
@@ -251,16 +285,49 @@ internal fun CircuitSheet(
     }.joinToString(" · ")
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            Modifier.navigationBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(title, style = MaterialTheme.typography.titleLarge)
-            Text(
-                "${panel.name} · Pos ${draft.slots.joinToString(",")} · ${panel.system.label}" + if (ctx.readOnly) " · archived project, read-only" else "",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
+            // Sticky header with Save / + Next so users never have to dismiss the keyboard and scroll just to save.
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "${panel.name} · Pos ${draft.slots.joinToString(",")} · ${panel.system.label}" + if (ctx.readOnly) " · read-only" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                if (!ctx.readOnly) {
+                    if (isNew && onSavedAndNext != null) {
+                        FilledTonalButton(
+                            enabled = canSave,
+                            onClick = {
+                                ctx.edit { p, now -> p.upsertCircuit(panelId, normalizedForSave(), now) }
+                                onSavedAndNext(panelId)
+                            },
+                        ) { Text("+ Next") }
+                    }
+                    Button(
+                        enabled = canSave,
+                        onClick = {
+                            ctx.edit { p, now -> p.upsertCircuit(panelId, normalizedForSave(), now) }
+                            onDismiss()
+                        },
+                    ) { Text("Save") }
+                } else {
+                    TextButton(onClick = onDismiss) { Text("Close") }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            Column(
+                Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
 
             if (vdWarn != null) {
                 VoltageDropWarningBanner(
@@ -304,13 +371,17 @@ internal fun CircuitSheet(
                 )
 
                 if (draft.kind != CircuitKind.SPACE) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Breaker amps", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Breaker amps", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             QUICK_BREAKER_AMPS.forEach { amps ->
                                 FilterChip(
                                     selected = draft.breakerAmps == amps,
-                                    onClick = { draft = draft.copy(breakerAmps = amps) },
+                                    onClick = { updateBreakerAmps(amps) },
                                     label = { Text("$amps A") },
                                 )
                             }
@@ -326,7 +397,7 @@ internal fun CircuitSheet(
                                         DropdownMenuItem(
                                             text = { Text("$amps A") },
                                             onClick = {
-                                                draft = draft.copy(breakerAmps = amps)
+                                                updateBreakerAmps(amps)
                                                 moreAmpsMenu = false
                                             },
                                         )
@@ -354,14 +425,22 @@ internal fun CircuitSheet(
                         verticalAlignment = Alignment.Top,
                     ) {
                         NumberField(
-                            label = if (loadUnit == LoadUnit.VA) "Load (optional)" else "Load current (optional)",
+                            label = if (loadUnit == LoadUnit.VA) "Load" else "Load current",
                             value = loadText,
-                            onValueChange = { loadText = it },
+                            onValueChange = {
+                                loadManuallyEdited = true
+                                loadText = it
+                            },
                             unit = if (loadUnit == LoadUnit.VA) "VA" else "A",
                             pickKinds = if (loadUnit == LoadUnit.VA) setOf(ValueKind.APPARENT_POWER, ValueKind.POWER) else setOf(ValueKind.CURRENT),
                             supportingText = vaValue?.let {
                                 val amps = LoadMath.amps(panel.system, draft.poles, it)
-                                if (loadUnit == LoadUnit.VA) "= ${Wire.amps(amps)} at ${voltsText(panel, draft.poles)}" else "= ${Wire.va(it)} at ${voltsText(panel, draft.poles)}"
+                                val prefix = if (!loadManuallyEdited) "Default 80% max continuous · " else ""
+                                if (loadUnit == LoadUnit.VA) {
+                                    "$prefix= ${Wire.amps(amps)} at ${voltsText(panel, draft.poles)}"
+                                } else {
+                                    "$prefix= ${Wire.va(it)} at ${voltsText(panel, draft.poles)}"
+                                }
                             } ?: design?.takeIf { it.loadFromFedPanels }?.loadVa?.let {
                                 "Sized for fed panels (${Wire.va(it)})."
                             },
@@ -612,6 +691,7 @@ internal fun CircuitSheet(
                         ) { Text("Save") }
                     }
                 }
+            }
             }
         }
     }

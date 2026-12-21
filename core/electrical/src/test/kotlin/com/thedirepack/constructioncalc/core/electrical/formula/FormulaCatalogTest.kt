@@ -175,6 +175,97 @@ class FormulaCatalogTest {
     }
 
     @Test
+    fun continuousLoadFaultCurrentHvacAndReactance() {
+        val cont = solve("continuous-load", "OCPD" to 20.0)
+        assertNear(16.0, cont.values["I"])
+        assertNear(25.0, solve("continuous-load", "I" to 20.0).values["OCPD"])
+
+        // 75 kVA, 208 V 3φ, 2.5% Z → I_FLA = 208.18 A, I_sc = 8,327.2 A
+        val isc = solve("short-circuit-current", "S" to 75_000.0, "V" to 208.0, "Z" to 2.5)
+        assertNear(75_000.0 / (sqrt(3.0) * 208.0), isc.values["IFLA"])
+        assertNear(75_000.0 / (sqrt(3.0) * 208.0) / 0.025, isc.values["ISC"])
+
+        // 10 kW electric heater → 34,121.4 BTU/h → 2.843 tons
+        val hvac = solve("btu-watts", "P" to 10_000.0)
+        assertNear(34_121.4, hvac.values["BTU"])
+        assertNear(34_121.4 / 12_000.0, hvac.values["TONS"])
+
+        // 60 Hz, 0.1 H → XL = 37.699 Ω; 60 Hz, 100 µF → XC = 26.526 Ω
+        val xl = solve("inductive-reactance", "F" to 60.0, "L" to 0.1)
+        assertNear(2.0 * Math.PI * 60.0 * 0.1, xl.values["XL"])
+        val xc = solve("capacitive-reactance", "F" to 60.0, "C" to 100e-6)
+        assertNear(1.0 / (2.0 * Math.PI * 60.0 * 100e-6), xc.values["XC"])
+
+        // LC resonance: 10 mH & 100 µF → 159.155 Hz
+        val res = solve("resonant-frequency", "L" to 10e-3, "C" to 100e-6)
+        assertNear(1.0 / (2.0 * Math.PI * sqrt(10e-3 * 100e-6)), res.values["F"])
+    }
+
+    @Test
+    fun motorTorqueSyncSpeedDividerBatteryAndCapacitorBank() {
+        // 10 HP at 1750 RPM → 30.011 lb-ft
+        val tq = solve("motor-torque-rpm", "HP" to 10.0, "RPM" to 1750.0)
+        assertNear(10.0 * 5252.0 / 1750.0, tq.values["T"])
+        assertNear(10.0, solve("motor-torque-rpm", "T" to tq.values.getValue("T"), "RPM" to 1750.0).values["HP"])
+
+        // 60 Hz, 4-pole → 1800 RPM sync; 1755 RPM rotor → 2.5% slip
+        val sync = solve("synchronous-speed", "F" to 60.0, "POLES" to 4.0, "NR" to 1755.0)
+        assertNear(1800.0, sync.values["NS"])
+        assertNear(2.5, sync.values["SLIP"])
+
+        // 24 V divider with 10 kΩ / 10 kΩ → 12 V
+        val div = solve("voltage-divider", "VIN" to 24.0, "R1" to 10_000.0, "R2" to 10_000.0)
+        assertNear(12.0, div.values["VOUT"])
+        assertNear(10_000.0, solve("voltage-divider", "VIN" to 24.0, "VOUT" to 12.0, "R1" to 10_000.0).values["R2"])
+
+        // 100 Ah @ 48 V, 90% eff, 1000 W load → 4.32 h
+        val bat = solve("battery-runtime", "AH" to 100.0, "V" to 48.0, "EFF" to 90.0, "P" to 1000.0)
+        assertNear(4.32, bat.values["T"])
+
+        // 10 kVAR @ 480 V, 60 Hz → C = 10000 / (2π·60·480²)
+        val cap = solve("capacitor-kvar-uf", "Q" to 10_000.0, "V" to 480.0, "F" to 60.0)
+        assertNear(10_000.0 / (2.0 * Math.PI * 60.0 * 480.0 * 480.0), cap.values["C"])
+    }
+
+    @Test
+    fun solarPvAndBatteryBankLinkedToUps() {
+        // 12 × 400 W = 4,800 W (4.8 kW); 5 PSH @ 80% derate → 19.2 kWh/day
+        val arr = solve("solar-array-yield", "N" to 12.0, "WP" to 400.0, "PSH" to 5.0, "EFF" to 80.0)
+        assertNear(4800.0, arr.values["PARR"])
+        assertNear(19.2, arr.values["EDAY"])
+
+        // NEC 690.7: 10 panels × 45 V Voc, |β|=0.30%/°C, Tmin=-10 °C → 450 × (1 + 0.003 × 35) = 497.25 V
+        val voc = solve("solar-string-voc", "NS" to 10.0, "VOC" to 45.0, "BETA" to 0.30, "TMIN" to -10.0)
+        assertNear(497.25, voc.values["VMAX"])
+        assertNear(10.0, solve("solar-string-voc", "VMAX" to 497.25, "VOC" to 45.0, "BETA" to 0.30, "TMIN" to -10.0).values["NS"])
+
+        // NEC 690.8: Isc=10 A × 2 strings → Imax=25 A, I_OCPD=31.25 A
+        val ocpd = solve("solar-ocpd-sizing", "ISC" to 10.0, "NP" to 2.0)
+        assertNear(25.0, ocpd.values["IMAX"])
+        assertNear(31.25, ocpd.values["IOCPD"])
+
+        // Solar battery bank: 10 kWh/day × 2 days = 20 kWh usable; DoD 80%, η 90% → 27.778 kWh @ 48 V → 578.70 Ah
+        // Linked to 4.8 kW solar array → 5.787 h full-sun recharge
+        val bank = solve(
+            "solar-battery-bank",
+            "EDAY" to 10.0,
+            "DAYS" to 2.0,
+            "DOD" to 80.0,
+            "EFF" to 90.0,
+            "V" to 48.0,
+            "PSOL" to 4800.0,
+        )
+        assertNear(20.0, bank.values["EUSE"])
+        assertNear(20.0 / (0.8 * 0.9), bank.values["EBANK"])
+        assertNear((20.0 / (0.8 * 0.9)) * 1000.0 / 48.0, bank.values["AH"])
+        assertNear((20.0 / (0.8 * 0.9)) * 1000.0 / 4800.0, bank.values["TCHG"])
+
+        // Feed bank Ah & V directly into UPS & battery backup runtime for a 2,000 W outage load @ 90% eff
+        val ups = solve("battery-runtime", "AH" to bank.values.getValue("AH"), "V" to 48.0, "EFF" to 90.0, "P" to 2000.0)
+        assertNear(bank.values.getValue("AH") * 48.0 * 0.9 / 2000.0, ups.values["T"])
+    }
+
+    @Test
     fun everyFormulaHasUniqueIdsAndSolvableVariables() {
         FormulaCatalog.all.forEach { f ->
             f.variables.forEach { v ->

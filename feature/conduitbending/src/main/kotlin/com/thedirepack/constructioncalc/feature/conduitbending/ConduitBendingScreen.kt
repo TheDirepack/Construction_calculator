@@ -8,11 +8,13 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -22,12 +24,14 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -284,7 +288,7 @@ fun ConduitBendingScreen(host: ToolHost) {
                 }
 
                 if (stickPlan.marks.isNotEmpty()) {
-                    TapeMarkingSheetCard(stickPlan, settings)
+                    TapeMarkingSheetCard(stickPlan, settings, onCopied = { host.showMessage(it) })
                 }
 
                 ResultCard(
@@ -306,10 +310,11 @@ private fun PinnedStickHeaderCard(
     onUpdate: ((ConduitBendingInputs) -> ConduitBendingInputs) -> Unit,
 ) {
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
-    val canvasHeight = if (screenHeightDp < 600) 108.dp else 134.dp
+    val canvasHeight = if (screenHeightDp < 600) 104.dp else 124.dp
     var showTypeMenu by remember { mutableStateOf(false) }
     var showSizeMenu by remember { mutableStateOf(false) }
     var editingStickLen by remember { mutableStateOf(false) }
+    var show3dPreview by rememberSaveable { mutableStateOf(true) }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -375,9 +380,24 @@ private fun PinnedStickHeaderCard(
                     onClick = { editingStickLen = true },
                     label = { Text(fractionText("Stick: ${settings.formatInches(inputs.effectiveStickLength)}")) },
                 )
+
+                FilterChip(
+                    selected = show3dPreview,
+                    onClick = { show3dPreview = !show3dPreview },
+                    label = { Text("3D") },
+                )
             }
 
-            Pipe3DPreview(path = path3d, plan = plan, canvasHeight = canvasHeight)
+            AnimatedVisibility(visible = show3dPreview) {
+                Pipe3DPreview(
+                    path = path3d,
+                    plan = plan,
+                    canvasHeight = canvasHeight,
+                    formatLengthIn = { inches ->
+                        settings.formatInches(Rational.of(kotlin.math.round(inches * 64.0).toLong(), 64L))
+                    },
+                )
+            }
 
             // Stick Stats row
             Row(
@@ -583,9 +603,7 @@ private fun StickBendCard(
                         }
                     }
 
-                    ChoiceField(
-                        label = "Bend type",
-                        options = BendType.entries,
+                    BendTypeQuickSelector(
                         selected = item.type,
                         onSelect = { newType ->
                             val defaultHook = if (newType == BendType.STUB_UP && index > 0) {
@@ -595,7 +613,6 @@ private fun StickBendCard(
                             }
                             onChange(item.copy(type = newType, hookDirection = defaultHook))
                         },
-                        optionLabel = { it.label },
                     )
 
                     if (index > 0) {
@@ -608,22 +625,27 @@ private fun StickBendCard(
                         )
                     }
 
-                    BendItemMeasurements(item = item, index = index, onChange = onChange)
+                    BendItemMeasurements(item = item, index = index, settings = settings, onChange = onChange)
 
-                    // Axial Rotation 0°-360°
-                    AxialRotationEditor(
-                        rotationDeg = item.axialRotationDeg,
-                        onRotationChange = { deg -> onChange(item.copy(axialRotationDeg = deg)) },
-                    )
-
-                    // Hook Direction
-                    SegmentedChoice(
-                        label = "Bender hook direction",
-                        options = HookDirection.entries,
-                        selected = item.hookDirection,
-                        onSelect = { dir -> onChange(item.copy(hookDirection = dir)) },
-                        optionLabel = { it.label },
-                    )
+                    val defaultHook = if (item.type == BendType.STUB_UP && index > 0) HookDirection.TOWARD_END_B else HookDirection.TOWARD_END_A
+                    val hasNonDefaultRollOrHook = abs(item.axialRotationDeg) > 0.01 || item.hookDirection != defaultHook
+                    AdvancedSection(
+                        title = "Roll & hook direction",
+                        summary = "${item.axialRotationDeg.fmt()}° roll · ${item.hookDirection.label}",
+                        initiallyExpanded = hasNonDefaultRollOrHook,
+                    ) {
+                        AxialRotationEditor(
+                            rotationDeg = item.axialRotationDeg,
+                            onRotationChange = { deg -> onChange(item.copy(axialRotationDeg = deg)) },
+                        )
+                        SegmentedChoice(
+                            label = "Bender hook direction",
+                            options = HookDirection.entries,
+                            selected = item.hookDirection,
+                            onSelect = { dir -> onChange(item.copy(hookDirection = dir)) },
+                            optionLabel = { it.label },
+                        )
+                    }
 
                     // Inline metrics & notices for this bend
                     if (result != null && result.hasResults) {
@@ -656,10 +678,88 @@ private fun StickBendCard(
     }
 }
 
+private val TOP_BEND_TYPES = listOf(
+    BendType.OFFSET,
+    BendType.STUB_UP,
+    BendType.SADDLE_3,
+)
+
+private fun shortBendTypeLabel(type: BendType): String = when (type) {
+    BendType.OFFSET -> "Offset"
+    BendType.STUB_UP -> "90° Stub"
+    BendType.SADDLE_3 -> "3-Pt Saddle"
+    BendType.SADDLE_4 -> "4-Pt Saddle"
+    BendType.ROLLING_OFFSET -> "Rolling"
+    BendType.KICK -> "Kick"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BendTypeQuickSelector(
+    selected: BendType,
+    onSelect: (BendType) -> Unit,
+) {
+    var showAllTypes by rememberSaveable { mutableStateOf(false) }
+    val quickTypes = remember(selected) {
+        if (selected in TOP_BEND_TYPES) TOP_BEND_TYPES else TOP_BEND_TYPES.take(2) + selected
+    }
+
+    FlowRow(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        quickTypes.forEach { type ->
+            FilterChip(
+                selected = type == selected,
+                onClick = { onSelect(type) },
+                label = { Text(shortBendTypeLabel(type), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            )
+        }
+        FilterChip(
+            selected = false,
+            onClick = { showAllTypes = true },
+            label = { Text("More (${BendType.entries.size})…") },
+        )
+    }
+
+    if (showAllTypes) {
+        ModalBottomSheet(onDismissRequest = { showAllTypes = false }) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Bend type", style = MaterialTheme.typography.titleMedium)
+                BendType.entries.chunked(2).forEach { pair ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pair.forEach { type ->
+                            FilterChip(
+                                selected = type == selected,
+                                onClick = {
+                                    onSelect(type)
+                                    showAllTypes = false
+                                },
+                                label = { Text(type.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun BendItemMeasurements(
     item: StickBendItem,
     index: Int,
+    settings: AppSettings,
     onChange: (StickBendItem) -> Unit,
 ) {
     val anchorSuffix = if (index > 0 && item.distanceAnchor == DistanceAnchor.FROM_PREVIOUS) "from previous bend" else "from End A"
@@ -668,41 +768,61 @@ private fun BendItemMeasurements(
         BendType.OFFSET -> {
             MeasureField("Offset depth", item.offsetDepth?.toQuantity(), { q -> onChange(item.copy(offsetDepth = q?.stored())) })
             BendAngleSelector(item, onChange)
-            MeasureField(
-                label = "Distance to obstruction ($anchorSuffix)",
-                value = item.distance?.toQuantity(),
-                onValueChange = { q -> onChange(item.copy(distance = q?.stored())) },
-                supportingText = "Optional. Leave blank to start at 0\" / previous bend.",
-            )
-            MeasureField(
-                label = "Space available (optional)",
-                value = item.space?.toQuantity(),
-                onValueChange = { q -> onChange(item.copy(space = q?.stored())) },
-            )
+            val distSummary = buildList {
+                item.distance?.toQuantity()?.let { add("@ ${settings.format(it)}") }
+                item.space?.toQuantity()?.let { add("Space ${settings.format(it)}") }
+            }.ifEmpty { listOf("Start at 0\" · No space limit") }.joinToString(" · ")
+            AdvancedSection(
+                title = "Obstruction distance & space",
+                summary = distSummary,
+                initiallyExpanded = item.distance != null || item.space != null,
+            ) {
+                MeasureField(
+                    label = "Distance to obstruction ($anchorSuffix)",
+                    value = item.distance?.toQuantity(),
+                    onValueChange = { q -> onChange(item.copy(distance = q?.stored())) },
+                    supportingText = "Optional. Leave blank to start at 0\" / previous bend.",
+                )
+                MeasureField(
+                    label = "Space available (optional)",
+                    value = item.space?.toQuantity(),
+                    onValueChange = { q -> onChange(item.copy(space = q?.stored())) },
+                )
+            }
         }
         BendType.ROLLING_OFFSET -> {
             MeasureField("Rise (vertical)", item.rise?.toQuantity(), { q -> onChange(item.copy(rise = q?.stored())) })
             MeasureField("Roll (sideways)", item.roll?.toQuantity(), { q -> onChange(item.copy(roll = q?.stored())) })
             BendAngleSelector(item, onChange)
-            MeasureField(
-                label = "Distance to obstruction ($anchorSuffix)",
-                value = item.distance?.toQuantity(),
-                onValueChange = { q -> onChange(item.copy(distance = q?.stored())) },
-            )
-            MeasureField(
-                label = "Space available (optional)",
-                value = item.space?.toQuantity(),
-                onValueChange = { q -> onChange(item.copy(space = q?.stored())) },
-            )
+            val distSummary = buildList {
+                item.distance?.toQuantity()?.let { add("@ ${settings.format(it)}") }
+                item.space?.toQuantity()?.let { add("Space ${settings.format(it)}") }
+            }.ifEmpty { listOf("Start at 0\" · No space limit") }.joinToString(" · ")
+            AdvancedSection(
+                title = "Obstruction distance & space",
+                summary = distSummary,
+                initiallyExpanded = item.distance != null || item.space != null,
+            ) {
+                MeasureField(
+                    label = "Distance to obstruction ($anchorSuffix)",
+                    value = item.distance?.toQuantity(),
+                    onValueChange = { q -> onChange(item.copy(distance = q?.stored())) },
+                )
+                MeasureField(
+                    label = "Space available (optional)",
+                    value = item.space?.toQuantity(),
+                    onValueChange = { q -> onChange(item.copy(space = q?.stored())) },
+                )
+            }
         }
         BendType.SADDLE_3 -> {
             MeasureField("Obstruction height", item.saddleHeight?.toQuantity(), { q -> onChange(item.copy(saddleHeight = q?.stored())) })
-            ChoiceField(
+            SegmentedChoice(
                 label = "Center bend",
                 options = ConduitBendingInputs.SADDLE_ANGLES,
                 selected = item.saddleAngle,
                 onSelect = { a -> onChange(item.copy(saddleAngle = a)) },
-                optionLabel = { if (it == "45") "45° (outer bends 22.5°)" else "60° (outer bends 30°)" },
+                optionLabel = { if (it == "45") "45° (22.5° outer)" else "60° (30° outer)" },
             )
             MeasureField(
                 label = "Distance to center of obstruction ($anchorSuffix)",
@@ -773,13 +893,26 @@ private fun BendAngleSelector(
     item: StickBendItem,
     onChange: (StickBendItem) -> Unit,
 ) {
-    ChoiceField(
-        label = "Bend angle",
-        options = ConduitBendingInputs.ANGLE_CHOICES,
-        selected = item.angle,
-        onSelect = { a -> onChange(item.copy(angle = a)) },
-        optionLabel = { if (it == ConduitBendingInputs.CUSTOM) "Custom" else "$it°" },
-    )
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "Bend angle",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            ConduitBendingInputs.ANGLE_CHOICES.forEach { a ->
+                FilterChip(
+                    selected = item.angle == a,
+                    onClick = { onChange(item.copy(angle = a)) },
+                    label = { Text(if (a == ConduitBendingInputs.CUSTOM) "Custom" else "$a°") },
+                )
+            }
+        }
+    }
     if (item.angle == ConduitBendingInputs.CUSTOM) {
         NumberField(
             label = "Custom angle",
@@ -847,12 +980,29 @@ private fun AxialRotationEditor(
 
 /** Continuous hook-once-at-End-A tape marking sheet for the entire stick. */
 @Composable
-private fun TapeMarkingSheetCard(plan: StickPlan, settings: AppSettings) {
+private fun TapeMarkingSheetCard(
+    plan: StickPlan,
+    settings: AppSettings,
+    onCopied: (String) -> Unit,
+) {
     val context = LocalContext.current
     val copyMark: (StickMark) -> Unit = { mark ->
         val posText = MeasureFormat.forClipboard(settings.format(Quantity.inches(mark.positionFromEndAIn)))
         context.getSystemService(ClipboardManager::class.java)
             ?.setPrimaryClip(ClipData.newPlainText(mark.label, posText))
+        onCopied("Copied ${mark.label}: $posText")
+    }
+    val copyAll: () -> Unit = {
+        val text = buildString {
+            appendLine("${plan.conduitSize.label}\" ${plan.conduit.code} · Cut ${settings.formatInches(plan.cutLengthIn)} (${plan.totalDegrees.fmt()}°)")
+            plan.marks.forEach { m ->
+                val pos = MeasureFormat.forClipboard(settings.format(Quantity.inches(m.positionFromEndAIn)))
+                appendLine("${m.label}: $pos (${m.alignment.label}, ${m.hookDirection.label}, ${m.bendAngleDeg.fmt()}°)")
+            }
+        }.trim()
+        context.getSystemService(ClipboardManager::class.java)
+            ?.setPrimaryClip(ClipData.newPlainText("Conduit Marks", text))
+        onCopied("Copied ${plan.marks.size} bend marks")
     }
 
     Card(
@@ -860,12 +1010,21 @@ private fun TapeMarkingSheetCard(plan: StickPlan, settings: AppSettings) {
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                "Continuous Tape Marking Sheet",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.semantics { heading() },
-            )
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Continuous Tape Marking Sheet",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                )
+                TextButton(onClick = copyAll) {
+                    Text("Copy all")
+                }
+            }
             Text(
                 fractionText("Hook tape once at End A (${settings.formatInches(plan.stickLengthIn)} stick). Tap a mark to copy."),
                 style = MaterialTheme.typography.bodySmall,

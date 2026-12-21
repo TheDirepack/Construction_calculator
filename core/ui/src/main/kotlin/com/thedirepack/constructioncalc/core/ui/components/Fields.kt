@@ -25,14 +25,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -224,7 +231,11 @@ object UnitText {
     }
 }
 
-/** A dropdown for picking one of many options (wire size, conduit type…). */
+/**
+ * A picker for choosing one of many options (wire size, conduit type…).
+ * Short lists open a compact dropdown with the current selection highlighted; long lists (> 10
+ * items) open a searchable dialog so electricians don't have to scroll 25+ AWG sizes blindly.
+ */
 @Composable
 fun <T> ChoiceField(
     label: String,
@@ -236,6 +247,7 @@ fun <T> ChoiceField(
     supportingText: String? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val useSearchDialog = options.size > 10
     Box(modifier) {
         PickerField(
             label = label,
@@ -245,17 +257,97 @@ fun <T> ChoiceField(
             trailingIcon = { Text("▾", style = MaterialTheme.typography.titleMedium) },
             modifier = Modifier.semantics { contentDescription = "$label: ${optionLabel(selected)}" },
         )
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            options.forEach { option ->
-                DropdownMenuItem(
-                    text = { Text(fractionText(optionLabel(option)), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    onClick = {
-                        onSelect(option)
-                        expanded = false
-                    },
-                )
+        if (!useSearchDialog) {
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                options.forEach { option ->
+                    val isSelected = option == selected
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                fractionText(optionLabel(option)),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        },
+                        trailingIcon = if (isSelected) {
+                            { Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold) }
+                        } else null,
+                        onClick = {
+                            onSelect(option)
+                            expanded = false
+                        },
+                    )
+                }
             }
         }
+    }
+    if (useSearchDialog && expanded) {
+        var query by remember { mutableStateOf("") }
+        val filtered = remember(options, query) {
+            val q = query.trim()
+            if (q.isEmpty()) options else options.filter { optionLabel(it).contains(q, ignoreCase = true) }
+        }
+        AlertDialog(
+            onDismissRequest = { expanded = false },
+            title = { Text(label) },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = { Text("Filter…") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    )
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        if (filtered.isEmpty()) {
+                            Text(
+                                "No matches",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 12.dp),
+                            )
+                        } else {
+                            filtered.forEachIndexed { index, option ->
+                                val isSelected = option == selected
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onSelect(option)
+                                            expanded = false
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        fractionText(optionLabel(option)),
+                                        modifier = Modifier.weight(1f),
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    if (isSelected) {
+                                        Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                if (index < filtered.lastIndex) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { expanded = false }) { Text("Close") }
+            },
+        )
     }
 }
 

@@ -35,9 +35,9 @@ import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleBlock
 import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleLayout
 import com.thedirepack.constructioncalc.core.model.design.Wire
 
-private val RowHeight = 62.dp
-private val NumberWidth = 22.dp
-private val PhaseWidth = 22.dp
+private val RowHeight = 50.dp
+private val NumberWidth = 20.dp
+private val PhaseWidth = 18.dp
 
 /**
  * The classic two-column panel schedule: odd positions down the left, even down the right, one row

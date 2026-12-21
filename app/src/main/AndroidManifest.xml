@@ -25,7 +25,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Open project or backup JSON and complete project ZIP files. -->
+            <!-- Open project/backup JSON, complete project ZIP, or PDF plans. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -33,13 +33,15 @@
                 <data android:scheme="content" />
                 <data android:mimeType="application/json" />
                 <data android:mimeType="application/zip" />
+                <data android:mimeType="application/pdf" />
             </intent-filter>
-            <!-- "Share to Construction Calc" from another app. -->
+            <!-- "Share to Construction Calc" from another app (projects, backups, or PDF plans). -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/json" />
                 <data android:mimeType="application/zip" />
+                <data android:mimeType="application/pdf" />
             </intent-filter>
         </activity>
     </application>

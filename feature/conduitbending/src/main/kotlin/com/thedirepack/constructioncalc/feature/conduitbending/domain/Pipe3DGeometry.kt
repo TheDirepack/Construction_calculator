@@ -45,6 +45,7 @@ data class BendArc3D(
     val angleDeg: Double,
     val axialRotationDeg: Double,
     val radiusIn: Double,
+    val arcCenter: Vec3 = centerPoint,
 )
 
 /**
@@ -73,7 +74,7 @@ data class Pipe3DPath(
  */
 object Pipe3DGeometry {
 
-    private const val ARC_STEPS_PER_90 = 12
+    private const val ARC_STEPS_PER_90 = 18
 
     fun build(plan: StickPlan): Pipe3DPath {
         if (!plan.hasResults || plan.physicalBends.isEmpty()) {
@@ -122,7 +123,8 @@ object Pipe3DGeometry {
             val nPerp = (side * cosPhi - up * sinPhi).normalized()
 
             val startPt = pos
-            val steps = max(4, ((bend.angleDeg / 90.0) * ARC_STEPS_PER_90).toInt())
+            val arcCenterPt = startPt + bendDir * r
+            val steps = max(6, ((bend.angleDeg / 90.0) * ARC_STEPS_PER_90).toInt())
             var midPt = startPt
             for (step in 1..steps) {
                 val t = alpha * step / steps
@@ -157,6 +159,7 @@ object Pipe3DGeometry {
                 angleDeg = bend.angleDeg,
                 axialRotationDeg = normalizeRotationDeg(bend.axialRotationDeg),
                 radiusIn = r,
+                arcCenter = arcCenterPt,
             )
         }
 

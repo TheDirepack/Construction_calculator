@@ -2,6 +2,7 @@ package com.thedirepack.constructioncalc.feature.panels
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.text.TextPaint
@@ -17,6 +18,7 @@ import com.thedirepack.constructioncalc.core.model.design.ProjectDesign
 import com.thedirepack.constructioncalc.core.model.design.Wire
 import com.thedirepack.constructioncalc.feature.panels.domain.LoadMath
 import com.thedirepack.constructioncalc.feature.panels.domain.PanelExportLayout
+import com.thedirepack.constructioncalc.feature.panels.domain.PanelFacts
 import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleBlock
 import com.thedirepack.constructioncalc.feature.panels.domain.ScheduleLayout
 import java.io.OutputStream
@@ -323,148 +325,157 @@ internal object PanelPdf {
         overflowHint: String,
     ) {
         val width = PAGE_W - 2 * MARGIN
-        val y = drawPanelHeader(canvas, project, panel, header, date, width, "Panel directory: ${panel.name}")
+        val y = drawCircuitDirectoryHeader(canvas, project, panel, header, date, width)
 
         val pd = design.panels.firstOrNull { it.panel.id == panel.id }
         val warnings = pageWarnings(design, panel, overflowHint)
         val totalsHeight = 16f + 12f * (3 + warnings.size) + 24f
         val schedule = ScheduleLayout.build(panel)
         val rows = schedule.rows.size
-        val headerRow = 16f
+        val headerRow = 18f
         val available = PAGE_H - MARGIN - totalsHeight - y - headerRow
-        val rowH = (available / rows.coerceAtLeast(1)).coerceIn(10f, 26f)
+        val rowH = (available / rows.coerceAtLeast(1)).coerceIn(10f, 24f)
 
-        val numFont = (rowH * 0.48f).coerceIn(6.2f, 9.5f)
-        val descFont = (rowH * 0.50f).coerceIn(6.8f, 11.5f)
-        val hintFont = (rowH * 0.33f).coerceIn(5.5f, 7.5f)
-        val numPaint = paint(numFont)
-        val brkPaint = paint(numFont, bold = true)
+        val numFont = (rowH * 0.46f).coerceIn(6.2f, 9.0f)
+        val descFont = (rowH * 0.48f).coerceIn(6.8f, 10.5f)
+        val brkFont = (rowH * 0.40f).coerceIn(5.8f, 8.2f)
+        val numPaint = paint(numFont, bold = true)
+        val brkPaint = paint(brkFont, bold = true)
         val descBold = paint(descFont, bold = true)
         val descMuted = paint(descFont, gray = true)
         val sparePaint = paint(descFont, bold = true, gray = true)
-        val hintPaint = paint(hintFont, gray = true)
-        val head = paint(7.5f, bold = true)
+        val head = paint(8f, bold = true)
+        val busLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF222222.toInt()
+            strokeWidth = 0.9f
+            style = Paint.Style.STROKE
+        }
+        val busDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF111111.toInt()
+            style = Paint.Style.FILL
+        }
+        val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF222222.toInt()
+            strokeWidth = 0.85f
+            style = Paint.Style.STROKE
+        }
+        val tiePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF111111.toInt()
+            strokeWidth = 1.6f
+            style = Paint.Style.STROKE
+        }
 
-        // Wide outer description columns with breaker and circuit number next to center phase bus.
-        val phaseW = 22f
-        val side = (width - phaseW) / 2f
-        val ckt = 24f
-        val brk = 34f
-        val desc = side - ckt - brk
+        // Physical panelboard Circuit Directory layout (matching real door directories like Alvis-Laing):
+        // Outer Ckt # | Wide Description | Breaker arc + Amps | Center A B (C) vertical busbars | Breaker arc + Amps | Wide Description | Outer Ckt #
+        val phases = if (panel.system.phases >= 3) listOf("A", "B", "C") else listOf("A", "B")
+        val busSpacing = 14f
+        val busW = busSpacing * phases.size + 10f
+        val side = (width - busW) / 2f
+        val cktW = 20f
+        val brkW = 28f
+        val descW = side - cktW - brkW
+
         val leftX = MARGIN
-        val phaseX = MARGIN + side
-        val rightX = phaseX + phaseW
-        val lDesc = leftX; val lBrk = lDesc + desc; val lCkt = lBrk + brk
-        val rCkt = rightX; val rBrk = rCkt + ckt; val rDesc = rBrk + brk
+        val lCkt = leftX
+        val lDesc = lCkt + cktW
+        val lBrk = lDesc + descW
+        val busX = leftX + side
+        val rBrk = busX + busW
+        val rDesc = rBrk + brkW
+        val rCkt = rDesc + descW
 
         val top = y
         val body = top + headerRow
         val bottom = body + rowH * rows
 
-        // Header fill and alternating subtle row shading before borders and text.
-        canvas.drawRect(MARGIN, top, MARGIN + width, body, headerFill)
-        schedule.rows.forEach { r ->
-            if (r.index % 2 == 1) {
-                val ry = body + rowH * r.index
-                canvas.drawRect(MARGIN, ry, MARGIN + width, ry + rowH, altRowFill)
-            }
-        }
-        // Keep spanned multi-pole breaker cells clean white so shading doesn't bisect them.
-        fun clearMultiPole(b: ScheduleBlock, leftSide: Boolean) {
-            if (b.rowSpan > 1) {
-                val by = body + rowH * b.firstRow
-                val x0 = if (leftSide) leftX else rCkt
-                val x1 = if (leftSide) leftX + side else rightX + side
-                canvas.drawRect(x0, by, x1, by + rowH * b.rowSpan, solidWhiteFill)
-            }
-        }
-        schedule.left.forEach { clearMultiPole(it, true) }
-        schedule.right.forEach { clearMultiPole(it, false) }
-
-        fun label(t: String, x: Float, colW: Float, center: Boolean = false) {
-            val tx = if (center) x + (colW - head.measureText(t)) / 2f else x + 4f
-            canvas.drawText(t, tx, top + 11f, head)
-        }
-        label("Description", lDesc, desc)
-        label("Brkr", lBrk, brk, center = true)
-        label("Ckt", lCkt, ckt, center = true)
-        label("Ph", phaseX, phaseW, center = true)
-        label("Ckt", rCkt, ckt, center = true)
-        label("Brkr", rBrk, brk, center = true)
-        label("Description", rDesc, desc)
-
-        canvas.drawRect(MARGIN, top, MARGIN + width, bottom, strongLine)
-        canvas.drawLine(MARGIN, body, MARGIN + width, body, strongLine)
-        listOf(lBrk, lCkt, phaseX, rCkt, rBrk, rDesc).forEach {
-            canvas.drawLine(it, top, it, bottom, line)
+        // Center A / B / C busbar headers above the vertical bus lines.
+        val busStartX = busX + (busW - busSpacing * (phases.size - 1)) / 2f
+        phases.forEachIndexed { idx, ph ->
+            val bx = busStartX + idx * busSpacing
+            canvas.drawText(ph, bx - head.measureText(ph) / 2f, top + 12f, head)
+            canvas.drawLine(bx, body, bx, bottom, busLinePaint)
         }
 
-        // Phase and slot numbers.
+        // Horizontal ruled lines for each circuit row + outer circuit numbers + phase bus taps.
         schedule.rows.forEach { r ->
             val ry = body + rowH * r.index
-            val baseline = ry + rowH * 0.5f + numFont * 0.35f
-            canvas.drawLine(phaseX, ry + rowH, phaseX + phaseW, ry + rowH, line)
-            canvas.drawText(
-                r.phase.name,
-                phaseX + (phaseW - brkPaint.measureText(r.phase.name)) / 2f,
-                baseline,
-                brkPaint,
-            )
+            val midY = ry + rowH * 0.5f
+            val lineBottom = ry + rowH
+            val textBase = lineBottom - rowH * 0.24f
+
+            canvas.drawLine(lCkt, lineBottom, lBrk, lineBottom, line)
+            canvas.drawLine(rDesc, lineBottom, rCkt + cktW, lineBottom, line)
+
             val leftNum = r.leftSlot.toString()
-            canvas.drawText(leftNum, lCkt + (ckt - numPaint.measureText(leftNum)) / 2f, baseline, numPaint)
+            canvas.drawText(leftNum, lCkt + 2f, textBase, numPaint)
             r.rightSlot?.let { slot ->
                 val rightNum = slot.toString()
-                canvas.drawText(rightNum, rCkt + (ckt - numPaint.measureText(rightNum)) / 2f, baseline, numPaint)
+                canvas.drawText(rightNum, rCkt + cktW - numPaint.measureText(rightNum) - 2f, textBase, numPaint)
+            }
+
+            val phaseIdx = r.phase.ordinal.coerceIn(0, phases.lastIndex)
+            val tapX = busStartX + phaseIdx * busSpacing
+            canvas.drawCircle(tapX, midY, 1.9f, busDotPaint)
+            canvas.drawLine(lBrk + brkW - 2f, midY, tapX, midY, busLinePaint)
+            if (r.rightSlot != null) {
+                canvas.drawLine(tapX, midY, rBrk + 2f, midY, busLinePaint)
+            }
+        }
+
+        fun drawBreakerArc(bx: Float, midY: Float, ampsText: String?) {
+            val arcW = (brkW - 6f).coerceAtLeast(10f)
+            val arcH = (rowH * 0.55f).coerceIn(6f, 11f)
+            val arcLeft = bx + 3f
+            val rect = RectF(arcLeft, midY - arcH / 2f, arcLeft + arcW, midY + arcH / 2f)
+            canvas.drawArc(rect, 180f, 180f, false, arcPaint)
+            if (!ampsText.isNullOrBlank()) {
+                val tw = brkPaint.measureText(ampsText)
+                canvas.drawText(ampsText, arcLeft + (arcW - tw) / 2f, midY - arcH * 0.35f, brkPaint)
             }
         }
 
         fun drawDoorBlock(b: ScheduleBlock, leftSide: Boolean) {
-            val by = body + rowH * b.firstRow
-            val bh = rowH * b.rowSpan
-            val x0 = if (leftSide) leftX else rCkt
-            val x1 = if (leftSide) leftX + side else rightX + side
-            canvas.drawLine(x0, by + bh, x1, by + bh, if (b.rowSpan > 1 || !b.isEmpty) strongLine else line)
-
             val dx = if (leftSide) lDesc else rDesc
             val bx = if (leftSide) lBrk else rBrk
-            val centerBaseline = by + bh * 0.5f + descFont * 0.35f
             val c = b.circuit ?: run {
-                canvas.drawText("space", dx + 4f, centerBaseline, descMuted)
-                return
-            }
-            if (c.kind == CircuitKind.SPACE) {
-                canvas.drawText(fit(circuitDescription(c), descMuted, desc - 8f), dx + 4f, centerBaseline, descMuted)
-                return
-            }
-
-            val brkText = ScheduleLayout.breakerText(c)
-            val brkBase = by + bh * 0.5f + numFont * 0.35f
-            canvas.drawText(brkText, bx + (brk - brkPaint.measureText(brkText)) / 2f, brkBase, brkPaint)
-            if (b.rowSpan > 1) {
-                val bxMid = bx + brk - 4f
-                canvas.drawLine(bxMid, by + rowH * 0.85f, bxMid, by + bh - rowH * 0.2f, strongLine)
-            }
-
-            if (c.kind == CircuitKind.SPARE) {
-                canvas.drawText(fit(circuitDescription(c), sparePaint, desc - 8f), dx + 4f, centerBaseline, sparePaint)
+                val ry = body + rowH * b.firstRow
+                val base = ry + rowH - rowH * 0.24f
+                canvas.drawText("SPACE", dx + 4f, base, descMuted)
                 return
             }
 
-            val mainText = c.description.trim().ifEmpty { "(no description)" }
-            val d = design.circuits[c.id]
-            val wireText = d?.let(Wire::text).orEmpty()
-            val vaText = (d?.loadVa ?: c.loadVa)?.let { Wire.number(it, 0) + " VA" }.orEmpty()
-            val hint = listOfNotNull(vaText.takeIf { it.isNotEmpty() }, wireText.takeIf { it.isNotEmpty() }).joinToString(" · ")
+            val isSpace = c.kind == CircuitKind.SPACE
+            val isSpare = c.kind == CircuitKind.SPARE
+            val labelText = when {
+                isSpace -> c.description.trim().ifEmpty { "SPACE" }.uppercase()
+                isSpare -> ("SPARE" + c.description.trim().takeIf { it.isNotEmpty() }?.let { " - $it" }.orEmpty()).uppercase()
+                else -> c.description.trim().ifEmpty { "(NO DESCRIPTION)" }.uppercase()
+            }
+            val textPaint = when {
+                isSpace -> descMuted
+                isSpare -> sparePaint
+                else -> descBold
+            }
 
-            if (hint.isNotEmpty() && bh >= 18f) {
-                val blockHeight = descFont + hintFont + 2.5f
-                val topPad = ((bh - blockHeight) / 2f).coerceAtLeast(1f)
-                val line1Base = by + topPad + descFont * 0.85f
-                val line2Base = line1Base + hintFont + 2.5f
-                canvas.drawText(fit(mainText, descBold, desc - 8f), dx + 4f, line1Base, descBold)
-                canvas.drawText(fit(hint, hintPaint, desc - 8f), dx + 4f, line2Base, hintPaint)
-            } else {
-                canvas.drawText(fit(mainText, descBold, desc - 8f), dx + 4f, centerBaseline, descBold)
+            // Print description on every pole row + curved breaker arc with amp rating on the first pole.
+            for (offset in 0 until b.rowSpan) {
+                val rowIdx = b.firstRow + offset
+                val ry = body + rowH * rowIdx
+                val midY = ry + rowH * 0.5f
+                val base = ry + rowH - rowH * 0.24f
+                canvas.drawText(fit(labelText, textPaint, descW - 8f), dx + 4f, base, textPaint)
+                if (!isSpace) {
+                    val ampsLabel = if (offset == 0) c.breakerAmps?.toString() else null
+                    drawBreakerArc(bx, midY, ampsLabel)
+                }
+            }
+
+            // Vertical handle-tie bar connecting multi-pole breaker arcs.
+            if (!isSpace && b.rowSpan > 1) {
+                val tieX = if (leftSide) bx + 4f else bx + brkW - 4f
+                val y0 = body + rowH * b.firstRow + rowH * 0.5f
+                val y1 = body + rowH * (b.firstRow + b.rowSpan - 1) + rowH * 0.5f
+                canvas.drawLine(tieX, y0, tieX, y1, tiePaint)
             }
         }
 
@@ -472,6 +483,65 @@ internal object PanelPdf {
         schedule.right.forEach { drawDoorBlock(it, false) }
 
         drawTotalsAndFooter(canvas, pd, warnings, bottom, width, date, pageNumber, pageCount)
+    }
+
+    private fun drawCircuitDirectoryHeader(
+        canvas: Canvas,
+        project: Project,
+        panel: Panel,
+        header: List<String>,
+        date: String,
+        width: Float,
+    ): Float {
+        val leftX = MARGIN
+        val rightColX = MARGIN + width * 0.56f
+        val rightColW = width * 0.44f
+        val titlePaint = paint(12f, bold = true)
+        val labelPaint = paint(8.5f, bold = true)
+        val valuePaint = paint(9f)
+        val mutedPaint = paint(8f, gray = true)
+
+        var leftY = MARGIN + 12f
+        if (header.isNotEmpty()) {
+            header.forEachIndexed { idx, lineText ->
+                val p = if (idx == 0) paint(12f, bold = true) else mutedPaint
+                canvas.drawText(fit(lineText, p, width * 0.52f), leftX, leftY, p)
+                leftY += if (idx == 0) 13f else 10f
+            }
+        } else {
+            canvas.drawText(fit(project.name.uppercase(), titlePaint, width * 0.52f), leftX, leftY, titlePaint)
+            leftY += 13f
+        }
+
+        var rightY = MARGIN + 12f
+        canvas.drawText("CIRCUIT DIRECTORY", rightColX, rightY, titlePaint)
+        rightY += 13f
+        fun drawMetaRow(label: String, value: String) {
+            canvas.drawText(label, rightColX, rightY, labelPaint)
+            val vx = rightColX + labelPaint.measureText(label) + 4f
+            val valW = (rightColX + rightColW - vx).coerceAtLeast(20f)
+            canvas.drawText(fit(value, valuePaint, valW), vx, rightY, valuePaint)
+            canvas.drawLine(vx, rightY + 2f, rightColX + rightColW, rightY + 2f, line)
+            rightY += 13f
+        }
+        drawMetaRow("PANELBOARD:", panel.name)
+        drawMetaRow("VOLT / PHASE:", panel.system.label)
+        drawMetaRow("DATE:", date)
+
+        var y = maxOf(leftY, rightY) + 6f
+        val nameSummary = listOfNotNull(
+            panel.location.trim().takeIf { it.isNotEmpty() } ?: project.name,
+            panel.busAmps?.let { "${it}A BUS" },
+            panel.mainAmps?.let { "${it}A MAIN" } ?: "MLO",
+            PanelFacts.fedFromText(project, panel)?.let { "FED FROM $it" },
+        ).joinToString("   ·   ").uppercase()
+        val fullLine = "NAME: $nameSummary"
+        val summaryW = labelPaint.measureText(fullLine)
+        val summaryX = (MARGIN + (width - summaryW) / 2f).coerceAtLeast(MARGIN)
+        canvas.drawText(fit(fullLine, labelPaint, width), summaryX, y, labelPaint)
+        y += 8f
+        canvas.drawLine(MARGIN, y, MARGIN + width, y, strongLine)
+        return y + 6f
     }
 
     internal fun drawDistributionSingleCanvas(

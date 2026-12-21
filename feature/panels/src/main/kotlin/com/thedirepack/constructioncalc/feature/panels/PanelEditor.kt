@@ -1,5 +1,8 @@
 package com.thedirepack.constructioncalc.feature.panels
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -17,6 +20,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,11 +63,15 @@ private data class SheetTarget(val circuit: Circuit, val isNew: Boolean)
 internal fun PanelEditor(ctx: PanelsContext, panel: Panel, modifier: Modifier = Modifier) {
     var section by rememberSaveable { mutableStateOf(EditorSection.SCHEDULE) }
     var sheet by remember { mutableStateOf<SheetTarget?>(null) }
+    var scanPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    val pickPanelPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) scanPhotoUri = uri
+    }
     val pd = ctx.design.panels.firstOrNull { it.panel.id == panel.id }
 
-    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.padding(horizontal = 4.dp)) {
-            Text(panel.name, style = MaterialTheme.typography.titleLarge)
+            Text(panel.name, style = MaterialTheme.typography.titleMedium)
             Text(PanelFacts.summary(panel), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (panel.location.isNotBlank()) {
                 Text(panel.location, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -74,13 +82,42 @@ internal fun PanelEditor(ctx: PanelsContext, panel: Panel, modifier: Modifier = 
             EditorSection.SCHEDULE -> ScheduleSection(ctx, panel, pd, onAddAt = { slot ->
                 val c = newCircuit(panel, 1, slot)
                 if (c == null) ctx.host.showMessage("${panel.name} has no free positions") else sheet = SheetTarget(c, true)
-            }, onOpen = { sheet = SheetTarget(it, false) })
+            }, onOpen = { sheet = SheetTarget(it, false) }, onScanPhoto = { pickPanelPhoto.launch("image/*") })
             EditorSection.SETTINGS -> PanelSettings(ctx, panel)
         }
     }
 
     sheet?.let { target ->
-        CircuitSheet(ctx, panel.id, target.circuit, target.isNew, onDismiss = { sheet = null })
+        CircuitSheet(
+            ctx = ctx,
+            initialPanelId = panel.id,
+            initial = target.circuit,
+            isNew = target.isNew,
+            onDismiss = { sheet = null },
+            onSavedAndNext = { savedPanelId ->
+                val latestPanel = ctx.project.panel(savedPanelId) ?: panel
+                val next = newCircuit(latestPanel, 1, -1)
+                if (next == null) {
+                    sheet = null
+                    ctx.host.showMessage("${latestPanel.name} is full")
+                } else {
+                    sheet = SheetTarget(next, true)
+                }
+            },
+        )
+    }
+    scanPhotoUri?.let { uri ->
+        PanelOcrImportDialog(
+            imageUri = uri,
+            defaultPanelName = panel.name,
+            existingPanel = panel,
+            onDismiss = { scanPhotoUri = null },
+            onConfirmMerge = { merged ->
+                ctx.edit { project, now -> project.updatePanel(panel.id, now) { merged } }
+                scanPhotoUri = null
+                ctx.host.showMessage("Imported scanned circuits into ${panel.name}.")
+            },
+        )
     }
 }
 
@@ -92,18 +129,45 @@ private fun ScheduleSection(
     pd: PanelDesign?,
     onAddAt: (Int) -> Unit,
     onOpen: (Circuit) -> Unit,
+    onScanPhoto: () -> Unit,
 ) {
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
     val activeFilter = filter?.takeIf { id -> ctx.project.groups.any { it.id == id } }
 
     if (!ctx.readOnly) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Button(onClick = { onAddAt(-1) }) { Text("Add circuit") }
-            Text(
-                "Tap a position to add or edit.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            OutlinedButton(onClick = onScanPhoto) { Text("Scan photo") }
+        }
+    }
+    if (pd != null) {
+        val used = panel.circuits.sumOf { if (it.kind == CircuitKind.SPACE) 0 else it.poles }
+        val phaseSummary = pd.phaseAmps.entries.joinToString(" · ") { (ph, a) -> "${ph.name} ${Wire.amps(a)}" }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    phaseSummary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    "${Wire.va(pd.totalVa)} · $used/${panel.spaces}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
     if (ctx.project.groups.isNotEmpty()) {

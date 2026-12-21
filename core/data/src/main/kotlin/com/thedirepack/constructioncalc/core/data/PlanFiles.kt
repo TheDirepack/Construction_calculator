@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.ProjectCodec
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -55,7 +56,22 @@ class PlanFiles(private val context: Context) {
         try {
             StorageMaintenance.retainImportedMedia(pdfs = listOf(staged.sha256))
             commit(staged)
-            PlanDrawing(name = name, sha256 = staged.sha256)
+            val base = PlanDrawing(name = name, sha256 = staged.sha256)
+            val imported = runCatching {
+                PDFBoxResourceLoader.init(context.applicationContext)
+                BluebeamPdfReader.read(file(staged.sha256), skipManagedWhenPieceInfoPresent = true)
+            }.getOrNull()
+            if (imported != null && !imported.isEmpty) {
+                if (imported.photos.isNotEmpty()) {
+                    val photos = PlanPhotos(context)
+                    imported.photos.forEach { photo ->
+                        runCatching { photos.importBytes(photo.data, expectedHash = photo.sha256) }
+                    }
+                }
+                applyImportedPdfData(base, imported)
+            } else {
+                base
+            }
         } finally {
             staged.temp.delete()
         }
@@ -103,6 +119,22 @@ class PlanFiles(private val context: Context) {
             if (!fileMatchesSha256(destination, staged.sha256, staged.temp.length())) {
                 AtomicFiles.moveIntoPlace(staged.temp, destination)
             }
+        } finally {
+            staged.temp.delete()
+        }
+    }
+
+    /**
+     * Imports a locally generated PDF file (for example, a copy with embedded annotations or an
+     * OCR text layer) into content-addressed storage, validates it before committing, protects it
+     * against immediate GC, and returns its SHA-256.
+     */
+    fun storeLocalPdf(source: File, validatePdf: Boolean = true): String {
+        val staged = source.inputStream().use { stage(it, validatePdf = validatePdf) }
+        return try {
+            StorageMaintenance.retainImportedMedia(pdfs = listOf(staged.sha256))
+            commit(staged)
+            staged.sha256
         } finally {
             staged.temp.delete()
         }

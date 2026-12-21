@@ -89,6 +89,8 @@ import com.thedirepack.constructioncalc.core.ui.components.Notice
 import com.thedirepack.constructioncalc.core.ui.components.NoticeLevel
 import com.thedirepack.constructioncalc.core.ui.components.ResultCard
 import com.thedirepack.constructioncalc.core.ui.components.SegmentedChoice
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideControl
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideMode
 import com.thedirepack.constructioncalc.core.ui.components.ToggleRow
 import com.thedirepack.constructioncalc.core.ui.components.ToolScaffold
 import com.thedirepack.constructioncalc.core.ui.components.UnitField
@@ -193,17 +195,23 @@ fun ConduitFillScreen(host: ToolHost) {
                 onOpenFitSheet = { showFitSheet = true },
             )
 
-            VoltageAndNeutralSection(
-                inputs = inputs,
-                guidance = neutralGuidance,
-                vm = vm,
-            )
-
             ConductorsSection(
                 inputs = inputs,
                 vm = vm,
                 settings = settings,
             )
+
+            AdvancedSection(
+                title = "Voltage, neutrals & MWBC",
+                summary = neutralGuidance.headline,
+                initiallyExpanded = inputs.circuitCount > 1 || inputs.voltageSystem != VoltageSystem.V120.name,
+            ) {
+                VoltageAndNeutralSection(
+                    inputs = inputs,
+                    guidance = neutralGuidance,
+                    vm = vm,
+                )
+            }
 
             ThermalsAdvancedSection(
                 inputs = inputs,
@@ -560,10 +568,11 @@ private fun ConductorsSection(
             }
         }
 
-        // 1-tap preset strip
-        FlowRow(
+        // 1-tap preset strip (single horizontal row on phones so conductor cards stay above the fold)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             CircuitPreset.entries.forEach { preset ->
                 val enabled = preset == CircuitPreset.NAMED_CABLE || inputs.groups.size < ConduitFillViewModel.MAX_GROUPS ||
@@ -719,15 +728,15 @@ private fun CompactConductorRow(
                         selected = size,
                         onSelect = { vm.setSize(index, it) },
                         optionLabel = { sizeLabel(it, settings) },
-                        modifier = Modifier.weight(0.45f),
+                        modifier = Modifier.weight(0.42f),
                     )
                     ChoiceField(
                         label = "Insulation",
                         options = insulationCodes,
                         selected = group.insulation,
                         onSelect = { vm.setInsulation(index, it) },
-                        optionLabel = ::insulationLabel,
-                        modifier = Modifier.weight(0.55f),
+                        optionLabel = { code -> code.ifBlank { insulationLabel(code) } },
+                        modifier = Modifier.weight(0.58f),
                     )
                 }
             }
@@ -878,19 +887,19 @@ private fun ThermalsAdvancedSection(
                 fontWeight = FontWeight.Medium,
             )
         }
-        UnitField(
-            label = "Ambient temperature",
-            measure = Measure.TEMPERATURE,
-            value = inputs.ambientC,
-            onValueChange = vm::setAmbient,
-            pickKinds = setOf(ValueKind.TEMPERATURE),
-            supportingText = "NEC tables are based on $basisText (${Measure.TEMPERATURE.format(Code.book.values.ambientBasisC, if (settings.isMetric) UnitSystem.IMPERIAL else UnitSystem.METRIC, 0)}): < increases, > derates",
-        )
-        ToggleRow(
-            title = "Rooftop, in sunlight",
-            detail = AmbientCorrection.rooftopConditionText(settings.unitSystem),
-            checked = inputs.rooftop,
-            onCheckedChange = vm::setRooftop,
+        ThermalOverrideControl(
+            mode = ThermalOverrideMode.AMPACITY,
+            ambientCelsius = inputs.ambientC,
+            onAmbientCelsiusChange = vm::setAmbient,
+            unitSystem = settings.unitSystem,
+            extraContent = {
+                ToggleRow(
+                    title = "Rooftop, in sunlight",
+                    detail = AmbientCorrection.rooftopConditionText(settings.unitSystem),
+                    checked = inputs.rooftop,
+                    onCheckedChange = vm::setRooftop,
+                )
+            },
         )
         ChoiceField(
             label = "Conductor material",

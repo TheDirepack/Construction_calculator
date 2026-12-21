@@ -1,13 +1,13 @@
 package com.thedirepack.constructioncalc.feature.formulas
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -17,11 +17,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
@@ -63,13 +65,15 @@ import com.thedirepack.constructioncalc.core.model.ToolInputs
 import com.thedirepack.constructioncalc.core.model.ToolTarget
 import com.thedirepack.constructioncalc.core.model.ValueKind
 import com.thedirepack.constructioncalc.core.ui.R
+import com.thedirepack.constructioncalc.core.ui.components.AdvancedSection
 import com.thedirepack.constructioncalc.core.ui.components.ChoiceField
 import com.thedirepack.constructioncalc.core.ui.components.FormSection
 import com.thedirepack.constructioncalc.core.ui.components.NumberField
 import com.thedirepack.constructioncalc.core.ui.components.ResultCard
 import com.thedirepack.constructioncalc.core.ui.components.SegmentedChoice
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideControl
+import com.thedirepack.constructioncalc.core.ui.components.ThermalOverrideMode
 import com.thedirepack.constructioncalc.core.ui.components.ToolScaffold
-import com.thedirepack.constructioncalc.core.ui.components.UnitField
 import com.thedirepack.constructioncalc.core.ui.conductorSizeLabel
 import com.thedirepack.constructioncalc.core.ui.rememberAppSettings
 import com.thedirepack.constructioncalc.core.ui.tool.ItemDraft
@@ -82,6 +86,28 @@ import com.thedirepack.constructioncalc.core.ui.tool.toolViewModel
 /** Reference topic id for a formula's entry on the formula sheet. */
 fun formulaTopic(formulaId: String) = "formula:$formulaId"
 
+private val TOP_FORMULA_DEFAULTS = listOf(
+    "ohms-law" to "Ohm's Law",
+    "power-three-phase" to "3φ Power",
+    "solar-array-yield" to "Solar PV",
+)
+
+private val SHORT_FORMULA_LABELS = mapOf(
+    "ohms-law" to "Ohm's Law",
+    "continuous-load" to "80% Breaker",
+    "power-single-phase" to "1φ Power",
+    "power-three-phase" to "3φ Power",
+    "solar-array-yield" to "Solar PV",
+    "solar-battery-bank" to "Solar Battery",
+    "battery-runtime" to "UPS Runtime",
+    "solar-string-voc" to "PV Voc",
+    "solar-ocpd-sizing" to "PV OCPD",
+    "motor-current-three-phase" to "3φ Motor",
+    "short-circuit-current" to "Fault Isc",
+    "btu-watts" to "BTU ↔ kW",
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FormulasScreen(host: ToolHost) {
     val vm: FormulasViewModel = toolViewModel(FormulasTool.ID, host)
@@ -122,6 +148,7 @@ fun FormulasScreen(host: ToolHost) {
 
     var query by rememberSaveable { mutableStateOf("") }
     var favoritesOnly by rememberSaveable { mutableStateOf(false) }
+    var showFormulaPicker by rememberSaveable { mutableStateOf(false) }
     var showCodeDialog by rememberSaveable { mutableStateOf(false) }
 
     val inputs = vm.inputs
@@ -152,8 +179,8 @@ fun FormulasScreen(host: ToolHost) {
         }),
     ) { padding ->
         Column(
-            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SegmentedChoice(
                 options = FormulasMode.entries,
@@ -163,65 +190,150 @@ fun FormulasScreen(host: ToolHost) {
                 optionLabel = { it.label },
             )
 
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = !codeOverride.isInherited,
-                    onClick = { showCodeDialog = true },
-                    label = { Text(chipLabel) },
-                )
-                Text(
-                    if (codeOverride.isInherited) "App code setting · Tap to override" else "Per-tool override · Tap to change",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            if (isWireLength || !codeOverride.isInherited) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = !codeOverride.isInherited,
+                        onClick = { showCodeDialog = true },
+                        label = { Text(chipLabel) },
+                    )
+                    Text(
+                        if (codeOverride.isInherited) "App code setting · Tap to override" else "Per-tool override · Tap to change",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             if (isWireLength) {
                 ResistanceLengthContent(inputs, vm, settings, overrideProfile, wireOutput, host)
             } else {
-                val filteredFormulas = remember(query, favoritesOnly, favoriteIds) {
-                    FormulasCatalogSearch.filter(query, favoritesOnly, favoriteIds)
+                val quickItems = remember(favoriteFormulas, formula) {
+                    val base = buildList {
+                        favoriteFormulas.take(3).forEach { f ->
+                            add(f to (SHORT_FORMULA_LABELS[f.id] ?: f.title))
+                        }
+                        TOP_FORMULA_DEFAULTS.forEach { (id, shortLabel) ->
+                            if (size < 3 && none { it.first.id == id }) {
+                                FormulaCatalog.find(id)?.let { add(it to shortLabel) }
+                            }
+                        }
+                    }
+                    if (base.any { it.first.id == formula.id }) {
+                        base
+                    } else {
+                        base.take(2) + (formula to (SHORT_FORMULA_LABELS[formula.id] ?: formula.title))
+                    }
                 }
+                val activeIsFavorite = formula.id in favoriteIds
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = query,
-                            onValueChange = { query = it },
-                            label = { Text("Search formulas (Ohm, Motor, 3-phase…)") },
-                            singleLine = true,
-                            trailingIcon = if (query.isEmpty()) null else ({
-                                IconButton(onClick = { query = "" }) {
-                                    Icon(painterResource(R.drawable.ic_close), contentDescription = "Clear search")
-                                }
-                            }),
-                            modifier = Modifier.weight(1f),
-                        )
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    quickItems.forEach { (item, chipText) ->
+                        val isFav = item.id in favoriteIds
                         FilterChip(
-                            selected = favoritesOnly,
-                            onClick = { favoritesOnly = !favoritesOnly },
-                            leadingIcon = {
-                                Icon(
-                                    painterResource(if (favoritesOnly) R.drawable.ic_star else R.drawable.ic_star_border),
-                                    contentDescription = null,
-                                )
-                            },
-                            label = {
-                                Text(if (favoriteIds.isEmpty()) "Favorites" else "Favorites (${favoriteIds.size})")
-                            },
+                            selected = item.id == formula.id,
+                            onClick = { vm.update { it.withFormula(item) } },
+                            leadingIcon = if (!isFav) null else ({
+                                Icon(painterResource(R.drawable.ic_star), contentDescription = null)
+                            }),
+                            label = { Text(chipText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         )
                     }
+                    FilterChip(
+                        selected = false,
+                        onClick = { showFormulaPicker = true },
+                        label = { Text("All (${FormulaCatalog.all.size})…") },
+                    )
+                }
 
-                    if (query.isNotBlank() || favoritesOnly) {
-                        OutlinedCard(Modifier.fillMaxWidth()) {
+                // Compact active-formula header (tapping opens full picker)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { showFormulaPicker = true }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            formula.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${formula.group.label} · ${formula.summary}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(onClick = { store.toggleFavorite(formula.id) }) {
+                        Icon(
+                            painterResource(if (activeIsFavorite) R.drawable.ic_star else R.drawable.ic_star_border),
+                            contentDescription = if (activeIsFavorite) "Remove ${formula.title} from favorites" else "Add ${formula.title} to favorites",
+                            tint = if (activeIsFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (showFormulaPicker) {
+                    val filteredFormulas = remember(query, favoritesOnly, favoriteIds) {
+                        FormulasCatalogSearch.filter(query, favoritesOnly, favoriteIds)
+                    }
+                    val grouped = remember(filteredFormulas) {
+                        filteredFormulas.groupBy { it.group }
+                    }
+                    ModalBottomSheet(onDismissRequest = { showFormulaPicker = false }) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 24.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("Electrical formulas (${FormulaCatalog.all.size})", style = MaterialTheme.typography.titleMedium)
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = query,
+                                    onValueChange = { query = it },
+                                    label = { Text("Search (Ohm, Solar, Motor, 3φ…)") },
+                                    singleLine = true,
+                                    trailingIcon = if (query.isEmpty()) null else ({
+                                        IconButton(onClick = { query = "" }) {
+                                            Icon(painterResource(R.drawable.ic_close), contentDescription = "Clear search")
+                                        }
+                                    }),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                FilterChip(
+                                    selected = favoritesOnly,
+                                    onClick = { favoritesOnly = !favoritesOnly },
+                                    leadingIcon = {
+                                        Icon(
+                                            painterResource(if (favoritesOnly) R.drawable.ic_star else R.drawable.ic_star_border),
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    label = { Text(if (favoriteIds.isEmpty()) "Fav" else "${favoriteIds.size}") },
+                                )
+                            }
                             if (filteredFormulas.isEmpty()) {
                                 val emptyMessage = if (favoritesOnly && query.isBlank()) {
                                     "No favorite formulas yet. Tap the star next to any formula to save it."
@@ -232,105 +344,69 @@ fun FormulasScreen(host: ToolHost) {
                                     emptyMessage,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(12.dp),
+                                    modifier = Modifier.padding(vertical = 12.dp),
                                 )
                             } else {
                                 Column(
-                                    Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()),
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 420.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    filteredFormulas.forEachIndexed { idx, candidate ->
-                                        val isSelected = candidate.id == formula.id
-                                        val isFav = candidate.id in favoriteIds
-                                        Row(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .clickable { vm.update { it.withFormula(candidate) } }
-                                                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Column(Modifier.weight(1f)) {
-                                                Text(
-                                                    candidate.title,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Text(
-                                                    candidate.summary,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                    grouped.forEach { (group, items) ->
+                                        Text(
+                                            group.label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+                                        )
+                                        items.forEachIndexed { idx, candidate ->
+                                            val isSelected = candidate.id == formula.id
+                                            val isFav = candidate.id in favoriteIds
+                                            Row(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        vm.update { it.withFormula(candidate) }
+                                                        showFormulaPicker = false
+                                                    }
+                                                    .padding(vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(
+                                                        candidate.title,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        candidate.summary,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                IconButton(onClick = { store.toggleFavorite(candidate.id) }) {
+                                                    Icon(
+                                                        painterResource(if (isFav) R.drawable.ic_star else R.drawable.ic_star_border),
+                                                        contentDescription = if (isFav) "Remove ${candidate.title} from favorites" else "Add ${candidate.title} to favorites",
+                                                        tint = if (isFav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
                                             }
-                                            IconButton(onClick = { store.toggleFavorite(candidate.id) }) {
-                                                Icon(
-                                                    painterResource(if (isFav) R.drawable.ic_star else R.drawable.ic_star_border),
-                                                    contentDescription = if (isFav) "Remove ${candidate.title} from favorites" else "Add ${candidate.title} to favorites",
-                                                    tint = if (isFav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
+                                            if (idx < items.lastIndex) {
+                                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
                                             }
-                                        }
-                                        if (idx < filteredFormulas.lastIndex) {
-                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                                         }
                                     }
                                 }
                             }
-                        }
-                    } else if (favoriteFormulas.isNotEmpty()) {
-                        Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            favoriteFormulas.forEach { fav ->
-                                FilterChip(
-                                    selected = fav.id == formula.id,
-                                    onClick = { vm.update { it.withFormula(fav) } },
-                                    leadingIcon = {
-                                        Icon(painterResource(R.drawable.ic_star), contentDescription = null)
-                                    },
-                                    label = { Text(fav.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                )
-                            }
-                        }
-                    }
-
-                    val dropdownOptions = remember(filteredFormulas, formula) {
-                        when {
-                            filteredFormulas.isEmpty() -> FormulasCatalogSearch.ordered
-                            formula in filteredFormulas -> filteredFormulas
-                            else -> listOf(formula) + filteredFormulas
-                        }
-                    }
-                    val activeIsFavorite = formula.id in favoriteIds
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ChoiceField(
-                            label = "Formula",
-                            options = dropdownOptions,
-                            selected = formula,
-                            onSelect = { f -> vm.update { it.withFormula(f) } },
-                            optionLabel = { it.title },
-                            supportingText = formula.summary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(
-                            onClick = { store.toggleFavorite(formula.id) },
-                            modifier = Modifier.padding(top = 8.dp),
-                        ) {
-                            Icon(
-                                painterResource(if (activeIsFavorite) R.drawable.ic_star else R.drawable.ic_star_border),
-                                contentDescription = if (activeIsFavorite) "Remove ${formula.title} from favorites" else "Add ${formula.title} to favorites",
-                                tint = if (activeIsFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         }
                     }
                 }
@@ -339,9 +415,13 @@ fun FormulasScreen(host: ToolHost) {
                     Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FlowRow(
+                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
                         formula.relations.forEach { r ->
-                            Text(r.expression, style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif)
+                            Text(r.expression, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Serif)
                         }
                     }
                 }
@@ -366,6 +446,7 @@ fun FormulasScreen(host: ToolHost) {
                         TextButton(onClick = { host.openTool(toolId) }) { Text("Open ${tools.titleOf(toolId)}") }
                     }
                     TextButton(onClick = { host.openReference(formulaTopic(formula.id)) }) { Text("Formula sheet") }
+                    TextButton(onClick = { showCodeDialog = true }) { Text(chipLabel) }
                 }
 
                 ResultCard(
@@ -469,6 +550,19 @@ private fun ResistanceLengthContent(
             onSelect = { s -> vm.update { it.copy(wireSize = s.label) } },
             optionLabel = { settings.conductorSizeLabel(it).replace("/0", "∕0") },
         )
+    }
+
+    val tempOverridden = inputs.wireAmbientC.toDoubleOrNull()?.let { kotlin.math.abs(it - 20.0) > 0.5 } == true
+    val advSummary = buildList {
+        if (hasSolid && inputs.wireStranding != Stranding.STRANDED) add(inputs.wireStranding.label)
+        if (tempOverridden) add("Thermal override")
+    }.joinToString(" · ").ifEmpty { "Normal temp ($tableBasisTempText basis)" }
+
+    AdvancedSection(
+        title = "Stranding & temperature",
+        summary = advSummary,
+        initiallyExpanded = tempOverridden,
+    ) {
         if (hasSolid) {
             SegmentedChoice(
                 options = Stranding.entries,
@@ -478,13 +572,11 @@ private fun ResistanceLengthContent(
                 optionLabel = { it.label },
             )
         }
-        UnitField(
-            label = "Conductor temperature",
-            measure = Measure.TEMPERATURE,
-            value = inputs.wireAmbientC,
-            onValueChange = { t -> vm.update { it.copy(wireAmbientC = t) } },
-            pickKinds = setOf(ValueKind.TEMPERATURE),
-            supportingText = "Corrects from the $tableBasisTempText basis of NEC $tableCite.",
+        ThermalOverrideControl(
+            mode = ThermalOverrideMode.RESISTANCE,
+            ambientCelsius = inputs.wireAmbientC,
+            onAmbientCelsiusChange = { t -> vm.update { it.copy(wireAmbientC = t) } },
+            unitSystem = settings.unitSystem,
         )
     }
 

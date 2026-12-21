@@ -172,6 +172,14 @@ class UnitTableTest {
         assertRel(5.28, one(r, "okft", "omi"), 1e-12)
     }
 
+    @Test fun torqueMatchesDefinitions() {
+        val t = ConversionCategory.TORQUE
+        assertEquals(Rational.of(12), Conversions.convert(Rational.ONE, unit(t, "ftlbf"), unit(t, "inlbf")))
+        assertRel(1.3558179483, one(t, "ftlbf", "nm"), 1e-9)
+        assertRel(8.8507457916, one(t, "nm", "inlbf"), 1e-8)
+        assertRel(9.80665, one(t, "kgfm", "nm"), 1e-9)
+    }
+
     @Test fun convertAllListsEveryUnitInOrder() {
         val rows = Conversions.convertAll(ConversionCategory.LENGTH, Rational.ONE, unit(ConversionCategory.LENGTH, "ft"))
         assertEquals(UnitTable.unitsFor(ConversionCategory.LENGTH).map { it.id }, rows.map { it.unit.id })

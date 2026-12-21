@@ -93,12 +93,13 @@ class FileProjectStore(private val dir: File) : ProjectStore {
             upserts.forEach { writeProject(it) }
             (removals - writtenIds).forEach { AtomicFiles.delete(fileFor(it)) }
             AtomicFiles.delete(restoreJournal)
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
             try {
                 recoverInterruptedRestore()
-            } catch (recoveryError: Exception) {
+            } catch (recoveryError: Throwable) {
                 error.addSuppressed(recoveryError)
             }
+            if (error is Error) throw error
             throw IOException("Could not restore projects: ${error.message ?: "a storage write failed"}", error)
         }
     }

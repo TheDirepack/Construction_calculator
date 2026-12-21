@@ -38,13 +38,16 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -207,17 +210,141 @@ internal fun ProjectDetailScreen(project: Project, host: ToolHost, onBack: () ->
         },
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(bottom = 32.dp)) {
-            item(key = "quick-links") {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            item(key = "drawings-hero") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    ),
                 ) {
-                    OutlinedButton(
-                        onClick = { host.openTool(ToolIds.DRAWINGS, target = ToolTarget.OfProject(project.id)) },
-                    ) { Text("Drawings · ${project.drawings.size}") }
-                    OutlinedButton(
-                        onClick = { host.openTool(ToolIds.PANELS, target = ToolTarget.OfProject(project.id)) },
-                    ) { Text("Panels · ${project.panels.size}") }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Project Drawings",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    if (project.drawings.isEmpty()) {
+                                        "Plans, markups & takeoff — start your project here"
+                                    } else {
+                                        val totalRoutes = project.drawings.sumOf { it.routes.size }
+                                        val totalMarks = project.drawings.sumOf { it.marks.size + it.measurements.size }
+                                        "${plural(project.drawings.size, "drawing")} · ${plural(totalRoutes, "route")} · ${plural(totalMarks, "markup")}"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Button(
+                                onClick = { host.openTool(ToolIds.DRAWINGS, target = ToolTarget.OfProject(project.id)) },
+                            ) {
+                                Text(if (project.drawings.isEmpty()) "Import PDF" else "Open")
+                            }
+                        }
+
+                        if (project.drawings.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            project.drawings.take(3).forEach { drawing ->
+                                val parts = buildList {
+                                    if (drawing.routes.isNotEmpty()) add(plural(drawing.routes.size, "route"))
+                                    if (drawing.measurements.isNotEmpty()) add(plural(drawing.measurements.size, "measurement"))
+                                    if (drawing.marks.isNotEmpty()) add(plural(drawing.marks.size, "mark"))
+                                }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            host.openTool(ToolIds.DRAWINGS, target = ToolTarget.OfProject(project.id))
+                                        }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            drawing.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            parts.ifEmpty { listOf("No markups yet") }.joinToString(" · "),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        "View →",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                            if (project.drawings.size > 3) {
+                                Text(
+                                    "+${project.drawings.size - 3} more drawing(s) in Drawings",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            item(key = "panels-card") {
+                OutlinedCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clickable { host.openTool(ToolIds.PANELS, target = ToolTarget.OfProject(project.id)) },
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Panel Schedules · ${project.panels.size}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                if (project.panels.isEmpty()) {
+                                    "Create panels, circuits & circuit directory PDFs"
+                                } else {
+                                    project.panels.take(3).joinToString(" · ") { it.name }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            onClick = { host.openTool(ToolIds.PANELS, target = ToolTarget.OfProject(project.id)) },
+                        ) {
+                            Text(if (project.panels.isEmpty()) "Add panel" else "Open")
+                        }
+                    }
                 }
             }
             if (readOnly) {

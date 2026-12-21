@@ -124,15 +124,35 @@ Image-only pages fall back to on-device OCR:
   The model ships in the APK, requires no Google Play Services, needs no model download, and
   recognition runs fully on-device. ML Kit may schedule its own non-blocking library telemetry,
   which fails harmlessly offline.
-- Scanned recognition often drops or inserts spaces (for example `PANEL A1` can come back as
-  `PANELA1`); OCR hit matching therefore ignores whitespace differences.
-- Recognized lines are cached per PDF SHA-256 and page in the app cache (`sheet-ocr/`), so
-  repeated searches are instant and the cache can be cleared by the OS at any time.
+- Scanned pages go through adaptive on-device pre-processing (using the already-bundled OpenCV
+  library): uneven shadows or low-contrast scans receive background illumination normalization,
+  gentle CLAHE, and unsharp masking (leaving crisp white-background scans intact), small-angle
+  skew (`0.7°–10°`) is deskewed with exact inverse coordinate mapping back to page points, and
+  large plan sheets receive a higher-DPI title-block ROI pass so small sheet numbers stay legible.
+- Recognized OCR lines are post-processed before caching: quotes/primes/dashes/vulgar fractions
+  and imperial dimensions (`12'-6"`, `1-1/2"`, `1/8" = 1'-0"`) are normalized, overlapping
+  full-page/ROI duplicates are removed, same-row fragments are merged without crossing column
+  gutters, multi-column layouts are ordered with recursive XY-cut, and hyphenated line breaks are
+  rejoined while preserving hyphenated identifiers (`L4A-16`, `LP-1A`).
+- OCR search matching ignores whitespace differences, normalizes quotes/primes/dashes/fractions,
+  and bridges multi-word queries wrapped across up to 3 spatially adjacent lines. When scanned
+  sheets are OCR'd in the Sheets browser, discovered title-block sheet numbers and titles populate
+  unlabeled sheets without overriding embedded or custom labels.
+- **One-time idle background embedding**: when a scanned PDF is open in an editable project and
+  the editor is idle (no indexing, export, search, symbol recognition, or canvas interaction), a
+  low-priority background pass runs OCR once across the document's image-only pages, embeds the
+  recognized text as an invisible searchable PDF text layer (`Tr 3` wrapped in `/CC_OCR` marked
+  content) with document (`CC_OcrComplete`, `ConstructionCalc:OcrStatus=complete`) and per-page
+  (`CC_TextSource=OCR`) markers, stores the updated PDF under its new SHA-256, and swaps the
+  drawing reference (preserving favorites, recent sheets, and custom labels). Once embedded, OCR
+  never runs on that document again — search and title-block indexing read the embedded text layer
+  directly while still labeling hits from OCR'd pages as OCR content.
+- Recognized lines are cached per PDF SHA-256 and page in the app cache (`sheet-ocr/`, v2 format)
+  while a document is awaiting embedding, and cleared once permanently embedded into the PDF.
 - Limits: Latin script recognition at bundled-model accuracy; small CAD text on very large
   sheets is scaled up to a bounded render size (up to 4096 px / ~8M pixels with an OOM retry at
   lower resolution), and the first OCR pass on a page takes a few seconds. Rotated scans rely
-  on the rendered page orientation. OCR results are for search/navigation only in this
-  version; they are not written back into exported PDFs.
+  on the rendered page orientation.
 
 ## On-device runtimes and APK size
 

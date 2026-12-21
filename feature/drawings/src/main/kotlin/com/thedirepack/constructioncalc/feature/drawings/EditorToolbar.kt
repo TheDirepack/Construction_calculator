@@ -198,6 +198,7 @@ internal fun EditorCompactTopBar(
     status: @Composable () -> Unit,
     overflow: @Composable () -> Unit,
 ) {
+    Surface(color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -261,6 +262,7 @@ internal fun EditorCompactTopBar(
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -277,6 +279,7 @@ internal fun EditorHeader(
     onSearch: (() -> Unit)? = null,
     overflow: @Composable () -> Unit,
 ) {
+    Surface(color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = onSheets, modifier = Modifier.weight(1f)) {
             Text(
@@ -327,6 +330,7 @@ internal fun EditorHeader(
                 Icon(painterResource(R.drawable.ic_plan_settings), "Drawing settings")
             }
         }
+    }
     }
 }
 
@@ -735,7 +739,7 @@ internal fun EditorTools(
         return
     }
 
-    val buttonSize = if (vertical) 44.dp else 40.dp
+    val buttonSize = if (vertical) 44.dp else 36.dp
 
     val pinnedButtons: @Composable () -> Unit = {
         for (tool in effectivePinned) {
@@ -841,13 +845,13 @@ internal fun EditorTools(
             }
         } else {
             Row(
-                Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(1.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
                     Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(1.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     pinnedButtons()
@@ -856,7 +860,7 @@ internal fun EditorTools(
                 ToolTooltipIconButton(
                     label = "Collapse toolbar",
                     iconRes = R.drawable.ic_plan_expand,
-                    buttonSize = 36.dp,
+                    buttonSize = 34.dp,
                     onClick = { onCollapsedChange(true) },
                 )
             }
@@ -888,9 +892,7 @@ internal fun EditorOptions(
     onExportSheet: () -> Unit,
     onExportPdf: () -> Unit,
     onExportJson: () -> Unit,
-    /** Bluebeam-compatible export with embedded markups (count groups, dimensions, replies). */
-    onExportBluebeam: () -> Unit,
-    /** Import Bluebeam markups embedded in this drawing's source PDF. Shown only when editable. */
+    /** Import embedded ISO 32000 markups & scales from this drawing's PDF. Shown only when editable. */
     onImportMarkups: ( () -> Unit )? = null,
     onRecognize: (() -> Unit)? = null,
     pendingSymbols: Int = 0,
@@ -898,6 +900,9 @@ internal fun EditorOptions(
     onSearch: (() -> Unit)? = null,
     fullScreen: Boolean = false,
     onToggleFullScreen: (() -> Unit)? = null,
+    multiSelectMode: Boolean = false,
+    onToggleMultiSelect: (() -> Unit)? = null,
+    onOrganizePages: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -917,7 +922,14 @@ internal fun EditorOptions(
                     action = onToggleFullScreen,
                 )
             }
-            if (onSearch != null || onToggleFullScreen != null) {
+            if (onToggleMultiSelect != null) {
+                DropdownMenuItem(
+                    text = { Text("Multi-select") },
+                    trailingIcon = { Checkbox(multiSelectMode, onCheckedChange = null) },
+                    onClick = { close(); onToggleMultiSelect() },
+                )
+            }
+            if (onSearch != null || onToggleFullScreen != null || onToggleMultiSelect != null) {
                 HorizontalDivider()
             }
             MenuItem("Scale · ${scale.label}", close, R.drawable.ic_plan_tool_calibrate, action = onScale)
@@ -950,6 +962,9 @@ internal fun EditorOptions(
                 action = onToggleHighlights,
             )
             MenuItem("Rotate view", close, R.drawable.ic_plan_rotate, action = onRotate)
+            if (onOrganizePages != null) {
+                MenuItem("Organize pages…", close, R.drawable.ic_plan_layers, action = onOrganizePages)
+            }
             if (onRecognize != null) MenuItem("Recognize symbols…", close, R.drawable.ic_plan_tool_symbol, action = onRecognize)
             if (onReview != null && pendingSymbols > 0) {
                 MenuItem("Review recognized symbols ($pendingSymbols)", close, R.drawable.ic_plan_tool_symbol, action = onReview)
@@ -972,8 +987,7 @@ internal fun EditorOptions(
             }
             HorizontalDivider()
             MenuItem("Export or share this sheet…", close, CoreR.drawable.ic_share, action = onExportSheet)
-            MenuItem("Export whole PDF (searchable)", close, R.drawable.ic_plan_export, action = onExportPdf)
-            MenuItem("Export Bluebeam PDF", close, R.drawable.ic_plan_export, action = onExportBluebeam)
+            MenuItem("Export PDF", close, R.drawable.ic_plan_export, action = onExportPdf)
             MenuItem("Export drawing JSON", close, R.drawable.ic_plan_export, action = onExportJson)
         }
     }

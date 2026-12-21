@@ -86,6 +86,7 @@ enum class FormulaGroup(val label: String) {
     AC_POWER("AC power"),
     MOTORS_TRANSFORMERS("Motors and transformers"),
     CIRCUITS("Impedance and circuits"),
+    SOLAR_STORAGE("Solar PV and battery storage"),
     ENERGY("Energy and efficiency"),
 }
 

@@ -5,13 +5,16 @@ import com.thedirepack.constructioncalc.core.model.PlanArrowStyle
 import com.thedirepack.constructioncalc.core.model.PlanCustomSymbol
 import com.thedirepack.constructioncalc.core.model.PlanDashStyle
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
+import com.thedirepack.constructioncalc.core.model.PlanDrawingPdfState
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
+import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPath
 import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
 import com.thedirepack.constructioncalc.core.model.PlanReviewState
+import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
 import com.thedirepack.constructioncalc.core.model.PlanSymbolSource
 import com.thedirepack.constructioncalc.core.model.measurePath
@@ -101,6 +104,19 @@ data class ImportedDimension(
 /** An embedded image annotation recovered from a PDF (JPEG or PNG bytes, keyed by SHA-256). */
 class ImportedBluebeamPhoto(val sha256: String, val data: ByteArray)
 
+/** A calibrated ISO 32000-1 §12.9 `/VP` viewport recovered from a PDF page. */
+data class ImportedPdfViewport(
+    val page: Int,
+    val name: String,
+    val first: PlanPoint,
+    val second: PlanPoint,
+    /** Real inches per rendered display point along the display X and Y axes. */
+    val inchesPerPointX: Double,
+    val inchesPerPointY: Double,
+    /** True when the viewport covers essentially the entire page (>= 85% width and height). */
+    val fullPage: Boolean,
+)
+
 data class ImportedBluebeamResult(
     /** Every imported markup, in page and annotation order. */
     val marks: List<PlanMark>,
@@ -121,8 +137,12 @@ data class ImportedBluebeamResult(
     val cloudCallouts: List<PlanMark> = emptyList(),
     /** Embedded image payloads referenced by imported PHOTO marks. */
     val photos: List<ImportedBluebeamPhoto> = emptyList(),
+    /** Standard ISO 32000 `/VP` scale viewports (page scale and detail scale zones). */
+    val viewports: List<ImportedPdfViewport> = emptyList(),
+    /** Lossless Construction Calc state from `/Root /PieceInfo /ConstructionCalc`, when present. */
+    val embeddedState: PlanDrawingPdfState? = null,
 ) {
-    val isEmpty: Boolean get() = marks.isEmpty()
+    val isEmpty: Boolean get() = marks.isEmpty() && viewports.isEmpty() && embeddedState == null
 
     companion object {
         fun empty() = ImportedBluebeamResult(
@@ -379,29 +399,39 @@ private fun pdfSafeLiteral(text: String): String = buildString(text.length) {
 object BluebeamPdfReader {
 
     /** Reads every page (or just [page], 0-based) of [file]. */
-    fun read(file: File, page: Int? = null): ImportedBluebeamResult {
+    fun read(
+        file: File,
+        page: Int? = null,
+        skipManagedWhenPieceInfoPresent: Boolean = false,
+    ): ImportedBluebeamResult {
         if (!file.isFile) throw IOException("The source PDF is missing.")
         val cache = file.parentFile ?: File(System.getProperty("java.io.tmpdir") ?: ".")
         PDDocument.load(file, PlanExports.pdfBoxMemory(cache, file.length())).use { document ->
-            return read(document, page)
+            return read(document, page, skipManagedWhenPieceInfoPresent)
         }
     }
 
-    internal fun read(document: PDDocument, targetPage: Int? = null): ImportedBluebeamResult {
+    internal fun read(
+        document: PDDocument,
+        targetPage: Int? = null,
+        skipManagedWhenPieceInfoPresent: Boolean = false,
+    ): ImportedBluebeamResult {
         val pageCount = document.numberOfPages
         if (targetPage != null && targetPage !in 0 until pageCount) {
             throw IOException("Page ${targetPage + 1} is outside this PDF ($pageCount pages).")
         }
+        val embeddedState = if (targetPage == null) readConstructionCalcPieceInfo(document) else null
+        val skipManaged = skipManagedWhenPieceInfoPresent && embeddedState != null
         val pages = if (targetPage != null) listOf(targetPage) else (0 until pageCount).toList()
-        val acc = Accumulator()
+        val acc = Accumulator(embeddedState = embeddedState)
         val destinations = namedDestinations(document)
         for (pageIndex in pages) {
-            readPage(document, pageIndex, acc, destinations)
+            readPage(document, pageIndex, acc, destinations, skipManaged = skipManaged)
         }
         return acc.build()
     }
 
-    private class Accumulator {
+    private class Accumulator(val embeddedState: PlanDrawingPdfState? = null) {
         val marks = mutableListOf<PlanMark>()
         val countGroups = mutableListOf<ImportedCountGroup>()
         val dimensions = mutableListOf<ImportedDimension>()
@@ -416,6 +446,7 @@ object BluebeamPdfReader {
         val cloudCallouts = mutableListOf<PlanMark>()
         val customSymbols = linkedMapOf<String, PlanCustomSymbol>()
         val photosBySha = linkedMapOf<String, ImportedBluebeamPhoto>()
+        val viewports = mutableListOf<ImportedPdfViewport>()
         val warnings = mutableListOf<String>()
 
         fun warn(message: String) {
@@ -438,6 +469,8 @@ object BluebeamPdfReader {
             arrows = arrows.toList(),
             cloudCallouts = cloudCallouts.toList(),
             photos = photosBySha.values.toList(),
+            viewports = viewports.toList(),
+            embeddedState = embeddedState,
         )
     }
 
@@ -478,11 +511,18 @@ object BluebeamPdfReader {
         pageIndex: Int,
         acc: Accumulator,
         destinations: Map<String, COSBase>,
+        skipManaged: Boolean = false,
     ) {
         val page = document.getPage(pageIndex)
         val geometry = PageGeometry.of(page)
+        readPageViewports(page, pageIndex, geometry, acc, skipManaged = skipManaged)
         val annots = page.annotations
-        val dicts = annots.map { it.cosObject }
+        val managedName = name(CC_MANAGED_KEY)
+        val dicts = if (skipManaged) {
+            annots.map { it.cosObject }.filterNot { it.getBoolean(managedName, false) }
+        } else {
+            annots.map { it.cosObject }
+        }
 
         val indexOf = IdentityHashMap<COSDictionary, Int>()
         dicts.forEachIndexed { i, d -> indexOf[d] = i }
@@ -1027,6 +1067,67 @@ object BluebeamPdfReader {
         if (array.size() == 0) return ""
         val first = asDict(array.get(0)) ?: return ""
         return first.getString(name("U"))?.trim() ?: ""
+    }
+
+    private fun inchesPerUnit(unit: String): Double? = when (unit.trim().lowercase(Locale.US)) {
+        "'", "ft", "feet", "foot" -> 12.0
+        "\"", "in", "inch", "inches" -> 1.0
+        "mm" -> 1.0 / 25.4
+        "cm" -> 1.0 / 2.54
+        "m", "meter", "meters", "metre", "metres" -> 1.0 / 0.0254
+        else -> null
+    }
+
+    /** Reads standard ISO 32000-1 §12.9 `/VP` viewports (page scale and detail scale zones). */
+    private fun readPageViewports(
+        page: PDPage,
+        pageIndex: Int,
+        geometry: PageGeometry,
+        acc: Accumulator,
+        skipManaged: Boolean,
+    ) {
+        val vpArray = page.cosObject.getCOSArray(name("VP")) ?: return
+        val managedName = name(CC_MANAGED_KEY)
+        for (i in 0 until vpArray.size()) {
+            val vp = asDict(vpArray.get(i)) ?: continue
+            if (skipManaged && vp.getBoolean(managedName, false)) continue
+            val bbox = dictFloatArray(vp, "BBox") ?: continue
+            if (bbox.size < 4) continue
+            val measure = asDict(vp.getDictionaryObject(name("Measure"))) ?: continue
+            val cxRaw = measureX(measure, "X") ?: continue
+            val cyRaw = measureY(measure, "X")
+            if (!cxRaw.isFinite() || cxRaw <= 0.0 || !cyRaw.isFinite() || cyRaw <= 0.0) continue
+            val unitInches = inchesPerUnit(measureUnit(measure)) ?: continue
+            val userInPerPtX = cxRaw * geometry.userUnit * unitInches
+            val userInPerPtY = cyRaw * geometry.userUnit * unitInches
+            val (dispInPerPtX, dispInPerPtY) = if (geometry.rotation == 90 || geometry.rotation == 270) {
+                userInPerPtY to userInPerPtX
+            } else {
+                userInPerPtX to userInPerPtY
+            }
+            val corners = listOf(
+                geometry.toDisplay(bbox[0], bbox[1]),
+                geometry.toDisplay(bbox[2], bbox[1]),
+                geometry.toDisplay(bbox[2], bbox[3]),
+                geometry.toDisplay(bbox[0], bbox[3]),
+            )
+            val minX = corners.minOf { it.x }
+            val maxX = corners.maxOf { it.x }
+            val minY = corners.minOf { it.y }
+            val maxY = corners.maxOf { it.y }
+            if (maxX - minX < 1.0 || maxY - minY < 1.0) continue
+            val fullPage = (maxX - minX) >= geometry.displayWidth * 0.85 &&
+                (maxY - minY) >= geometry.displayHeight * 0.85
+            acc.viewports += ImportedPdfViewport(
+                page = pageIndex,
+                name = dictString(vp, "Name")?.trim().orEmpty(),
+                first = PlanPoint(minX, minY),
+                second = PlanPoint(maxX, maxY),
+                inchesPerPointX = dispInPerPtX,
+                inchesPerPointY = dispInPerPtY,
+                fullPage = fullPage,
+            )
+        }
     }
 
     private fun verticesUserSpace(d: COSDictionary): List<FloatArray> {
@@ -1848,6 +1949,7 @@ internal object BluebeamPdfWriter {
         loadPhoto: ((String) -> ByteArray?)? = null,
     ) {
         val pageCount = document.numberOfPages
+        val managedName = name(CC_MANAGED_KEY)
         val pagesToProcess = if (pageIndex != null) {
             if (pageIndex !in 0 until pageCount) {
                 throw IOException("Page ${pageIndex + 1} is outside this PDF ($pageCount pages).")
@@ -1857,11 +1959,25 @@ internal object BluebeamPdfWriter {
             val referenced = (
                 drawing.marks.map { it.page } +
                     drawing.paths.map { it.page } +
-                    drawing.zones.map { it.page }
+                    drawing.zones.map { it.page } +
+                    drawing.measurements.map { it.page } +
+                    drawing.routes.map { it.page }
                 ).distinct().sorted()
             val outOfRange = referenced.firstOrNull { it !in 0 until pageCount }
             if (outOfRange != null) throw IOException("A markup refers to a missing PDF page.")
-            referenced
+            val hasDocScale = drawing.calibration.fit(0) != null
+            if (hasDocScale) {
+                (0 until pageCount).toList()
+            } else {
+                val managedPages = (0 until pageCount).filter { p ->
+                    val page = document.getPage(p)
+                    page.annotations.any { it.cosObject.getBoolean(managedName, false) } ||
+                        (page.cosObject.getCOSArray(name("VP"))?.let { vp ->
+                            (0 until vp.size()).any { i -> asDict(vp.get(i))?.getBoolean(managedName, false) == true }
+                        } == true)
+                }
+                (referenced + managedPages).distinct().sorted()
+            }
         }
 
         val now = formatPdfDate(System.currentTimeMillis())
@@ -1876,10 +1992,15 @@ internal object BluebeamPdfWriter {
 
         val marksByPage = drawing.marks.groupBy { it.page }
         val pathsByPage = drawing.paths.groupBy { it.page }
+        val measurementsByPage = drawing.measurements.groupBy { it.page }
+        val routesByPage = drawing.routes.groupBy { it.page }
 
         for (p in pagesToProcess) {
             val page = document.getPage(p)
             val geo = PageGeometry.of(page)
+            // Idempotent re-save: strip previously written Construction Calc annotations while
+            // preserving all unmanaged third-party annotations from Foxit/Acrobat/Bluebeam.
+            val existingAnnots = page.annotations.filterNot { it.cosObject.getBoolean(managedName, false) }
             val annots = mutableListOf<PDAnnotation>()
             val replyTargets = mutableListOf<Pair<COSDictionary, PlanMarkStatus>>()
             val ordered = marksByPage[p].orEmpty()
@@ -1918,24 +2039,62 @@ internal object BluebeamPdfWriter {
                 writePath(document, drawing, geo, p, savedPath, now, ::newName, annots, formatLength)
             }
 
+            // Standalone PlanMeasurement items -> standard ISO 32000 /LineDimension annotations.
+            for (measurement in measurementsByPage[p].orEmpty()) {
+                val beforeCount = annots.size
+                val lengthText = drawing.length(measurement)?.let(formatLength).orEmpty()
+                val labelText = listOf(measurement.label.trim(), lengthText)
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" · ")
+                val synthetic = PlanMark(
+                    page = p,
+                    kind = PlanMarkKind.DIMENSION,
+                    points = listOf(measurement.first, measurement.second),
+                    text = labelText,
+                )
+                writeDimension(document, drawing, geo, p, synthetic, now, ::newName, annots, replyTargets, formatLength)
+                for (i in beforeCount until annots.size) {
+                    annots[i].cosObject.setString(name(CC_ORIGIN_KEY), "measurement")
+                }
+            }
+
+            // Traced PlanRunRoute items -> standard ISO 32000 /PolyLineDimension annotations.
+            for (route in routesByPage[p].orEmpty()) {
+                if (route.points.size < 2) continue
+                val beforeCount = annots.size
+                val synthetic = PlanPath(
+                    page = p,
+                    points = route.points,
+                    closed = false,
+                )
+                writePath(document, drawing, geo, p, synthetic, now, ::newName, annots, formatLength)
+                val routeSubj = route.circuitTag.trim().ifEmpty { "Conduit Route" }
+                for (i in beforeCount until annots.size) {
+                    annots[i].cosObject.setString(name("Subj"), routeSubj)
+                    annots[i].cosObject.setString(name(CC_ORIGIN_KEY), "route")
+                }
+            }
+
             for ((target, status) in replyTargets) {
                 stateReply(geo, target, status, now, ::newName)?.let { annots += PDAnnotationUnknown(it) }
             }
 
             writeCalibratedZones(page, drawing, p, geo)
 
-            if (annots.isNotEmpty()) {
-                val pageRef = indirectReference(document, page.cosObject)
-                if (pageRef != null) {
-                    for (annot in annots) {
-                        val d = annot.cosObject
-                        if (!d.containsKey(name("P"))) d.setItem(name("P"), pageRef)
-                    }
-                }
-                page.annotations = page.annotations + annots
+            val pageRef = indirectReference(document, page.cosObject)
+            for (annot in annots) {
+                val d = annot.cosObject
+                d.setBoolean(managedName, true)
+                if (pageRef != null && !d.containsKey(name("P"))) d.setItem(name("P"), pageRef)
+            }
+            if (annots.isNotEmpty() || existingAnnots.size != page.annotations.size) {
+                page.annotations = existingAnnots + annots
             }
         }
         writeNamedDestinations(document, detailDestinations)
+        if (pageIndex == null) {
+            writeConstructionCalcPieceInfo(document, drawing, now)
+        }
     }
 
     /**
@@ -2662,32 +2821,70 @@ internal object BluebeamPdfWriter {
         return measure
     }
 
-    /** /VP dictionaries for calibrated zones on [pageIndex], deduplicated by /Name + /BBox. */
+    /** /VP dictionaries for page-wide calibration and calibrated zones on [pageIndex], idempotent via /CCManaged. */
     private fun writeCalibratedZones(
         page: PDPage,
         drawing: PlanDrawing,
         pageIndex: Int,
         geo: PageGeometry,
     ) {
+        val pageFit = drawing.calibration.fit(pageIndex)
         val zones = drawing.zones.filter { it.page == pageIndex }
-        if (zones.isEmpty()) return
         val cosPage = page.cosObject
+        val managedName = name(CC_MANAGED_KEY)
         val existing = cosPage.getCOSArray(name("VP"))
         val kept = mutableListOf<COSBase>()
+        var hadManaged = false
         if (existing != null) {
             for (i in 0 until existing.size()) {
-                kept += existing.get(i)
+                val item = existing.get(i)
+                val dict = asDict(item)
+                if (dict?.getBoolean(managedName, false) == true) {
+                    hadManaged = true
+                } else {
+                    kept += item
+                }
             }
         }
+        if (pageFit == null && zones.isEmpty()) {
+            if (hadManaged) {
+                if (kept.isEmpty()) {
+                    cosPage.removeItem(name("VP"))
+                } else {
+                    val result = COSArray()
+                    kept.forEach { result.add(it) }
+                    cosPage.setItem(name("VP"), result)
+                }
+            }
+            return
+        }
+
+        if (pageFit != null) {
+            val centerDisplay = PlanPoint(geo.displayWidth / 2.0, geo.displayHeight / 2.0)
+            val centerUser = geo.pointToUserSpace(centerDisplay)
+            val cx = (pageFit.distance(centerDisplay, geo.toDisplay(centerUser[0] + 100f, centerUser[1])).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            val cy = (pageFit.distance(centerDisplay, geo.toDisplay(centerUser[0], centerUser[1] + 100f)).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            if (cx.isFinite() && cx > 0.0) {
+                val bbox = floatArrayOf(geo.crop.lowerLeftX, geo.crop.lowerLeftY, geo.crop.upperRightX, geo.crop.upperRightY)
+                val viewport = COSDictionary()
+                viewport.setName(name("Type"), "Viewport")
+                viewport.setItem(name("BBox"), floatArray(bbox))
+                viewport.setString(name("Name"), "Page Scale")
+                viewport.setBoolean(managedName, true)
+                viewport.setItem(name("Measure"), rectilinearMeasure(cx, cy.takeIf { it.isFinite() && it > 0.0 }))
+                kept += viewport
+            }
+        }
+
         for (zone in zones) {
             val fit = zone.fit() ?: continue
             val cxDisp = (zone.first.x + zone.second.x) / 2.0
             val cyDisp = (zone.first.y + zone.second.y) / 2.0
             val centerDisplay = PlanPoint(cxDisp, cyDisp)
             val centerUser = geo.pointToUserSpace(centerDisplay)
-            val cx = ((fit.distance(centerDisplay, geo.toDisplay(centerUser[0] + 100f, centerUser[1])).value.toDouble() / 12.0) / (100.0 * geo.userUnit)).toFloat()
-            val cy = ((fit.distance(centerDisplay, geo.toDisplay(centerUser[0], centerUser[1] + 100f)).value.toDouble() / 12.0) / (100.0 * geo.userUnit)).toFloat()
-            if (!cx.isFinite() || cx <= 0f) continue
+            val cx = (fit.distance(centerDisplay, geo.toDisplay(centerUser[0] + 100f, centerUser[1])).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            val cy = (fit.distance(centerDisplay, geo.toDisplay(centerUser[0], centerUser[1] + 100f)).value.toDouble() / 12.0) / (100.0 * geo.userUnit)
+            if (!cx.isFinite() || cx <= 0.0) continue
             val zoneName = zone.name.take(200)
             val bbox = geo.rectToUserSpace(
                 minOf(zone.first.x, zone.second.x).toFloat(),
@@ -2707,25 +2904,9 @@ internal object BluebeamPdfWriter {
             viewport.setName(name("Type"), "Viewport")
             viewport.setItem(name("BBox"), floatArray(bbox))
             viewport.setString(name("Name"), zoneName)
-            val measure = COSDictionary()
-            measure.setName(name("Type"), "Measure")
-            measure.setName(name("Subtype"), "RL")
+            viewport.setBoolean(managedName, true)
+            val measure = rectilinearMeasure(cx, cy.takeIf { it.isFinite() && it > 0.0 })
             measure.setString(name("R"), zone.name.take(100))
-            measure.setFloat(name("TargetUnitConversion"), (1.0 / 864.0).toFloat())
-            fun axisFormat(cVal: Float): COSArray = COSArray().also {
-                val f = COSDictionary()
-                f.setName(name("Type"), "NumberFormat")
-                f.setString(name("U"), "'")
-                f.setFloat(name("C"), cVal)
-                f.setName(name("F"), "F")
-                f.setInt(name("D"), 16)
-                f.setBoolean(name("FD"), true)
-                it.add(f)
-            }
-            measure.setItem(name("X"), axisFormat(cx))
-            if (cy.isFinite() && cy > 0f && abs(cy - cx) / cx > 1e-4f) {
-                measure.setItem(name("Y"), axisFormat(cy))
-            }
             viewport.setItem(name("Measure"), measure)
             kept += viewport
         }
