@@ -4,6 +4,8 @@ import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanPoint
+import com.thedirepack.constructioncalc.core.model.PlanReviewState
+import com.thedirepack.constructioncalc.core.model.PlanSymbolPlacement
 import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
 import com.thedirepack.constructioncalc.core.model.SheetRevision
@@ -27,6 +29,7 @@ import com.tom_roush.pdfbox.util.Matrix
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -117,47 +120,15 @@ class PlanExportsTest {
         return file
     }
 
-    private fun writeVectorTestOverlay(
-        overlay: File,
-        width: Int,
-        height: Int,
-        markerText: String,
-    ): List<Pair<Int, Int>> {
-        PDDocument().use { doc ->
-            val page = PDPage(PDRectangle(width.toFloat(), height.toFloat()))
-            registerStandardFont(page, "F1", "Helvetica-Bold")
-            doc.addPage(page)
-            PDPageContentStream(doc, page).use { stream ->
-                stream.setLineWidth(1.5f)
-                stream.moveTo(10f, height - 10f)
-                stream.lineTo(100f, height - 50f)
-                stream.stroke()
-                appendAscii(
-                    stream,
-                    String.format(
-                        Locale.US,
-                        "BT /F1 10 Tf 12 %.2f Td (%s) Tj ET\n",
-                        height - 24f,
-                        escapePdfText(markerText),
-                    ),
-                )
-            }
-            doc.save(overlay)
-        }
-        return listOf(width to height)
-    }
-
     private data class ParsedPageContent(
         val textStrings: List<String>,
         val operators: List<String>,
-        val formTransforms: List<Pair<String, Matrix>>,
         val rectsInUserSpace: List<PDRectangle>,
     )
 
     private fun parsePageContent(page: PDPage): ParsedPageContent {
         val texts = mutableListOf<String>()
         val ops = mutableListOf<String>()
-        val formTransforms = mutableListOf<Pair<String, Matrix>>()
         val rects = mutableListOf<PDRectangle>()
         val stack = ArrayDeque<Matrix>()
         var ctm = Matrix()
@@ -213,7 +184,6 @@ class PlanExportsTest {
                         "Do" -> {
                             val name = (operands.lastOrNull() as? COSName)
                             if (name != null) {
-                                formTransforms += name.name to ctm.clone()
                                 val xobj = resources?.getXObject(name) as? PDFormXObject
                                 if (xobj != null) {
                                     val saved = ctm.clone()
@@ -236,7 +206,7 @@ class PlanExportsTest {
         page.contents.use { stream ->
             processStream(PDFStreamParser(stream.readBytes()), page.resources)
         }
-        return ParsedPageContent(texts, ops, formTransforms, rects)
+        return ParsedPageContent(texts, ops, rects)
     }
 
     @Test
@@ -310,7 +280,6 @@ class PlanExportsTest {
             val source = PlanSheetSource(drawing.id, hash, pageIndex, "E-10${pageIndex + 1}", "2")
             val crop = PlanExportCrop(20f, 30f, 220f, 280f)
             val out = ByteArrayOutputStream()
-            var capturedRouteLabel = ""
 
             PlanExports.writeSheetPdf(
                 sourceFile = pdfFile,
@@ -322,15 +291,9 @@ class PlanExportsTest {
                 format = { it.toString() },
                 routeLabel = { "Run (deleted)" },
                 vector = true,
-                overlayWriter = { _, overlay, drw, pages, _, rLabel ->
-                    assertEquals(listOf(pageIndex), pages)
-                    val label = PlanExports.routeAnnotationLabel(drw.routes.first { it.page == pageIndex }, rLabel)
-                    capturedRouteLabel = label
-                    writeVectorTestOverlay(overlay, dispW, dispH, label)
-                },
+                createdAtEpochMs = 1_700_000_000_000L,
             )
 
-            assertEquals("Run (deleted) · Ckt A", capturedRouteLabel)
             PDDocument.load(out.toByteArray()).use { exported ->
                 assertEquals(1, exported.numberOfPages)
                 val page = exported.getPage(0)
@@ -342,18 +305,23 @@ class PlanExportsTest {
                 assertEquals(expectedCrop.upperRightX, page.cropBox.upperRightX, 1e-3f)
                 assertEquals(expectedCrop.upperRightY, page.cropBox.upperRightY, 1e-3f)
 
-                // No raster images anywhere; vector Form XObject present.
+                // No raster images anywhere; route is injected as an ISO 32000 /PolyLine annotation with /AP /N.
                 val resources = page.resources
                 val xObjectNames = resources.xObjectNames.toList()
                 assertFalse(xObjectNames.any { resources.getXObject(it) is PDImageXObject })
-                assertTrue(xObjectNames.any { resources.getXObject(it) is PDFormXObject })
+                assertEquals("Expected 1 injected route annotation in rotation $rotation", 1, page.annotations.size)
+                val routeAnnot = page.annotations.single().cosObject
+                assertEquals("Construction Calc", routeAnnot.getString(COSName.T))
+                assertEquals("PolyLineDimension", routeAnnot.getNameAsString(COSName.getPDFName("IT")))
+                assertEquals("Run (deleted) · Ckt A", routeAnnot.getString(COSName.getPDFName("Label")))
+                assertTrue(routeAnnot.getString(COSName.getPDFName("RC"))?.contains("ConstructionCalc:1.0") == true)
+                assertNotNull(routeAnnot.getDictionaryObject(COSName.AP))
 
-                // Inspect parsed content stream & overlay Form XObject.
+                // Inspect parsed content stream & vector header.
                 val parsed = parsePageContent(page)
                 assertTrue("Expected native vector line ops in rotation $rotation", "m" in parsed.operators && "l" in parsed.operators && "S" in parsed.operators)
-                assertTrue("Expected form stamp Do op in rotation $rotation", "Do" in parsed.operators)
 
-                // Verify searchable text from ONLY source.page + overlay + vector header.
+                // Verify searchable text from ONLY source.page + vector header.
                 val allText = parsed.textStrings.joinToString("\n")
                 assertTrue("Expected source page text in rotation $rotation: $allText", allText.contains("PANEL LP-${pageIndex + 1}"))
                 for (other in rotations.indices) {
@@ -363,7 +331,6 @@ class PlanExportsTest {
                 }
                 assertTrue("Expected header sheet id in rotation $rotation: $allText", allText.contains("Sheet E-10${pageIndex + 1}"))
                 assertTrue("Expected header revision in rotation $rotation: $allText", allText.contains("Revision 2"))
-                assertTrue("Expected route label in rotation $rotation: $allText", allText.contains("Run (deleted)"))
 
                 // Verify the stamped header badge rect lies completely inside the cropped page box (zero clipping).
                 assertTrue("Expected header rect in rotation $rotation", parsed.rectsInUserSpace.isNotEmpty())
@@ -373,40 +340,6 @@ class PlanExportsTest {
                     assertTrue(rect.upperRightX <= expectedCrop.upperRightX + 0.5f)
                     assertTrue(rect.upperRightY <= expectedCrop.upperRightY + 0.5f)
                 }
-
-                // Verify the overlay Form XObject transform matches the full uncropped source page orientation.
-                assertEquals(1, parsed.formTransforms.size)
-                val formCtm = parsed.formTransforms.single().second
-                val expectedOverlay = Matrix().apply {
-                    when (rotation) {
-                        90 -> {
-                            setValue(0, 0, 0f); setValue(0, 1, cropBox.height / dispW)
-                            setValue(1, 0, -cropBox.width / dispH); setValue(1, 1, 0f)
-                            setValue(2, 0, cropBox.lowerLeftX + cropBox.width); setValue(2, 1, cropBox.lowerLeftY)
-                        }
-                        180 -> {
-                            setValue(0, 0, -cropBox.width / dispW); setValue(0, 1, 0f)
-                            setValue(1, 0, 0f); setValue(1, 1, -cropBox.height / dispH)
-                            setValue(2, 0, cropBox.lowerLeftX + cropBox.width); setValue(2, 1, cropBox.lowerLeftY + cropBox.height)
-                        }
-                        270 -> {
-                            setValue(0, 0, 0f); setValue(0, 1, -cropBox.height / dispW)
-                            setValue(1, 0, cropBox.width / dispH); setValue(1, 1, 0f)
-                            setValue(2, 0, cropBox.lowerLeftX); setValue(2, 1, cropBox.lowerLeftY + cropBox.height)
-                        }
-                        else -> {
-                            setValue(0, 0, cropBox.width / dispW); setValue(0, 1, 0f)
-                            setValue(1, 0, 0f); setValue(1, 1, cropBox.height / dispH)
-                            setValue(2, 0, cropBox.lowerLeftX); setValue(2, 1, cropBox.lowerLeftY)
-                        }
-                    }
-                }
-                assertEquals(expectedOverlay.scaleX, formCtm.scaleX, 1e-3f)
-                assertEquals(expectedOverlay.shearY, formCtm.shearY, 1e-3f)
-                assertEquals(expectedOverlay.shearX, formCtm.shearX, 1e-3f)
-                assertEquals(expectedOverlay.scaleY, formCtm.scaleY, 1e-3f)
-                assertEquals(expectedOverlay.translateX, formCtm.translateX, 1e-3f)
-                assertEquals(expectedOverlay.translateY, formCtm.translateY, 1e-3f)
             }
         }
     }
@@ -427,7 +360,6 @@ class PlanExportsTest {
         val drawing = PlanDrawing(name = "WholeSheet.pdf", sha256 = hash)
         val source = PlanSheetSource(drawing.id, hash, 1, "E(1)\\A", "Rev · 3")
         val out = ByteArrayOutputStream()
-        var overlayCalled = false
 
         PlanExports.writeSheetPdf(
             sourceFile = pdfFile,
@@ -437,16 +369,12 @@ class PlanExportsTest {
             crop = null,
             out = out,
             format = { it.toString() },
-            overlayWriter = { _, _, _, _, _, _ ->
-                overlayCalled = true
-                emptyList()
-            },
         )
 
-        assertFalse(overlayCalled)
         PDDocument.load(out.toByteArray()).use { exported ->
             assertEquals(1, exported.numberOfPages)
             val page = exported.getPage(0)
+            assertTrue(page.annotations.isEmpty())
             assertEquals(270, page.rotation)
             assertEquals(cropBox.lowerLeftX, page.cropBox.lowerLeftX, 1e-3f)
             assertEquals(cropBox.lowerLeftY, page.cropBox.lowerLeftY, 1e-3f)
@@ -484,7 +412,7 @@ class PlanExportsTest {
             crop = narrowCrop,
             out = out,
             format = { it.toString() },
-            overlayWriter = { _, overlay, _, _, _, _ -> writeVectorTestOverlay(overlay, 500, 400, "Overlay") },
+            createdAtEpochMs = 1_700_000_000_000L,
         )
 
         PDDocument.load(out.toByteArray()).use { exported ->
@@ -535,16 +463,19 @@ class PlanExportsTest {
         val hash = sha256(pdfFile)
         val cacheDir = temp.newFolder("cache3")
 
-        // Unmarked drawing copies source PDF verbatim
+        // An unmarked drawing exports every page with nothing added.
         val unmarkedOut = ByteArrayOutputStream()
-        PlanExports.writePdf(
+        PlanExports.writeBluebeamPdf(
             source = pdfFile,
             cacheDir = cacheDir,
             drawing = PlanDrawing(name = "Unmarked.pdf", sha256 = hash),
             out = unmarkedOut,
-            format = { it.toString() },
+            formatLength = { it.toString() },
         )
-        assertArrayEquals(pdfFile.readBytes(), unmarkedOut.toByteArray())
+        PDDocument.load(unmarkedOut.toByteArray()).use { doc ->
+            assertEquals(2, doc.numberOfPages)
+            assertTrue(doc.pages.all { it.annotations.isEmpty() })
+        }
 
         val route = PlanRunRoute(
             runId = "gone-run",
@@ -556,29 +487,25 @@ class PlanExportsTest {
         val source = PlanSheetSource(drawing.id, hash, 1, "E-2", "B")
 
         val wholeOut = ByteArrayOutputStream()
-        var wholeCaptured = ""
-        PlanExports.writePdf(
+        PlanExports.writeBluebeamPdf(
             source = pdfFile,
             cacheDir = cacheDir,
             drawing = drawing,
             out = wholeOut,
-            format = { it.toString() },
+            formatLength = { it.toString() },
             routeLabel = { "Run (deleted)" },
-            overlayWriter = { _, overlay, drw, pages, _, rLabel ->
-                assertEquals(listOf(1), pages)
-                val label = PlanExports.routeAnnotationLabel(drw.routes.single(), rLabel)
-                wholeCaptured = label
-                writeVectorTestOverlay(overlay, 600, 400, label)
-            },
+            createdAtEpochMs = 1_700_000_000_000L,
         )
-        assertEquals("Run (deleted) · L1-3", wholeCaptured)
         PDDocument.load(wholeOut.toByteArray()).use { doc ->
             assertEquals(2, doc.numberOfPages)
             val page0Text = parsePageContent(doc.getPage(0)).textStrings.joinToString("\n")
             val page1Text = parsePageContent(doc.getPage(1)).textStrings.joinToString("\n")
             assertTrue(page0Text.contains("PANEL LP-1"))
             assertTrue(page1Text.contains("PANEL LP-2"))
-            assertTrue(page1Text.contains("Run (deleted)"))
+            assertTrue(doc.getPage(0).annotations.isEmpty())
+            val routeAnnot = doc.getPage(1).annotations.single().cosObject
+            assertEquals("Run (deleted) · L1-3", routeAnnot.getString(COSName.getPDFName("Label")))
+            assertEquals("Construction Calc", routeAnnot.getString(COSName.T))
         }
 
         var rasterCalled = false
@@ -604,26 +531,119 @@ class PlanExportsTest {
     }
 
     @Test
+    fun vectorExportsAreByteIdenticalAcrossRunsForUnchangedInput() {
+        val pdfFile = createSourcePdf("determinism.pdf", pageCount = 2)
+        val hash = sha256(pdfFile)
+        val cacheDir = temp.newFolder("cache-determinism")
+        val drawing = PlanDrawing(
+            name = "Determinism.pdf",
+            sha256 = hash,
+            marks = listOf(
+                PlanMark(
+                    page = 0, kind = PlanMarkKind.LINE,
+                    points = listOf(PlanPoint(100.0, 100.0), PlanPoint(300.0, 200.0)),
+                    text = "Run 1",
+                ),
+            ),
+        )
+        val source = PlanSheetSource(drawing.id, hash, 0, "E-1", "A")
+        val pinnedNow = 1_700_000_000_000L
+
+        fun wholeDoc(): ByteArray {
+            val out = ByteArrayOutputStream()
+            PlanExports.writeBluebeamPdf(
+                source = pdfFile,
+                cacheDir = cacheDir,
+                drawing = drawing,
+                out = out,
+                formatLength = { it.toString() },
+                createdAtEpochMs = pinnedNow,
+            )
+            return out.toByteArray()
+        }
+        assertArrayEquals(wholeDoc(), wholeDoc())
+
+        fun singleSheet(): ByteArray {
+            val out = ByteArrayOutputStream()
+            PlanExports.writeSheetPdf(
+                sourceFile = pdfFile,
+                cacheDir = cacheDir,
+                drawing = drawing,
+                source = source,
+                crop = null,
+                out = out,
+                format = { it.toString() },
+                createdAtEpochMs = pinnedNow,
+            )
+            return out.toByteArray()
+        }
+        assertArrayEquals(singleSheet(), singleSheet())
+    }
+
+    @Test
+    fun sheetExportReplacesMarkupsAlreadySavedInTheStoredPdf() {
+        val original = createSourcePdf("resave.pdf", pageCount = 1)
+        val cacheDir = temp.newFolder("cache-resave")
+        val line = PlanMark(
+            page = 0, kind = PlanMarkKind.LINE,
+            points = listOf(PlanPoint(100.0, 100.0), PlanPoint(300.0, 200.0)),
+        )
+        // The stored PDF after an in-app save: it already carries the managed line annotation.
+        val stored = temp.newFile("stored.pdf")
+        stored.outputStream().use { out ->
+            PlanExports.writeBluebeamPdf(
+                source = original,
+                drawing = PlanDrawing(name = "Resave.pdf", sha256 = sha256(original), marks = listOf(line)),
+                out = out,
+                formatLength = { it.toString() },
+                cacheDir = cacheDir,
+            )
+        }
+        // A rejected detection is not a real device, so it never reaches an export.
+        val rejected = PlanMark(
+            page = 0, kind = PlanMarkKind.SYMBOL, points = listOf(PlanPoint(50.0, 50.0)),
+            symbol = PlanSymbolPlacement(deviceId = "receptacle.duplex", reviewState = PlanReviewState.REJECTED),
+        )
+        fun exportedAnnotations(marks: List<PlanMark>): Int {
+            val drawing = PlanDrawing(name = "Resave.pdf", sha256 = sha256(stored), marks = marks)
+            val out = ByteArrayOutputStream()
+            PlanExports.writeSheetPdf(
+                sourceFile = stored,
+                cacheDir = cacheDir,
+                drawing = drawing,
+                source = PlanSheetSource(drawing.id, drawing.sha256, 0, "E-1", "A"),
+                crop = null,
+                out = out,
+                format = { it.toString() },
+            )
+            return PDDocument.load(out.toByteArray()).use { it.getPage(0).annotations.size }
+        }
+        assertEquals(1, exportedAnnotations(listOf(line)))
+        assertEquals(0, exportedAnnotations(emptyList()))
+        assertEquals(1, exportedAnnotations(listOf(line, rejected)))
+    }
+
+    @Test
     fun missingOrCorruptSourceFailsAndOwnerProtectedPdfExportsCleanly() {
         val cacheDir = temp.newFolder("cache4")
         val missing = File(cacheDir, "does-not-exist.pdf")
         assertThrows(IOException::class.java) {
-            PlanExports.writePdf(
+            PlanExports.writeBluebeamPdf(
                 source = missing,
                 cacheDir = cacheDir,
                 drawing = PlanDrawing(name = "Missing.pdf", sha256 = "a".repeat(64)),
                 out = ByteArrayOutputStream(),
-                format = { it.toString() },
+                formatLength = { it.toString() },
             )
         }
         val empty = temp.newFile("empty.pdf")
         assertThrows(IOException::class.java) {
-            PlanExports.writePdf(
+            PlanExports.writeBluebeamPdf(
                 source = empty,
                 cacheDir = cacheDir,
                 drawing = PlanDrawing(name = "Empty.pdf", sha256 = "a".repeat(64)),
                 out = ByteArrayOutputStream(),
-                format = { it.toString() },
+                formatLength = { it.toString() },
             )
         }
 
@@ -652,17 +672,18 @@ class PlanExportsTest {
             marks = listOf(PlanMark(page = 0, kind = PlanMarkKind.TEXT, points = listOf(PlanPoint(50.0, 50.0)), text = "CHECK")),
         )
         val out = ByteArrayOutputStream()
-        PlanExports.writePdf(
+        PlanExports.writeBluebeamPdf(
             source = protectedFile,
             cacheDir = cacheDir,
             drawing = drawing,
             out = out,
-            format = { it.toString() },
-            overlayWriter = { _, overlay, _, _, _, _ -> writeVectorTestOverlay(overlay, 600, 400, "CHECK") },
+            formatLength = { it.toString() },
+            createdAtEpochMs = 1_700_000_000_000L,
         )
         PDDocument.load(out.toByteArray()).use { doc ->
             assertEquals(1, doc.numberOfPages)
             assertFalse(doc.isEncrypted)
+            assertEquals(1, doc.getPage(0).annotations.size)
         }
     }
 }

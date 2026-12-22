@@ -624,14 +624,10 @@ class PageFingerprints:
         return None, -1
 
     def add(self, fingerprint: str) -> None:
-        np = self._np
-        self._bits = np.vstack([self._bits, self._packed(fingerprint)[None]])
-
-    def name_last(self, key: str) -> None:
-        if self._names:
-            self._names[-1] = key
-        else:
-            self._names.append(key)
+        """Remember ``fingerprint`` unconditionally as its own, still unnamed
+        entry; ``name_last`` names it. ``_bits`` and ``_names`` stay in step."""
+        self._bits = self._np.vstack([self._bits, self._packed(fingerprint)[None]])
+        self._names.append("")
 
     def match(self, fingerprint: str) -> str | None:
         """The first earlier page within ``SAME_PAGE_MAX_BITS`` differing bits,

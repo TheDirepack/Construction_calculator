@@ -490,6 +490,7 @@ internal fun DrawingEditor(
                     source = sourceFile,
                     drawing = snapshot,
                     formatLength = { settings.format(it) },
+                    routeLabel = project::drawingRunName,
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -1221,40 +1222,6 @@ internal fun DrawingEditor(
     }
     val baseName = drawing.name.substringBeforeLast('.').ifBlank { "Drawing" }
 
-    fun preparePdfExport() {
-        if (pendingPdf != null || busy) return
-        busy = true
-        val file = File(context.cacheDir, "plan-export-${UUID.randomUUID()}.pdf")
-        scope.launch {
-            try {
-                PdfWork.render {
-                    file.outputStream().use { stream ->
-                        PlanExports.writePdf(context, drawing, stream, { settings.format(it) }, routeLabel)
-                        stream.flush()
-                        runCatching { stream.fd.sync() }
-                    }
-                }
-                pendingPdf = file.name
-                pendingPdfMessage = "Annotated PDF saved."
-                pdf.launch("$baseName annotated.pdf")
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
-                throw cancelled
-            } catch (_: OutOfMemoryError) {
-                pendingPdf = null
-                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
-                trimDrawingsMemory(aggressive = true)
-                host.showMessage("Not enough memory to export the drawing.")
-            } catch (error: Exception) {
-                pendingPdf = null
-                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
-                host.showMessage(error.message ?: "Could not export the drawing.")
-            } finally {
-                busy = false
-            }
-        }
-    }
-
     fun prepareBluebeamExport(pageIndex: Int? = null, fileName: String = "$baseName Annotated.pdf") {
         if (pendingPdf != null || busy) return
         busy = true
@@ -1271,7 +1238,8 @@ internal fun DrawingEditor(
                             cacheDir = context.cacheDir,
                             initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
                             pageIndex = pageIndex,
-                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
+                            loadPhoto = PlanExports.photoLoader(context),
+                            routeLabel = routeLabel,
                         )
                         stream.flush()
                         runCatching { stream.fd.sync() }
@@ -1319,7 +1287,8 @@ internal fun DrawingEditor(
                             cacheDir = context.cacheDir,
                             initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
                             pageIndex = pageIndex,
-                            loadPhoto = { sha -> runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() },
+                            loadPhoto = PlanExports.photoLoader(context),
+                            routeLabel = routeLabel,
                         )
                     }
                 }
@@ -1338,11 +1307,11 @@ internal fun DrawingEditor(
     }
 
     /**
-     * Reads Bluebeam/ISO-32000 annotations embedded in this drawing's source PDF and merges them
-     * into the drawing as marks. Runs off the main thread; a single undo removes everything that
-     * was imported.
+     * Reads ISO 32000-1 annotations (Construction Calc or Bluebeam) embedded in this drawing's
+     * source PDF and merges them into the drawing as marks. Runs off the main thread; a single
+     * undo removes everything that was imported.
      */
-    fun importBluebeamMarkups() {
+    fun importEmbeddedMarkups() {
         if (busy) return
         busy = true
         scope.launch {
@@ -1381,7 +1350,7 @@ internal fun DrawingEditor(
                     "Imported embedded PDF data${if (summary.isNotEmpty()) " ($summary)" else ""}$warningSuffix."
                 }
                 host.showMessage(headline)
-                result.warnings.take(5).forEach { android.util.Log.w("BluebeamImport", it) }
+                result.warnings.take(5).forEach { android.util.Log.w("MarkupImport", it) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -1649,7 +1618,7 @@ internal fun DrawingEditor(
                 onExportSheet = { sheetExportOpen = true },
                 onExportPdf = { prepareBluebeamExport() },
                 onExportJson = { json.launch("$baseName.drawing.json") },
-                onImportMarkups = if (editable) ({ importBluebeamMarkups() }) else null,
+                onImportMarkups = if (editable) ({ importEmbeddedMarkups() }) else null,
                 onRecognize = if (editable) ({ recognizeOpen = true }) else null,
                 pendingSymbols = pagePending,
                 onReview = { reviewOpen = true },
@@ -2014,9 +1983,9 @@ internal fun DrawingEditor(
                         HorizontalDivider(Modifier.padding(vertical = 6.dp))
                         TextButton(onClick = {
                             sheetExportOpen = false
-                            preparePdfExport()
+                            prepareBluebeamExport()
                         }) {
-                            Text("Export whole document (searchable PDF)")
+                            Text("Export whole document (annotated PDF)")
                         }
                     }
                 },

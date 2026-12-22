@@ -1616,6 +1616,7 @@ function refreshControls() {
   $("undo").disabled = state.undo.length === 0;
   $("redo").disabled = state.redo.length === 0;
   $("save").disabled = (!state.dirty && state.revision !== null) || state.busy;
+  if ($("nextPdfBtn")) $("nextPdfBtn").disabled = Boolean(state.busy);
   const evalBtn = $("evaluatePageBtn");
   const evalConf = $("evalConfidence");
   if (evalBtn) {

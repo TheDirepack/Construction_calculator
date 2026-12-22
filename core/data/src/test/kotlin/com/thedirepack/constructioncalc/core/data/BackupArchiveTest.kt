@@ -68,6 +68,28 @@ class BackupArchiveTest {
         assertArrayEquals("pdf-b-bytes".encodeToByteArray(), restoredPdfs.getValue(hashB))
     }
 
+    @Test fun sameInputsProduceByteIdenticalBackups() {
+        val fileA = temp.newFile("da.pdf").apply { writeBytes("pdf-a-bytes".encodeToByteArray()) }
+        val fileB = temp.newFile("db.pdf").apply { writeBytes("pdf-b-bytes".encodeToByteArray()) }
+        val files = mapOf(hashA to fileA, hashB to fileB)
+        // DOS entry times can't represent 1970, so stamp a realistic export instant.
+        val stamped = backup.copy(exportedAt = 1_700_000_000_000L)
+
+        val outA = ByteArrayOutputStream()
+        val outB = ByteArrayOutputStream()
+        BackupArchive.write(outA, stamped) { hash -> files.getValue(hash) }
+        BackupArchive.write(outB, stamped) { hash -> files.getValue(hash) }
+        assertArrayEquals(outA.toByteArray(), outB.toByteArray())
+
+        ZipInputStream(outA.toByteArray().inputStream()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                assertEquals(1_700_000_000_000L, entry.time) // stamped from backup.exportedAt
+                zip.closeEntry()
+            }
+        }
+    }
+
     @Test fun backupThatExportsAlsoImportsWhenManyReferencedPdfsAreMissing() {
         // 600 referenced drawings (over the 500-PDF limit) but only one available: export packs one
         // PDF, so import must count PDFs received, not hashes referenced, or the backup can't be restored.

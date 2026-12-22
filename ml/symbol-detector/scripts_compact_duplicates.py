@@ -172,16 +172,33 @@ def renumber_store(doc_dir: Path, mapping: dict[int, int]) -> dict:
 
 # ------------------------------------------------------------------ pdf side
 
-def compact_pdf(pdf: Path, rel: str, kept_pages: list[int], out_path: Path, indexer) -> bool:
-    """Write ``pdf``'s kept pages to ``out_path`` and verify the fingerprints."""
+PDF_TIMEOUT_S = 120     # fitz can block forever on a malformed xref
+
+
+def _write_kept_pages(pdf: Path, kept_pages: list[int], out_path: Path) -> None:
     import fitz
 
-    doc = fitz.open(pdf)
-    try:
+    with fitz.open(pdf) as doc:
         doc.select([p - 1 for p in kept_pages])
         doc.save(out_path, garbage=4, deflate=True)
-    finally:
-        doc.close()
+
+
+def compact_pdf(pdf: Path, rel: str, kept_pages: list[int], out_path: Path, indexer) -> bool:
+    """Write ``pdf``'s kept pages to ``out_path`` and verify the fingerprints.
+
+    The write runs in a child process with a time limit, so a corrupt PDF that
+    hangs or crashes MuPDF is reported as a failure instead of stopping the run.
+    """
+    import multiprocessing
+
+    writer = multiprocessing.Process(target=_write_kept_pages, args=(pdf, kept_pages, out_path), daemon=True)
+    writer.start()
+    writer.join(PDF_TIMEOUT_S)
+    if writer.is_alive():
+        writer.kill()
+        writer.join()
+    if writer.exitcode != 0:
+        return False
     rows = {row["page"]: row for row in indexer.page_rows_for_pdf(out_path)}
     for new, old in enumerate(kept_pages, start=1):
         want = _index_rows.get((rel, old))
@@ -285,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         if not compact_pdf(pdf, rel, kept, tmp, indexer):
             tmp.unlink(missing_ok=True)
             entry["action"] = "keep"
-            entry["reason"] = "verification failed; original untouched"
+            entry["reason"] = "PDF could not be rewritten or verified; original untouched"
             continue
         target = backup_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)

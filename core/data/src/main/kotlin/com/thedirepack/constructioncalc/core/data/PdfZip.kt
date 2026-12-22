@@ -67,13 +67,15 @@ internal class PdfZip(
             override fun close() = flush()
             override fun write(bytes: ByteArray, offset: Int, length: Int) = out.write(bytes, offset, length)
         }).use { zip ->
-            zip.putNextEntry(ZipEntry(document))
+            // Entry timestamps come from [createdAt], not the wall clock, so the same inputs
+            // (document bytes, media bytes, createdAt) produce byte-identical archives.
+            zip.putNextEntry(zipEntry(document, createdAt))
             zip.write(json)
             zip.closeEntry()
             for ((hash, file) in available) {
                 val entryName = pdfName(hash)
                 val digest = MessageDigest.getInstance("SHA-256")
-                zip.putNextEntry(ZipEntry(entryName))
+                zip.putNextEntry(zipEntry(entryName, createdAt))
                 file.inputStream().use { it.copyBounded(zip, PlanFiles.MAX_PDF_BYTES, digest) }
                 zip.closeEntry()
                 val actualHash = digestHex(digest.digest())
@@ -85,7 +87,7 @@ internal class PdfZip(
             for ((hash, file) in availablePhotos) {
                 val entryName = photoName(hash)
                 val digest = MessageDigest.getInstance("SHA-256")
-                zip.putNextEntry(ZipEntry(entryName))
+                zip.putNextEntry(zipEntry(entryName, createdAt))
                 file.inputStream().use { it.copyBounded(zip, PlanPhotos.MAX_PHOTO_BYTES, digest) }
                 zip.closeEntry()
                 val actualHash = digestHex(digest.digest())
@@ -100,7 +102,7 @@ internal class PdfZip(
                 documentSha256 = sha256Hex(json),
                 mediaSha256 = mediaSha256,
             )
-            zip.putNextEntry(ZipEntry(AppFileCodec.MANIFEST_FILE))
+            zip.putNextEntry(zipEntry(AppFileCodec.MANIFEST_FILE, createdAt))
             zip.write(AppFileCodec.encodeManifest(manifest).encodeToByteArray())
             zip.closeEntry()
         }
@@ -249,6 +251,10 @@ internal class PdfZip(
 
     private fun sha256Hex(bytes: ByteArray): String =
         digestHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    /** A [ZipEntry] for [name] stamped with [createdAtMs] so archive bytes depend only on the input. */
+    private fun zipEntry(name: String, createdAtMs: Long): ZipEntry =
+        ZipEntry(name).apply { time = createdAtMs }
 
     private fun pdfName(hash: String) = "drawings/$hash.pdf"
     private fun photoName(hash: String) = "photos/$hash.jpg"

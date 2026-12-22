@@ -30,10 +30,11 @@ import com.thedirepack.constructioncalc.core.model.PlanRunRoute
 import com.thedirepack.constructioncalc.core.model.PlanSheetSource
 import com.thedirepack.constructioncalc.core.model.measurePath
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSString
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
-import com.tom_roush.pdfbox.multipdf.LayerUtility
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
@@ -48,6 +49,7 @@ import com.tom_roush.pdfbox.util.Matrix
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -101,6 +103,21 @@ internal fun vectorSheetSourceMatrix(
 }
 
 object PlanExports {
+    /**
+     * PDFBox fills in a missing trailer /ID from the wall clock when saving, which would make two
+     * exports of unchanged input differ byte-for-byte. Stamp a deterministic, [seed]-derived /ID
+     * before saving freshly built documents; a document that already carries one is left alone.
+     */
+    internal fun stampDeterministicDocumentId(document: PDDocument, seed: String) {
+        val trailer = document.document.trailer
+        if (trailer.getItem(COSName.ID) != null) return
+        val digest = MessageDigest.getInstance("MD5").digest(seed.encodeToByteArray())
+        val id = COSArray()
+        id.add(COSString(digest))
+        id.add(COSString(digest))
+        trailer.setItem(COSName.ID, id)
+    }
+
     fun pdfBoxMemory(cacheDir: File, fileLengthBytes: Long = Long.MAX_VALUE): MemoryUsageSetting {
         val scratchDir = File(cacheDir, "pdfbox-scratch").apply { mkdirs() }
         return if (fileLengthBytes >= 16L * 1024 * 1024) {
@@ -126,13 +143,20 @@ object PlanExports {
         out.write(bytes)
     }
 
+    /** Reads stored photo bytes by hash, or null when the photo is missing. */
+    fun photoLoader(context: Context): (String) -> ByteArray? {
+        val photos = PlanPhotos(context.applicationContext)
+        return { sha -> runCatching { photos.file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull() }
+    }
+
     /**
-     * Exports the drawing's markups as Bluebeam-compatible ISO 32000 annotations embedded in a copy
-     * of [source] (the original file is never modified; the copy is written to [out]). When
-     * [pageIndex] is non-null, only that 0-based sheet is exported as a standalone 1-page PDF. The
-     * result opens in Bluebeam Revu with live count groups, calibrated measurements, review
-     * statuses, and renders correctly everywhere because every annotation carries an appearance
-     * stream.
+     * Exports the drawing's markups as ISO 32000-1 annotations (per
+     * `docs/research/bluebeam-pdf-annotations.md`) embedded in a copy of [source] (the original
+     * file is never modified; the copy is written to [out]). When [pageIndex] is non-null, only
+     * that 0-based sheet is exported as a standalone 1-page PDF. The result opens with live count
+     * groups, calibrated measurements, routes, review statuses, and renders everywhere because
+     * every annotation carries an `/AP /N` appearance stream. Exporting the same inputs twice
+     * produces byte-identical files when [createdAtEpochMs] is fixed.
      */
     fun writeBluebeamPdf(
         source: File,
@@ -143,6 +167,8 @@ object PlanExports {
         initPdfBox: () -> Unit = {},
         pageIndex: Int? = null,
         loadPhoto: ((String) -> ByteArray?)? = null,
+        createdAtEpochMs: Long = System.currentTimeMillis(),
+        routeLabel: (String) -> String = { "Run" },
     ) {
         validateSourcePdf(source)
         initPdfBox()
@@ -152,131 +178,19 @@ object PlanExports {
                 original,
                 drawing,
                 formatLength,
+                routeLabel = routeLabel,
                 pageIndex = pageIndex,
                 loadPhoto = loadPhoto,
+                createdAtEpochMs = createdAtEpochMs,
             )
             if (pageIndex != null) {
                 for (i in original.numberOfPages - 1 downTo 0) {
                     if (i != pageIndex) original.removePage(i)
                 }
             }
+            stampDeterministicDocumentId(original, "plan-export|$pageIndex|${DrawingJson.encode(drawing)}")
             original.save(out)
         }
-    }
-
-    /** Adds a vector form to each marked source page. The PDF in project storage is never written. */
-    fun writePdf(
-        context: Context,
-        drawing: PlanDrawing,
-        out: OutputStream,
-        format: (Quantity) -> String,
-        routeLabel: (runId: String) -> String = { "Run" },
-    ) {
-        val source = PlanFiles(context).file(drawing.sha256)
-        writePdf(
-            source = source,
-            cacheDir = context.cacheDir,
-            drawing = drawing,
-            out = out,
-            format = format,
-            routeLabel = routeLabel,
-            initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
-        )
-    }
-
-    internal fun writePdf(
-        source: File,
-        cacheDir: File,
-        drawing: PlanDrawing,
-        out: OutputStream,
-        format: (Quantity) -> String,
-        routeLabel: (runId: String) -> String = { "Run" },
-        initPdfBox: () -> Unit = {},
-        overlayWriter: (File, File, PlanDrawing, List<Int>, (Quantity) -> String, (String) -> String) -> List<Pair<Int, Int>> =
-            { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = true) },
-    ) {
-        validateSourcePdf(source)
-        val markedPages = (
-            drawing.marks.map { it.page } +
-                drawing.measurements.map { it.page } +
-                drawing.routes.map { it.page } +
-                drawing.paths.map { it.page } +
-                drawing.sheetRevisions.keys.filter { it >= 0 }
-            )
-            .distinct().sorted()
-        if (markedPages.isEmpty()) {
-            source.inputStream().use { it.copyTo(out) }
-            return
-        }
-        val overlay = File.createTempFile("plan-overlay-", ".pdf", cacheDir)
-        try {
-            val sizes = overlayWriter(source, overlay, drawing, markedPages, format, routeLabel)
-            initPdfBox()
-            PDDocument.load(source, pdfBoxMemory(cacheDir, source.length())).use { original ->
-                original.isAllSecurityToBeRemoved = true
-                PDDocument.load(overlay, pdfBoxMemory(cacheDir, overlay.length())).use { markup ->
-                    val layers = LayerUtility(original)
-                    markedPages.forEachIndexed { index, pageNumber ->
-                        if (pageNumber !in 0 until original.numberOfPages) {
-                            throw IOException("A markup refers to a missing PDF page.")
-                        }
-                        val page = original.getPage(pageNumber)
-                        appendOverlayForm(original, page, layers, markup, index, sizes[index])
-                    }
-                    original.save(out)
-                }
-            }
-        } finally {
-            overlay.delete()
-        }
-    }
-
-    private fun writeOverlay(
-        source: File,
-        overlay: File,
-        drawing: PlanDrawing,
-        markedPages: List<Int>,
-        format: (Quantity) -> String,
-        routeLabel: (String) -> String,
-        includeRevisionStamp: Boolean = true,
-    ): List<Pair<Int, Int>> {
-        val descriptor = ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY)
-        val renderer = try {
-            PdfRenderer(descriptor)
-        } catch (error: OutOfMemoryError) {
-            descriptor.close()
-            throw IOException("Not enough memory to render this PDF.", error)
-        } catch (error: Throwable) {
-            descriptor.close()
-            throw error
-        }
-        val sizes = renderer.use {
-            markedPages.map { page ->
-                if (page !in 0 until it.pageCount) throw IOException("A markup refers to a missing PDF page.")
-                it.openPage(page).use { original ->
-                    if (original.width <= 0 || original.height <= 0) {
-                        throw IOException("A PDF page has invalid dimensions.")
-                    }
-                    original.width to original.height
-                }
-            }
-        }
-        val document = PdfDocument()
-        try {
-            markedPages.forEachIndexed { index, pageNumber ->
-                val (width, height) = sizes[index]
-                val page = document.startPage(PdfDocument.PageInfo.Builder(width, height, index + 1).create())
-                try {
-                    drawAnnotations(page.canvas, drawing, pageNumber, format, routeLabel, includeRevisionStamp)
-                } finally {
-                    document.finishPage(page)
-                }
-            }
-            overlay.outputStream().use(document::writeTo)
-        } finally {
-            document.close()
-        }
-        return sizes
     }
 
     private fun drawAnnotations(
@@ -285,29 +199,7 @@ object PlanExports {
         pageNumber: Int,
         format: (Quantity) -> String,
         routeLabel: (String) -> String,
-        includeRevisionStamp: Boolean = false,
     ) {
-        if (includeRevisionStamp) {
-            drawing.sheetRevisions[pageNumber]?.let { rev ->
-                val stamp = "Sheet ${rev.sheetId} · Rev ${rev.revision}"
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    textSize = 11f
-                    typeface = Typeface.DEFAULT_BOLD
-                }
-                val padX = 7f
-                val w = paint.measureText(stamp) + padX * 2f
-                val rect = RectF(10f, 10f, 10f + w, 30f)
-                paint.color = 0xEEFFFFFF.toInt()
-                paint.style = Paint.Style.FILL
-                canvas.drawRoundRect(rect, 4f, 4f, paint)
-                paint.color = 0xFF155CBD.toInt()
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 1.2f
-                canvas.drawRoundRect(rect, 4f, 4f, paint)
-                paint.style = Paint.Style.FILL
-                canvas.drawText(stamp, 10f + padX, 24f, paint)
-            }
-        }
         val dimensionFormatter: (PlanMark) -> String = { mark ->
             val measured = drawing.dimensionLength(mark)?.let { "≈ ${format(it)}" } ?: "Uncalibrated"
             if (mark.text.isBlank()) measured else "${mark.text}: $measured"
@@ -427,6 +319,7 @@ object PlanExports {
             format = format,
             routeLabel = routeLabel,
             initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
+            loadPhoto = photoLoader(context),
         )
     }
 
@@ -820,8 +713,8 @@ object PlanExports {
         routeLabel: (String) -> String = { "Run" },
         vector: Boolean = true,
         initPdfBox: () -> Unit = {},
-        overlayWriter: (File, File, PlanDrawing, List<Int>, (Quantity) -> String, (String) -> String) -> List<Pair<Int, Int>> =
-            { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = false) },
+        loadPhoto: ((String) -> ByteArray?)? = null,
+        createdAtEpochMs: Long = System.currentTimeMillis(),
         rasterWriter: (File, PlanDrawing, PlanSheetSource, PlanExportCrop?, OutputStream, (Quantity) -> String, (String) -> String) -> Unit =
             { _, _, _, _, _, _, _ -> error("Raster fallback requires an Android Context.") },
     ) {
@@ -840,7 +733,8 @@ object PlanExports {
             format = format,
             routeLabel = routeLabel,
             initPdfBox = initPdfBox,
-            overlayWriter = overlayWriter,
+            loadPhoto = loadPhoto,
+            createdAtEpochMs = createdAtEpochMs,
         )
     }
 
@@ -854,8 +748,8 @@ object PlanExports {
         format: (Quantity) -> String,
         routeLabel: (String) -> String = { "Run" },
         initPdfBox: () -> Unit = {},
-        overlayWriter: (File, File, PlanDrawing, List<Int>, (Quantity) -> String, (String) -> String) -> List<Pair<Int, Int>> =
-            { src, ovl, drw, pages, fmt, rLbl -> writeOverlay(src, ovl, drw, pages, fmt, rLbl, includeRevisionStamp = false) },
+        loadPhoto: ((String) -> ByteArray?)? = null,
+        createdAtEpochMs: Long = System.currentTimeMillis(),
     ) {
         require(source.drawingId == drawing.id && source.sha256 == drawing.sha256)
         validateSourcePdf(sourceFile)
@@ -881,50 +775,30 @@ object PlanExports {
             ) {
                 throw IOException("Invalid export crop bounds.")
             }
-            val hasOverlay = hasPageAnnotations(drawing, source.page)
-            val overlay = if (hasOverlay) File.createTempFile("plan-sheet-overlay-", ".pdf", cacheDir) else null
-            try {
-                val sizes = if (overlay != null) {
-                    overlayWriter(sourceFile, overlay, drawing, listOf(source.page), format, routeLabel)
-                } else emptyList()
-                PDDocument(pdfBoxMemory(cacheDir, 0L)).use { exported ->
-                    exported.isAllSecurityToBeRemoved = true
-                    val page = importSinglePage(exported, sourcePage)
-                    if (overlay != null) {
-                        PDDocument.load(overlay, pdfBoxMemory(cacheDir, overlay.length())).use { markup ->
-                            val layers = LayerUtility(exported)
-                            appendOverlayForm(exported, page, layers, markup, 0, sizes[0])
-                        }
-                    }
-                    if (targetCropBox != null) {
-                        page.cropBox = targetCropBox
-                    }
-                    stampVectorHeader(exported, page, source)
-                    exported.save(out)
+            // Always run the writer: the stored PDF may carry previously saved markups for this page
+            // that the drawing no longer has, and annotate() replaces them.
+            BluebeamPdfWriter.annotate(
+                document = original,
+                drawing = drawing,
+                formatLength = format,
+                routeLabel = routeLabel,
+                pageIndex = source.page,
+                loadPhoto = loadPhoto,
+                createdAtEpochMs = createdAtEpochMs,
+            )
+            PDDocument(pdfBoxMemory(cacheDir, 0L)).use { exported ->
+                exported.isAllSecurityToBeRemoved = true
+                val page = importSinglePage(exported, sourcePage)
+                if (targetCropBox != null) {
+                    page.cropBox = targetCropBox
                 }
-            } finally {
-                overlay?.delete()
+                stampVectorHeader(exported, page, source)
+                stampDeterministicDocumentId(
+                    exported,
+                    "sheet-export|${source.drawingId}|${source.page}|$crop|${DrawingJson.encode(drawing)}",
+                )
+                exported.save(out)
             }
-        }
-    }
-
-    private fun appendOverlayForm(
-        document: PDDocument,
-        page: PDPage,
-        layers: LayerUtility,
-        markup: PDDocument,
-        markupPageIndex: Int,
-        size: Pair<Int, Int>,
-    ) {
-        val form = layers.importPageAsForm(markup, markupPageIndex)
-        // Clear any inherited form matrix so overlayMatrix maps directly into the page space.
-        form.cosObject.removeItem(COSName.MATRIX)
-        val (width, height) = size
-        PDPageContentStream(document, page, PDPageContentStream.AppendMode.APPEND, true, true).use { stream ->
-            stream.saveGraphicsState()
-            stream.transform(overlayMatrix(page, width.toFloat(), height.toFloat()))
-            stream.drawForm(form)
-            stream.restoreGraphicsState()
         }
     }
 
@@ -1129,12 +1003,6 @@ object PlanExports {
         val name = routeLabel(route.runId)
         return if (route.circuitTag.isBlank()) name else "$name · ${route.circuitTag}"
     }
-
-    private fun hasPageAnnotations(drawing: PlanDrawing, page: Int): Boolean =
-        drawing.marks.any { it.page == page && it.symbol?.counts != false } ||
-            drawing.paths.any { it.page == page } ||
-            drawing.routes.any { it.page == page } ||
-            drawing.measurements.any { it.page == page }
 
     private fun encodeSafeText(font: PDFont, text: String): String = buildString(text.length) {
         for (ch in text) {
