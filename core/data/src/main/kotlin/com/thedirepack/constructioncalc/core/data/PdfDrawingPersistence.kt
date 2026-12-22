@@ -4,7 +4,6 @@ import android.content.Context
 import com.thedirepack.constructioncalc.core.math.Rational
 import com.thedirepack.constructioncalc.core.measure.Dimension
 import com.thedirepack.constructioncalc.core.measure.Quantity
-import com.thedirepack.constructioncalc.core.model.PlanCalibrationLayer
 import com.thedirepack.constructioncalc.core.model.PlanDrawing
 import com.thedirepack.constructioncalc.core.model.PlanDrawingPdfState
 import com.thedirepack.constructioncalc.core.model.PlanPoint
@@ -376,6 +375,7 @@ fun saveDrawingIntoPdf(
     source: File,
     drawing: PlanDrawing,
     formatLength: (Quantity) -> String,
+    routeLabel: (String) -> String = { "Run" },
 ): String {
     if (!source.isFile) throw IOException("The source PDF is missing.")
     val sourceLength = source.length()
@@ -403,9 +403,8 @@ fun saveDrawingIntoPdf(
                 cacheDir = context.cacheDir,
                 initPdfBox = { PDFBoxResourceLoader.init(context.applicationContext) },
                 pageIndex = null,
-                loadPhoto = { sha ->
-                    runCatching { PlanPhotos(context).file(sha).takeIf(File::isFile)?.readBytes() }.getOrNull()
-                },
+                loadPhoto = PlanExports.photoLoader(context),
+                routeLabel = routeLabel,
             )
             out.flush()
             runCatching { out.fd.sync() }

@@ -9,7 +9,6 @@ import com.thedirepack.constructioncalc.core.model.PlanDrawingPdfState
 import com.thedirepack.constructioncalc.core.model.PlanMark
 import com.thedirepack.constructioncalc.core.model.PlanMarkKind
 import com.thedirepack.constructioncalc.core.model.PlanMarkStatus
-import com.thedirepack.constructioncalc.core.model.PlanMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPath
 import com.thedirepack.constructioncalc.core.model.PlanPathMeasurement
 import com.thedirepack.constructioncalc.core.model.PlanPoint
@@ -44,7 +43,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.Calendar
 import java.util.IdentityHashMap
 import java.util.Locale
@@ -328,11 +326,20 @@ internal fun formatPdfDate(millis: Long): String {
     )
 }
 
-private val secureRandom = SecureRandom()
 private val NM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
-/** Random 16-letter uppercase annotation name, per Bluebeam practice. */
-internal fun newAnnotationName(): String = buildString(16) { repeat(16) { append(NM_ALPHABET[secureRandom.nextInt(NM_ALPHABET.length)]) } }
+/**
+ * Deterministic 16-letter uppercase annotation name for [seed] (a string that already contains the
+ * drawing id and an ordinal), in the same style Bluebeam writes. Deriving names from the exported
+ * drawing instead of a random source keeps identical inputs byte-identical across runs and gives
+ * the same annotation the same /NM every time it is exported.
+ */
+internal fun newAnnotationName(seed: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest("construction-calc/annot/$seed".encodeToByteArray())
+    return buildString(16) {
+        for (i in 0 until 16) append(NM_ALPHABET[(digest[i].toInt() and 0xFF) % NM_ALPHABET.length])
+    }
+}
 
 private fun clampColorComponent(v: Float): Int = (v.coerceIn(0f, 1f) * 255f).roundToInt()
 
@@ -1945,8 +1952,10 @@ internal object BluebeamPdfWriter {
         document: PDDocument,
         drawing: PlanDrawing,
         formatLength: (Quantity) -> String,
+        routeLabel: (String) -> String = { "Run" },
         pageIndex: Int? = null,
         loadPhoto: ((String) -> ByteArray?)? = null,
+        createdAtEpochMs: Long = System.currentTimeMillis(),
     ) {
         val pageCount = document.numberOfPages
         val managedName = name(CC_MANAGED_KEY)
@@ -1980,11 +1989,12 @@ internal object BluebeamPdfWriter {
             }
         }
 
-        val now = formatPdfDate(System.currentTimeMillis())
+        val now = formatPdfDate(createdAtEpochMs)
         val usedNames = HashSet<String>()
+        var nameOrdinal = 0
         fun newName(): String {
             while (true) {
-                val candidate = newAnnotationName()
+                val candidate = newAnnotationName("${drawing.id}/${nameOrdinal++}")
                 if (usedNames.add(candidate)) return candidate
             }
         }
@@ -2003,7 +2013,8 @@ internal object BluebeamPdfWriter {
             val existingAnnots = page.annotations.filterNot { it.cosObject.getBoolean(managedName, false) }
             val annots = mutableListOf<PDAnnotation>()
             val replyTargets = mutableListOf<Pair<COSDictionary, PlanMarkStatus>>()
-            val ordered = marksByPage[p].orEmpty()
+            // Exports show what counts: pending and rejected detections stay in the app (and in /PieceInfo).
+            val ordered = marksByPage[p].orEmpty().filter { it.symbol?.counts != false }
 
             // Count groups: one /Polygon per pin, rooted at the first pin of each page+label group.
             val symbols = ordered.filter { it.kind == PlanMarkKind.SYMBOL && it.symbol != null }
@@ -2062,12 +2073,13 @@ internal object BluebeamPdfWriter {
             for (route in routesByPage[p].orEmpty()) {
                 if (route.points.size < 2) continue
                 val beforeCount = annots.size
-                val synthetic = PlanPath(
-                    page = p,
-                    points = route.points,
-                    closed = false,
+                writePath(
+                    document, drawing, geo, p, PlanPath(page = p, points = route.points, closed = false),
+                    now, ::newName, annots, formatLength,
+                    label = PlanExports.routeAnnotationLabel(route, routeLabel),
+                    color = ROUTE_COLOR,
+                    lineWidth = 2.5f,
                 )
-                writePath(document, drawing, geo, p, synthetic, now, ::newName, annots, formatLength)
                 val routeSubj = route.circuitTag.trim().ifEmpty { "Conduit Route" }
                 for (i in beforeCount until annots.size) {
                     annots[i].cosObject.setString(name("Subj"), routeSubj)
@@ -2402,11 +2414,16 @@ internal object BluebeamPdfWriter {
         }
     }
 
+    /**
+     * XFA XHTML rich text string (`/RC`, ISO 32000-1 §12.7.3.4; see
+     * `docs/research/bluebeam-pdf-annotations.md` §3.1/§3.4) branded for Construction Calc while
+     * preserving full Bluebeam Revu compatibility.
+     */
     private fun rcDocument(lines: List<String>, r: Float, g: Float, b: Float): String {
         val colorHex = String.format(Locale.US, "#%02X%02X%02X", clampColorComponent(r), clampColorComponent(g), clampColorComponent(b))
         val body = lines.joinToString("") { "<p>${xmlEscape(it)}</p>" }
         return """<?xml version="1.0"?><body xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/" """ +
-            """xfa:contentType="text/html" xfa:APIVersion="BluebeamPDFRevu:3.10.18.79" xfa:spec="2.2.0" """ +
+            """xfa:contentType="text/html" xfa:APIVersion="ConstructionCalc:1.0" xfa:spec="2.2.0" """ +
             """style="font:Helvetica 12pt; text-align:center; color:$colorHex" xmlns="http://www.w3.org/1999/xhtml">$body</body>"""
     }
 
@@ -2656,6 +2673,8 @@ internal object BluebeamPdfWriter {
 
     private const val DEFAULT_PATH_COLOR = 0xFF007A73L
 
+    private const val ROUTE_COLOR = 0xFFD97706L
+
     private fun writePath(
         document: PDDocument,
         drawing: PlanDrawing,
@@ -2666,17 +2685,26 @@ internal object BluebeamPdfWriter {
         newName: () -> String,
         out: MutableList<PDAnnotation>,
         formatLength: (Quantity) -> String,
+        label: String = "",
+        color: Long = DEFAULT_PATH_COLOR,
+        lineWidth: Float = 2f,
     ) {
         val minPts = if (savedPath.closed) 3 else 2
         if (savedPath.points.size < minPts) return
         val userPoints = savedPath.points.map { geo.pointToUserSpace(it) }
         val measurement = drawing.measurePath(savedPath)
-        val contents = when (measurement) {
+        val measured = when (measurement) {
             PlanPathMeasurement.CrossesZones -> "Spans multiple scales"
             PlanPathMeasurement.Uncalibrated -> "Uncalibrated"
             is PlanPathMeasurement.Measured ->
                 measurement.area?.let { "Perimeter \u2248 ${formatLength(measurement.length)} \u00b7 Area \u2248 ${formatLength(it)}" }
                     ?: formatLength(measurement.length)
+        }
+        // A named route without a scale is captioned by its name alone.
+        val contents = when {
+            label.isBlank() -> measured
+            measurement == PlanPathMeasurement.Uncalibrated -> label
+            else -> "$label \u00b7 $measured"
         }
         val safeCaption = pdfSafeText(contents)
         val fit = when (measurement) {
@@ -2728,22 +2756,23 @@ internal object BluebeamPdfWriter {
         val captionTopEnd = floatArrayOf(captionEnd[0] + up[0] * fontSize, captionEnd[1] + up[1] * fontSize)
         val rect = inflate(unionPoints(userPoints + listOf(captionStart, captionEnd, captionTopStart, captionTopEnd)), 8f)
 
-        val (r, g, b) = longToRgbFloats(DEFAULT_PATH_COLOR)
+        val (r, g, b) = longToRgbFloats(color)
         val d = if (savedPath.closed) {
             baseDictionary("Polygon", "Area Measurement", rect, now, newName()).apply {
                 setName(name("IT"), "PolygonDimension")
-                setColor(this, "IC", DEFAULT_PATH_COLOR)
+                setColor(this, "IC", color)
             }
         } else {
             baseDictionary("PolyLine", LENGTH_MEASUREMENT_SUBJECT, rect, now, newName()).apply {
                 setName(name("IT"), "PolyLineDimension")
             }
         }
+        if (label.isNotBlank()) d.setString(name("Label"), label)
         setVertices(d, userPoints)
-        setColor(d, "C", DEFAULT_PATH_COLOR)
-        borderStyle(d, 2f)
+        setColor(d, "C", color)
+        borderStyle(d, lineWidth)
         d.setString(name("Contents"), contents.replace("\n", "\r"))
-        d.setString(name("DS"), dsStyle(DEFAULT_PATH_COLOR, align = "center"))
+        d.setString(name("DS"), dsStyle(color, align = "center"))
         d.setString(name("RC"), rcDocument(listOf(contents), r, g, b))
         d.setItem(name("Measure"), rectilinearMeasure(cxFtPerPt, cyFtPerPt))
 
@@ -2756,7 +2785,7 @@ internal object BluebeamPdfWriter {
         attachAppearance(document, d, rect, withFont = safeCaption.isNotEmpty(), extGStates = extGStates) { canvas ->
             canvas.setStrokeColor(r, g, b)
             canvas.setFillColor(r, g, b)
-            canvas.setLineWidth(2f)
+            canvas.setLineWidth(lineWidth)
             canvas.setLineJoinRound()
             if (savedPath.closed) {
                 canvas.save()

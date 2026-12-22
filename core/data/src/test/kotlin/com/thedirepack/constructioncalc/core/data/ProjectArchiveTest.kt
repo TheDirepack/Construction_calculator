@@ -43,6 +43,25 @@ class ProjectArchiveTest {
         assertArrayEquals(two.encodeToByteArray(), restoredBytes.getValue(two))
     }
 
+    @Test fun sameInputsProduceByteIdenticalArchives() {
+        val sources = mapOf(one to temp.newFile("d-one"), two to temp.newFile("d-two"))
+        sources.forEach { (hash, file) -> file.writeText("pdf-$hash") }
+        val outA = ByteArrayOutputStream()
+        val outB = ByteArrayOutputStream()
+        ProjectArchive.write(outA, project, 1_700_000_000_000L, sources::getValue)
+        ProjectArchive.write(outB, project, 1_700_000_000_000L, sources::getValue)
+        assertArrayEquals(outA.toByteArray(), outB.toByteArray())
+
+        // Entry timestamps are stamped from the export time, not the wall clock.
+        ZipInputStream(outA.toByteArray().inputStream()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                assertEquals(1_700_000_000_000L, entry.time)
+                zip.closeEntry()
+            }
+        }
+    }
+
     @Test fun refusesIncompleteArchivesAndUnexpectedPaths() {
         fun archive(extra: String?): ByteArray {
             val bytes = ByteArrayOutputStream()
