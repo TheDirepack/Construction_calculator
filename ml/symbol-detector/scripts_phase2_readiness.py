@@ -131,7 +131,11 @@ def audit_prepared_evaluation(path: Path, *, holdout_eval: bool = False) -> dict
         real_positive_count = 0
         projects: set[str] = set()
         for source in sources:
-            doc = read_page(source)
+            try:
+                doc = read_page(source)
+            except FileNotFoundError:      # e.g. dropped by a later duplicate compaction
+                problems.append(f"{split}: page is no longer in the label store: {source}")
+                continue
             group = doc.get("project_family_id")
             if isinstance(group, str) and group.strip():
                 projects.add(group)
