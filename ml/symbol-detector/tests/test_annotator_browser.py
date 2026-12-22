@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+import time
 from pathlib import Path
 from http.server import ThreadingHTTPServer
 
@@ -702,6 +703,8 @@ def test_browser_next_pdf_walks_every_document_in_order(tmp_path):
             browser = _launch_browser(pw)
             try:
                 page = browser.new_page(viewport={"width": 1420, "height": 900})
+                # Slow page loads: a click while one is running must wait, not be dropped.
+                page.route("**/api/page?*", lambda route: (time.sleep(0.5), route.continue_()))
                 page.goto(f"http://127.0.0.1:{server.server_port}/")
                 page.wait_for_function(
                     "() => document.querySelector('#currentDocBadge').textContent.includes('doc_a.pdf')")
