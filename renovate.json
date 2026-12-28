@@ -1,0 +1,25 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Covers: Gradle + libs.versions.toml catalog (app, feature, core, build-logic), gradle wrapper, GitHub Actions workflows, ml/symbol-detector pip requirements",
+  "extends": ["config:recommended"],
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "description": "Batch all GitHub Actions bumps into one PR",
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions"
+    },
+    {
+      "description": "Batch all Python (ml/symbol-detector) bumps into one PR",
+      "matchManagers": ["pip_requirements"],
+      "groupName": "python-requirements"
+    },
+    {
+      "description": "Auto-merge patch and minor bumps once checks pass",
+      "matchUpdateTypes": ["patch", "minor"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
+    }
+  ]
+}
