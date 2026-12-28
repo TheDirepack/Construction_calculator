@@ -1,9 +1,0 @@
--r requirements.txt
-# Used by the optional source adapters and their regression tests.
-ezdxf
-cairosvg
-pymupdf
-Pillow
-# Fallback PDF parsers of scripts_split_large_pdfs.py (test_split_reconcile.py).
-pypdf
-pikepdf
