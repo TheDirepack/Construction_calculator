@@ -1,0 +1,30 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Covers: Gradle + libs.versions.toml catalog (app, feature, core, build-logic), gradle wrapper, GitHub Actions workflows, pip requirements",
+  "extends": ["config:recommended"],
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "description": "Batch all GitHub Actions bumps into one PR",
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions"
+    },
+    {
+      "description": "Batch all pip requirements bumps into one PR",
+      "matchManagers": ["pip_requirements"],
+      "groupName": "python-requirements"
+    },
+    {
+      "description": "Batch Gradle dependency bumps into one PR per update type",
+      "matchManagers": ["gradle"],
+      "groupName": "gradle-dependencies"
+    },
+    {
+      "description": "Auto-merge patch and minor bumps once checks pass",
+      "matchUpdateTypes": ["patch", "minor"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true
+    }
+  ]
+}
